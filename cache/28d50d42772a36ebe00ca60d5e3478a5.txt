@@ -1,0 +1,618 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/hugogoos/p/23811400" title="发布于 2026-11-29 09:27">
+    
+
+    <span role="heading" aria-level="2">Redis 核心机制 | 冷门但好用的管理命令</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                    <div id="cnblogs_post_description" style="display: none">
+        
+        Redis 8.10.3 实测：WAIT 只确认副本收到复制流、写盘要用 WAITAOF；SWAPDB 只换指针、10 万键切换不到 1ms 但集群不可用；DUMP 不含过期时间，RESTORE 传 0 即放弃 TTL。
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<h1 id="一开篇三个命令成功结果不对的现场">一、开篇：三个「命令成功、结果不对」的现场</h1>
+<p>本节回答：这批命令为什么值得单独学。<code>WAIT</code>、<code>SWAPDB</code>、<code>DUMP</code>、<code>RESTORE</code>、<code>MIGRATE</code>、<code>MOVE</code>、<code>COPY</code>、<code>OBJECT</code>、<code>UNLINK</code> 不改变业务数据含义，改变的是能控制什么——写后确认到哪一步、换库要多久、迁移能否保住编码与过期时间、能否看见对象内部状态。会写 <code>GET</code>/<code>SET</code> 的人多，知道 <code>SWAPDB</code> 能在线换库、<code>WAIT</code> 能当同步复制屏障的少。难点不是语法，而是判断什么时候用、用了之后什么保证成立、什么保证不成立。每条结论给出适用条件、失效条件、成本与风险、替代方案。</p>
+<p>实测环境：Redis 8.10.3（redis-cli 8.10.3，1 主 1 从，4 核 8G 容器，同机房）。耗时数字只作量级参考，正式容量规划须在目标环境复测。</p>
+<p><strong>现场一：迁过去的键永不过期。</strong> 执行 <code>SET report:2026 q1</code>、<code>EXPIRE report:2026 7200</code>，再用管道搬迁 <code>redis-cli --raw DUMP report:2026 | redis-cli -h 10.0.0.9 -x RESTORE report:2026 0</code>。两条都返回 OK，半小时后键一直占内存。原因不在传输：<code>DUMP</code> 的序列化数据不含过期时间，<code>RESTORE</code> 第二参数又写 <code>0</code>，等于在目标实例生成永不过期的键。<code>--raw</code> 让 DUMP 输出原始 RDB 字节而非带引号转义的文本，是否必须按本机实测（待验证）。</p>
+<p><strong>现场二：MOVE 返回 0 被当成成功。</strong> <code>MOVE session:1 1</code> 返回 <code>0</code>，是目标库已有同名键、命令按设计什么都没做，键仍在原库。只检查报错的批量脚本会把没迁的键当成完成。</p>
+<p><strong>现场三：offset 接近，读到的仍是旧值。</strong> 从库读刚写入主库的值仍是旧值，<code>INFO replication</code> 显示 <code>master_link_status:up</code>，<code>slave_repl_offset</code> 与 <code>master_repl_offset</code> 只差几百字节。offset 接近只说明字节流传输得差不多，不说明副本已确认。<code>WAIT</code> 等的是指定数量副本确认收到当前连接此前发出的写命令。</p>
+<p>更隐蔽的一类：<code>OBJECT FREQ</code> 返回 nil 或报错，不是命令坏了，而是 <code>maxmemory-policy</code> 不是 LFU 系列，实例根本没维护频率计数器。</p>
+<p>六个现场判据（全文反复使用）：</p>
+<ol>
+<li>要「写后至少 N 个副本确认」用 <code>WAIT</code>，返回值须自校验。</li>
+<li>在线换整库用 <code>SWAPDB</code>：搬数据 O(1)、通知 WATCH 或阻塞客户端 O(N)，官方按后者标注复杂度。</li>
+<li><code>DUMP</code> 不含过期时间，迁移须带 <code>PTTL</code>；跨大版本先确认 RDB 兼容。</li>
+<li><code>MOVE</code>/<code>COPY</code> 目标已有同名键时静默返回 <code>0</code>，不覆盖也不报错。</li>
+<li><code>OBJECT FREQ</code> 仅 LFU 策略可用，<code>IDLETIME</code> 在 LFU 下报错、其余策略（含 <code>noeviction</code> 与 LRU 系列）可用。</li>
+<li><code>WAIT</code> 只确认副本收到复制流，写入磁盘用 <code>WAITAOF</code>；<code>RESTORE ... 0</code> 主动放弃过期。</li>
+</ol>
+<h1 id="二机制全景能力矩阵与执行边界">二、机制全景：能力矩阵与执行边界</h1>
+<p>本节回答：这批命令保证什么、不保证什么，在哪执行、代价落在哪里。</p>
+<p>一句话说清：这批命令保证具体的服务端动作被确定执行——同步等待、原子交换、序列化搬运、对象内省；不保证业务语义——TTL 不会自动带走，同名键冲突静默返回 <code>0</code>，<code>WAIT</code> 只保证副本收到复制流、不保证副本已写入磁盘。抓住「保证动作、不保证业务」这条线，就不会把它们当成事务或备份。</p>
+<p>能力矩阵（执行主体标在方括号里，<code>⚠</code> 是阻塞点，<code>⏱</code> 是可测量的耗时点）：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202611/386841-20261128132226072-374054949.png" alt="" loading="lazy"></p>
+<p>⚠ 阻塞点：<code>WAIT</code> 在 <code>timeout &gt; 0</code> 时只挂起调用它的客户端、不阻塞主线程，ACK 检查在主线程快速完成；<code>DUMP</code>/<code>RESTORE</code>/<code>MIGRATE</code> 的序列化与反序列化在主线程、耗时随值增长；<code>SWAPDB</code> 原子段极短，WATCH 或阻塞客户端多时通知开销上升；<code>DEBUG SLEEP</code>/<code>DEBUG SEGFAULT</code> 直接按住或搞崩实例。</p>
+<p>触发条件与协作关系：</p>
+<ul>
+<li><code>WAIT</code>/<code>WAITAOF</code> 只对当前连接上、命令之前发出的写命令生效，其他连接不计入；都不是事务、中途不持锁。当前连接只发过读命令时写偏移为 0，所有在线副本的 ACK 都满足条件，<code>WAIT</code> 立即返回在线副本数——看似达标却不对应任何写操作。</li>
+<li><code>DUMP</code> 产出的二进制带 RDB 版本号与 64 位校验和，<code>RESTORE</code> 先校验再写入键空间、版本不兼容直接拒绝；正确顺序是先 <code>PTTL</code> 取剩余时间再传入 <code>RESTORE</code>。</li>
+<li><code>MIGRATE</code> 把 <code>DUMP</code> + 网络传输 + <code>RESTORE</code> 封成一条原子命令。</li>
+<li><code>SWAPDB</code> 交换的不只是数据：同时唤醒被 <code>BLPOP</code> 之类阻塞的客户端、让相关 <code>WATCH</code> 键失效。</li>
+<li><code>UNLINK</code> 的判断在主线程、释放在 BIO 后台线程，删除后 <code>used_memory</code> 不会立刻下降。</li>
+</ul>
+<p>执行主体与阻塞点清单：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202611/386841-20261128132230569-954257191.png" alt="" loading="lazy"></p>
+<p>版本线索：<code>WAIT</code> 3.0 起、<code>WAITAOF</code> 7.2 起、<code>SWAPDB</code>/<code>UNLINK</code> 4.0 起、<code>COPY</code> 6.2 起；7.0 起 <code>enable-debug-command</code> 默认关闭。7.0 起 <code>WAIT</code> 在事务与脚本内不再挂起属于版本行为变更（待验证：在 8.10.3 执行 <code>COMMAND INFO WAIT</code> 核对当前行为，再决定能否在事务内依赖它）。实现层面，交换库对应 <code>dbSwapDatabases</code> 一类内部入口，等待副本走复制偏移量比对逻辑。</p>
+<h1 id="三命令卡片全集">三、命令卡片全集</h1>
+<p>本节按命令给出语法要点、可执行代码与决策四要素（适用场景、失效条件、成本与风险、替代方案）。</p>
+<h2 id="31-wait--waitaof同步复制屏障">3.1 WAIT / WAITAOF：同步复制屏障</h2>
+<p><code>WAIT numreplicas timeout</code>：<code>numreplicas</code> 是期望的副本确认数，<code>0</code> 表示只检查已确认数并立即返回；<code>timeout</code> 单位毫秒，<code>0</code> 表示永久阻塞。返回实际达到的副本数，超时也返回当时数量、不报错，调用方必须自己判断是否 ≥ <code>numreplicas</code>。不生效：当前连接没写过数据（写偏移 0，返回在线副本数却不对应任何写）、单实例无副本返回 0、MULTI 事务或 Lua 脚本内不阻塞（7.0 起，按版本待验证）。</p>
+<pre><code class="language-bash"># 以下命令用 redis-cli 直连本机默认实例（127.0.0.1:6379）；
+# 远端实例加 -h &lt;host&gt; -p &lt;port&gt;，有密码时用 REDISCLI_AUTH 环境变量传入，避免明文出现在命令行。
+
+# 写入一条订单状态，作为 WAIT 要确认的前置写命令
+SET order:1001 "paid"
+
+# 等 1 个副本确认，最多 1000 毫秒；预期返回 (integer) 1
+# 超时也只返回数字、不抛异常，调用方必须自己校验返回值
+WAIT 1 1000
+
+# 只有 1 个从库却请求 2 个确认，用来观察副本不足时的返回
+# 预期返回 (integer) 0（超时返回值，不是报错），必须按 &lt; 2 处理
+WAIT 2 500
+
+# 查看复制状态：master_repl_offset 与 slave0 的 offset 相等时，说明该副本已确认到当前偏移
+INFO replication
+</code></pre>
+<p>判读：返回 <code>1</code> 是有 1 个副本确认到 <code>master_repl_offset</code>；返回 <code>0</code> 是超时内没副本跟上，看 <code>lag</code> 与 <code>slaveN:offset</code>。</p>
+<p><code>WAITAOF numlocal numreplicas timeout</code>（7.2 起）：<code>numlocal</code> 只能取 0 或 1，表示是否要求本地 AOF 完成 fsync；<code>numreplicas</code> 是要完成刷盘的副本数；返回 <code>[本地确认数, 副本确认数]</code>。不可用：在副本实例上调用报错、<code>numlocal</code> 非零但本地未开 AOF 报错、传大于 1 不合法。生产开 AOF 前先评估磁盘空间与重写期 fsync 压力，下面 <code>CONFIG SET</code> 仅演示。</p>
+<pre><code class="language-bash"># 演示用：运行时打开 AOF；生产环境应在初始化阶段通过配置文件开启，避免重写期的 fsync 压力
+CONFIG SET appendonly yes
+
+# 写入一个测试键，作为 WAITAOF 要确认的前置写命令
+SET k v
+
+# 要求本地完成 AOF fsync、不要求副本，超时 0 表示一直等到条件满足
+# 预期返回两项 [本地确认数, 副本确认数] = [1, 0]；numlocal 只能取 0 或 1
+WAITAOF 1 0 0
+</code></pre>
+<p><strong>WAIT 决策四要素</strong></p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202611/386841-20261128132240082-385820893.png" alt="" loading="lazy"></p>
+<p><strong>WAITAOF 决策四要素</strong></p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202611/386841-20261128132243233-1779406511.png" alt="" loading="lazy"></p>
+<h2 id="32-swapdb原子交换两个数据库">3.2 SWAPDB：原子交换两个数据库</h2>
+<p><code>SWAPDB index1 index2</code>：立即交换两个库全部键空间，所有已连接客户端（含 MULTI 中或阻塞中的）在命令返回后看到交换后数据、无需重连。数据搬移是 O(1) 指针操作、不随键数量变化，通知客户端是 O(N)，N 为正在 WATCH 或阻塞在这两个库键上的客户端数，官方命令文档按后者标注复杂度，整个过程在主线程内不可打断。<code>index</code> 取 <code>0 ~ (dbnum-1)</code>，默认 16 个库（0–15）。不生效：Redis Cluster 只用 db0、不支持多库（报错文本待验证，验证方式是在集群节点执行 <code>SWAPDB 0 1</code> 记录实际返回）；索引越界报 <code>DB index is out of range</code>；Redis Software / Redis Cloud 标准版禁用共享库。</p>
+<pre><code class="language-bash"># 切到 db0 并写入 v2，作为待交换的第一份数据
+SELECT 0
+SET staging:version "v2"
+
+# 切到 db1 并写入 v1，作为待交换的第二份数据
+SELECT 1
+SET staging:version "v1"
+
+# 原子交换两个库；预期全局立即生效，已连接客户端无需重连
+SWAPDB 0 1
+
+# 回到 db0 验证：预期读到 "v1"，说明两个库的数据已互换
+SELECT 0
+GET staging:version
+
+# 切到 db1 验证：预期读到 "v2"，交换结果对所有库同时可见
+SELECT 1
+GET staging:version
+</code></pre>
+<p><strong>决策四要素</strong></p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202611/386841-20261128132249905-747051596.png" alt="" loading="lazy"></p>
+<h2 id="33-dump--restore序列化迁移">3.3 DUMP / RESTORE：序列化迁移</h2>
+<p><code>DUMP key</code> / <code>RESTORE key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds] [FREQ frequency]</code>。<code>DUMP</code> 把值序列化成 RDB 内部格式的二进制，含 RDB 版本号与 64 位校验和、<strong>不含过期时间</strong>，键不存在返回 nil；可变对象的编码、部分 LRU/LFU 元信息包含在内。<code>RESTORE</code> 的 <code>ttl</code> 单位毫秒，<code>0</code> 表示不设过期；<code>REPLACE</code>（3.0 起）允许覆盖同名键、不加报 <code>BUSYKEY</code>；<code>ABSTTL</code>/<code>IDLETIME</code>/<code>FREQ</code>（5.0 起）分别把 <code>ttl</code> 解释为绝对毫秒时间戳、设置空转秒数、设置访问频率。不生效：<code>DUMP</code> 不存在的键返回 nil；校验和不匹配报 <code>ERR DUMP payload version or checksum are wrong</code>；目标已存在且无 <code>REPLACE</code> 报 <code>BUSYKEY</code>；<code>ABSTTL</code> 把相对毫秒当绝对时间戳且早于当前时间会被直接删掉。</p>
+<pre><code class="language-bash"># 准备一个带 60 秒过期的键作为迁移源
+redis-cli SET session:abc "token-data"
+redis-cli PEXPIRE session:abc 60000
+
+# 读取源键剩余毫秒并存入变量，避免把 TTL 写死导致过期时间失真
+TTL=$(redis-cli PTTL session:abc)
+
+# 单独执行 DUMP 观察输出：结果含 RDB 版本与校验和，但不包含过期时间
+redis-cli --raw DUMP session:abc
+
+# 管道搬迁：--raw 让 DUMP 输出原始字节，-x 把标准输入作为最后一个参数交给 RESTORE
+# 目标键 session:abc:copy 是新键、不会冲突，因此无需 REPLACE（-x 后不能再跟其它参数）
+# 把读到的剩余毫秒原样传入，过期时间才会随行
+redis-cli --raw DUMP session:abc | redis-cli -x RESTORE session:abc:copy "$TTL"
+
+# 验证目标键剩余毫秒：预期为正数，说明过期时间已随行
+redis-cli PTTL session:abc:copy
+</code></pre>
+<p><code>PTTL</code> 三种返回值：<code>-1</code> 是存在但无过期、<code>-2</code> 是键不存在、正数是剩余毫秒。迁移后看到 <code>-1</code> 说明过期时间丢了，看到 <code>-2</code> 说明根本没迁成功。</p>
+<p><strong>决策四要素</strong></p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202611/386841-20261128132256577-1977072328.png" alt="" loading="lazy"></p>
+<h2 id="34-migrate原子跨实例迁移">3.4 MIGRATE：原子跨实例迁移</h2>
+<p><code>MIGRATE host port key destination-db timeout [COPY] [REPLACE] [AUTH password] [KEYS key ...]</code>：把 <code>DUMP</code> + 传输 + <code>RESTORE</code> 合成一条原子命令，<code>COPY</code> 保留源键、<code>REPLACE</code> 覆盖目标同名键、<code>KEYS</code> 支持一次迁多个键。</p>
+<pre><code class="language-bash"># 迁移单个键：目标地址 10.0.0.9:6379、目标库 0、超时 5000 毫秒、覆盖同名键
+# 预期返回 OK；网络中断时返回错误，需人工核对源键是否仍在
+MIGRATE 10.0.0.9 6379 report:2026 0 5000 REPLACE
+
+# 迁移多个键时，key 位置必须留空字符串，真实键名写在 KEYS 之后
+# 预期返回 OK；目标实例需要密码时追加 AUTH &lt;password&gt; 参数
+MIGRATE 10.0.0.9 6379 "" 0 5000 KEYS a b c
+</code></pre>
+<p><strong>决策四要素</strong></p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202611/386841-20261128132303109-1436705662.png" alt="" loading="lazy"></p>
+<h2 id="35-object--debug内省与诊断">3.5 OBJECT / DEBUG：内省与诊断</h2>
+<p>OBJECT 子命令的生效条件：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202611/386841-20261128132306677-468938885.png" alt="" loading="lazy"></p>
+<pre><code class="language-bash"># 写入一个小整数：预期 ENCODING 为 int，REFCOUNT 命中共享对象返回 2147483647
+SET counter 100
+OBJECT ENCODING counter
+OBJECT REFCOUNT counter
+
+# 写入一个短字符串：预期 ENCODING 为 embstr
+SET name "redis-management"
+OBJECT ENCODING name
+
+# 默认 noeviction 策略下 FREQ 报错，因为实例没有维护访问频率计数器
+OBJECT FREQ name
+
+# 切到 LFU 策略后再读：命令未变，生效条件由淘汰策略决定，预期可返回计数值
+CONFIG SET maxmemory-policy allkeys-lfu
+OBJECT FREQ name
+</code></pre>
+<p>判读：<code>REFCOUNT</code> 返回 <code>2147483647</code> 是命中共享整数对象、不是异常；<code>counter</code> 的 <code>ENCODING</code> 是 <code>int</code>、<code>name</code> 是 <code>embstr</code>；非 LFU 下 <code>OBJECT FREQ</code> 报 <code>ERR An LFU maxmemory policy is not selected, access frequency not tracked.</code>。据 Redis 官方文档的 OBJECT 章节，<code>IDLETIME</code> 读 LRU 时钟，只在 LFU 策略下因字段被频率计数器占用而报错，在 <code>noeviction</code> 等非 LRU 策略下也能返回秒数，不必要求 LRU 策略或设置 <code>maxmemory</code>。内存占用不要问 <code>OBJECT</code>，那是 <code>MEMORY USAGE</code> 的事。</p>
+<p><strong>OBJECT 决策四要素</strong></p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202611/386841-20261128132313196-1584381672.png" alt="" loading="lazy"></p>
+<p><code>DEBUG</code> 是内部诊断工具集，子命令分三类：内省（<code>DEBUG OBJECT</code>、<code>DEBUG HELP</code>）、模拟（<code>DEBUG SLEEP</code>、<code>DEBUG SEGFAULT</code>、<code>DEBUG OOM</code>、<code>DEBUG RELOAD</code>）、状态切换（<code>DEBUG SET-ACTIVE-EXPIRE</code>、<code>DEBUG QUICKLIST-PACKED-THRESHOLD</code>、<code>DEBUG CHANGE-REPL-ID</code>、<code>DEBUG JMAP</code>）。<code>DEBUG OBJECT</code> 与独立的 <code>OBJECT</code> 命令是两套入口：前者返回带内存地址、<code>serializedlength</code>、<code>lru</code> 字段的诊断串，后者只返回结构化元信息，输出格式不同，不要混用。</p>
+<pre><code class="language-bash"># 以下均为测试环境演示，执行前确认 enable-debug-command 已放开
+# 查看对象的诊断串，含内存地址、serializedlength 与 lru 字段
+DEBUG OBJECT counter
+
+# 临时关闭主动过期，用于观察已到期但未被删除的键
+DEBUG SET-ACTIVE-EXPIRE 0
+
+# 按住主线程 1 秒，模拟一次延迟尖峰
+DEBUG SLEEP 1
+
+# 让进程崩溃，仅在可随时重建的实例上执行，用于验证故障恢复流程
+DEBUG SEGFAULT
+</code></pre>
+<p>7.0 起默认配置下 <code>DEBUG</code> 被 <code>enable-debug-command</code> 关掉，直接报 <code>ERR DEBUG command not allowed</code>。生产用 <code>OBJECT ENCODING/REFCOUNT</code> 替代，并用 ACL 屏蔽 <code>DEBUG</code>。</p>
+<p><strong>DEBUG 决策四要素</strong></p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202611/386841-20261128132319880-221255675.png" alt="" loading="lazy"></p>
+<h2 id="36-move--copy--randomkey--exists--type--touch--unlink">3.6 MOVE / COPY / RANDOMKEY / EXISTS / TYPE / TOUCH / UNLINK</h2>
+<ul>
+<li><strong>MOVE</strong> <code>MOVE key db</code>（1.0 起）：把键移到目标库，<strong>目标库已有同名键时什么都不做并返回 <code>0</code></strong>；源库不存在也返回 <code>0</code>，成功返回 <code>1</code>。这个 no-op 语义可当锁原语：谁 <code>MOVE</code> 成功（返回 1）谁拿到迁移权。集群下失去意义。</li>
+<li><strong>COPY</strong> <code>COPY source destination [DB destination-db] [REPLACE]</code>（6.2 起）：复制而非移动，源键保留；目标存在且无 <code>REPLACE</code> 时返回 <code>0</code>。</li>
+<li><strong>RANDOMKEY</strong>：随机返回一个键、不删除，空库返回 nil；内部是随机采样、不是全库均匀遍历，大库下多次调用才接近均匀。</li>
+<li><strong>EXISTS 多 Key</strong> <code>EXISTS key [key ...]</code>（多 Key 自 3.0.3 起）：返回存在的键数量、不是布尔值，<strong>重复键不去重</strong>，<code>EXISTS a a</code> 在 <code>a</code> 存在时返回 <code>2</code>，拿它做去重判断会算多。</li>
+<li><strong>TYPE</strong>：返回键的逻辑类型（<code>string</code>/<code>list</code>/<code>set</code>/<code>zset</code>/<code>hash</code>/<code>stream</code>），不存在返回 <code>none</code>。</li>
+<li><strong>TOUCH</strong> <code>TOUCH key [key ...]</code>（3.2 起）：只刷新访问时间、不改值，配合 LRU 做热键保温；只对 LRU/LFU 策略有实际影响。</li>
+<li><strong>UNLINK</strong> <code>UNLINK key [key ...]</code>（4.0 起）：语义等于 <code>DEL</code>，但内存释放在 BIO 线程、主线程只做键空间摘除；小对象主线程直接释放，大对象提交 BIO 后台队列。删除后 <code>used_memory</code> 不立刻下降，应观测 <code>lazyfree_pending_objects</code> 是否降为 0。</li>
+</ul>
+<pre><code class="language-bash"># 写入源键，然后用 MOVE 移到 db1：成功返回 1
+SET session:1 active
+MOVE session:1 1
+
+# 回到当前库（db0）查该键：已被移走，预期 EXISTS 返回 0
+EXISTS session:1
+
+# 准备复制源键：COPY 首次复制返回 1，源键保留
+SET src "v"
+COPY src dst
+
+# 目标 dst 已存在且未带 REPLACE：返回 0，什么都没做
+COPY src dst
+
+# 带 REPLACE 覆盖目标：返回 1
+COPY src dst REPLACE
+
+# 批量写入三个键，用于验证多 Key EXISTS 的计数语义
+MSET a 1 b 2 c 3
+
+# 四个参数中三个存在：返回 3，不是布尔值
+EXISTS a b c missing
+
+# 重复键不去重：a 存在，预期返回 2
+EXISTS a a
+</code></pre>
+<h2 id="37-参数速查表">3.7 参数速查表</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202611/386841-20261128132326770-27668508.png" alt="" loading="lazy"></p>
+<p>落地顺序固定为：先取源键 <code>PTTL</code>、再迁移、迁移后核对 <code>EXISTS</code> 与 <code>PTTL</code>；<code>enable-debug-command</code> 在生产保持默认关闭；其余辅助命令按需即用。</p>
+<h2 id="38-redis-cli-现象与-c-落地对照">3.8 redis-cli 现象与 C# 落地对照</h2>
+<p>部分命令有强类型封装、其余走 <code>Execute</code>，示例统一用 <code>Execute</code> 以突出参数与返回值语义，封装是否存在按所用 StackExchange.Redis 版本核对（待验证）。<code>WAIT</code> 返回值必须在应用层校验，不能因为命令没抛异常就认为达到副本数。以下代码基于 net10.0 与 StackExchange.Redis，迁移与整库切换的完整落地代码见第五节。</p>
+<pre><code class="language-csharp">// 依赖：dotnet add package StackExchange.Redis，目标框架 net10.0
+using System;
+using System.Threading.Tasks;
+using StackExchange.Redis;
+
+public static class WaitDemo
+{
+    public static async Task Main()
+    {
+        // 连接对象声明在 try 外，连接失败时 finally 里用空条件运算符安全释放
+        ConnectionMultiplexer mux = null;
+        try
+        {
+            // 连接串为「主机:端口」，需要密码时写成 "host:port,password=xxx"
+            mux = await ConnectionMultiplexer.ConnectAsync("127.0.0.1:6379");
+            IDatabase db = mux.GetDatabase();
+
+            // 写入后等待 1 个副本确认，最多 1000 毫秒；超时也只返回数字，不抛异常
+            await db.StringSetAsync("order:1001", "paid");
+
+            // WAIT 没有强类型封装，用 ExecuteAsync 调用；返回值是整数，需显式转成 long
+            long acked = (long)await db.ExecuteAsync("WAIT", 1, 1000);
+
+            // 返回值必须显式校验，未达标走补偿而不是返回成功
+            if (acked &lt; 1)
+            {
+                Console.WriteLine($"副本确认不足，acked={acked}，进入补偿流程");
+            }
+        }
+        catch (RedisException ex)
+        {
+            // 连接失败与命令报错都会落到 catch，避免异常直接中断进程
+            Console.WriteLine($"Redis 调用失败：{ex.Message}");
+        }
+        finally
+        {
+            // 空条件运算符保证连接失败、mux 仍为 null 时也不会抛空引用
+            mux?.Dispose();
+        }
+    }
+}
+</code></pre>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202611/386841-20261128132333133-883169657.png" alt="" loading="lazy"></p>
+<h1 id="四执行原理与亲手验证">四、执行原理与亲手验证</h1>
+<p>本节回答：这些命令在服务端到底做了什么，以及怎么用命令亲手复现关键结论。</p>
+<h2 id="41-执行原理">4.1 执行原理</h2>
+<p>服务端维护「数据库数组 + 每库键空间字典」，<code>redisDb</code> 含 <code>dict *dict</code>、<code>dict *expires</code>、<code>blocking_keys</code>、<code>ready_keys</code>、<code>watched_keys</code>；<code>SWAPDB</code> 交换的就是这些指针、不搬键值，所以没有中间态。<code>WAIT</code> 依赖客户端的复制偏移量 <code>client-&gt;woff</code>（该连接最后一条写命令的复制流偏移），副本定期上报 <code>repl_ack_off</code>，主库比对两者。<code>DUMP</code> 走 RDB 编码器，输出含 64 位校验和与 RDB 版本号；<code>RESTORE</code> 走对应解码器。<code>OBJECT</code> 读 <code>robj</code> 的 <code>encoding</code>、<code>refcount</code>、<code>lru</code> 字段。<code>UNLINK</code> 判断对象复杂度后把大对象释放提交 BIO 后台队列。</p>
+<p><strong>WAIT 检查流程</strong>（主线程，不阻塞其他客户端）：① 客户端调用 <code>WAIT 2 1000</code>；② 主线程读当前连接的 <code>woff</code>；③ 遍历从库、统计 <code>slave-&gt;repl_ack_off &gt;= woff</code> 的数量；④ 数量 ≥ 2 立即返回，否则把该客户端标记为等待 ACK 并挂起；⑤ <code>timeout</code> 内每次 ACK 到达重新检查，超时唤醒并返回当时数量。</p>
+<p><strong>SWAPDB 交换流程</strong>：主线程先校验集群模式与索引范围，对调两个 <code>redisDb</code> 的五类指针，唤醒阻塞客户端、标记相关 WATCH 键，返回 <code>OK</code>；全程是一段不可打断的原子段，WATCH 或阻塞客户端多时通知段变长。</p>
+<p><strong>RESTORE 恢复流程</strong>：① 校验 RDB 版本与校验和，不符直接报错；② 按 <code>ttl</code> 与 <code>ABSTTL</code> 决定相对毫秒还是绝对时间戳；③ 检查目标键与 <code>REPLACE</code>，不带且已存在报 <code>BUSYKEY</code>；④ 反序列化插入键空间，同时把过期时间写入 <code>expires</code>——<code>ttl=0</code> 时跳过这步。<strong>UNLINK 释放流程</strong>：主线程判断复杂度，小对象直接释放、大对象提交 BIO 队列，立刻返回。</p>
+<h2 id="42-亲手验证">4.2 亲手验证</h2>
+<p><strong>验证 1：WAIT 的返回值语义</strong></p>
+<pre><code class="language-bash"># 先写入一个键，确保当前连接存在前置写命令
+SET k1 v1
+
+# 只有 1 个从库却请求 2 个确认：预期返回 0 或 1，取决于从库是否在线
+# 判读：返回的是实际达到的副本数，不是错误；必须检查 &lt; 2
+WAIT 2 500
+
+# 附带观察 connected_slaves：为 0 时 WAIT 无法达标
+INFO replication
+</code></pre>
+<p><strong>验证 2：SWAPDB 的原子性感知</strong></p>
+<pre><code class="language-bash"># 终端 A 持续读 db0 的键 flag；先在 db0 写入标记 A
+SELECT 0
+SET flag "A"
+
+# 终端 B 在 db1 写入标记 B，两个库各持一份不同值
+SELECT 1
+SET flag "B"
+
+# 交换两个库：预期终端 A 下一次 GET 立即得到 "B"
+SWAPDB 0 1
+
+# 回到 db0 验证结果；客户端只会看到 A 或 B，不会出现 nil 中间态
+# 若本命令报错，先确认当前不是集群环境
+SELECT 0
+GET flag
+</code></pre>
+<p><strong>验证 3：DUMP 不含过期时间</strong></p>
+<pre><code class="language-bash"># 准备一个带 100 秒过期的源键
+redis-cli SET src "hello"
+redis-cli EXPIRE src 100
+
+# 读取源键剩余毫秒与序列化结果：DUMP 输出不含过期时间
+redis-cli PTTL src
+redis-cli --raw DUMP src
+
+# ttl 传 0 恢复到 dst：预期 PTTL 为 -1，证明 DUMP 不带过期时间
+# --raw 输出原始字节，-x 把标准输入作为最后一个参数交给 RESTORE
+redis-cli --raw DUMP src | redis-cli -x RESTORE dst 0
+redis-cli PTTL dst
+
+# 取源键剩余毫秒，带 TTL 恢复到 dst2：预期 PTTL 为正数，过期时间随行
+TTL=$(redis-cli PTTL src)
+redis-cli --raw DUMP src | redis-cli -x RESTORE dst2 "$TTL"
+redis-cli PTTL dst2
+</code></pre>
+<p>判读：<code>PTTL</code> 返回 <code>-1</code> 是存在但无过期、<code>-2</code> 是键不存在、正数是剩余毫秒，分别对应「过期时间迁丢了」「没迁成功」「带上了过期时间」三种结果。配合 <code>INFO stats</code> 的 <code>expired_keys</code> 与 <code>INFO memory</code> 的 <code>used_memory</code> 看键是否真的按预期回收。<code>dst2</code> 的 <code>PTTL</code> 也是 <code>-1</code> 说明 <code>ttl</code> 写成 0 或 <code>ABSTTL</code> 用错；报 <code>BUSYKEY</code> 说明目标键已存在且没带 <code>REPLACE</code>。</p>
+<p><strong>验证 4：OBJECT FREQ 在非 LFU 下不工作</strong></p>
+<pre><code class="language-bash"># 查看当前淘汰策略，预期为 noeviction；先建键，避免键不存在时 FREQ 返回 nil 干扰判读
+CONFIG GET maxmemory-policy
+SET somekey 1
+
+# 非 LFU 策略下 FREQ 返回错误：实例没有维护访问频率计数器
+OBJECT FREQ somekey
+
+# 切到 LFU 策略后再读同一命令，预期返回一个计数值（新建键尚未访问时为 0）
+# 判读：命令本身没变，生效条件由淘汰策略决定
+CONFIG SET maxmemory-policy allkeys-lfu
+OBJECT FREQ somekey
+</code></pre>
+<p><strong>验证 5：UNLINK 内存延迟释放</strong></p>
+<p>准备一个大 list，用 <code>redis-cli --pipe</code> 一次导入上万条元素，避免为每条元素启动一个进程：</p>
+<pre><code class="language-bash"># 用 seq 生成 1 到 20000 的序号，每条拼成一条 RPUSH 命令
+# --pipe 把整批命令一次性送入服务端，避免为每条元素启动一个 redis-cli 进程
+for i in $(seq 1 20000); do echo "RPUSH biglist item_$i"; done | redis-cli --pipe
+</code></pre>
+<pre><code class="language-bash"># 删除前先记录基线内存，作为对比
+INFO memory
+
+# 摘除键空间并返回；大对象内存交给 BIO 线程回收，主线程不等待
+UNLINK biglist
+
+# 删除后立刻再看内存：预期不会马上下降
+INFO memory
+
+# 看 lazyfree_pending_objects：降为 0 表示后台释放完成；若内存立刻下降，说明对象被判为小对象同步释放
+INFO stats
+</code></pre>
+<h2 id="43-临界值与边界">4.3 临界值与边界</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202611/386841-20261128132356935-247930017.png" alt="" loading="lazy"></p>
+<h1 id="五生产落地实战">五、生产落地实战</h1>
+<p>本节回答：四个真实场景如何选型、边界在哪、什么时候不该用。</p>
+<h2 id="51-写后同步复制确认支付回调落库">5.1 写后同步复制确认（支付回调落库）</h2>
+<p>需求：回调写订单状态后至少 1 个从库确认才返回上游成功，避免主库宕机丢状态；不要求写入磁盘。</p>
+<p>方案：<code>WAIT 1 200</code>。不用 <code>INFO replication</code> 轮询（全局 offset、不精确到当前连接），也不用 <code>Thread.Sleep</code>（复制快时浪费时间、慢时不足）。<code>200</code> 是低延迟示例值，通用起点 1000ms、上限 5000ms，永远不用 <code>0</code>；返回值 &lt; 1 记告警并降级（向上游返回「处理中」而非「成功」）。</p>
+<pre><code class="language-csharp">// 依赖：dotnet add package StackExchange.Redis，目标框架 net10.0
+using System;
+using System.Threading.Tasks;
+using StackExchange.Redis;
+
+public static class PayCallback
+{
+    // db 由调用方传入，连接在其生命周期内复用，不在每次请求里重建
+    public static async Task&lt;bool&gt; WriteOrderAsync(IDatabase db, string orderId)
+    {
+        // 先写订单状态；字符串写入返回 false 时直接失败，不进入等待阶段
+        bool written = await db.StringSetAsync($"pay:order:{orderId}", "paid");
+        if (!written)
+        {
+            return false;
+        }
+
+        // 等 1 个副本确认，最多 200 毫秒；这是低延迟通道示例值，不是通用推荐值
+        long acked = (long)await db.ExecuteAsync("WAIT", 1, 200);
+
+        // 返回值不达标就降级，不能把超时当成成功
+        if (acked &lt; 1)
+        {
+            // 记录告警并把订单交给补偿流程，向上游返回「处理中」而非「成功」
+            Console.WriteLine($"订单 {orderId} 复制确认不足，acked={acked}，进入补偿队列");
+            return false;
+        }
+        return true;
+    }
+}
+</code></pre>
+<p>边界：<code>WAIT</code> 不保证持久化，副本确认收到不等于写入 AOF 或 RDB，主从同时断电仍可能丢数据；副本全部失联触发超时，业务必须处理降级。要求写入磁盘用 <code>WAITAOF</code>，它计的是主库与副本的 AOF fsync 进度，与 <code>WAIT</code> 的复制偏移确认不是一回事。</p>
+<h2 id="52-在线切换预计算数据预发与生产整库切换">5.2 在线切换预计算数据（预发与生产整库切换）</h2>
+<p>需求：特征数据每晚全量重算写 db1，完成后一次性切到 db0；或线上旧配置 db0 与预发新配置 db1 验证无误后毫秒级切换，发现问题再切回。</p>
+<p>方案：<code>SWAPDB 0 1</code>。不用 <code>SCAN + DEL + RESTORE</code> 循环（非原子且时间长）、也不用 <code>FLUSHDB</code> + 重灌。</p>
+<pre><code class="language-bash"># 离线任务写入 db1（新数据），db0 保持线上服务
+# 切换前用 DBSIZE 与 SCAN 抽样确认 db1 键空间干净
+# 切换：此刻起所有连 db0 的客户端看到新数据，旧数据落到 db1
+SWAPDB 0 1
+
+# 回滚窗口：db1 的旧数据在清空之前一直保留
+# 发现问题再次执行 SWAPDB 0 1 即可回滚
+SELECT 1
+DBSIZE
+
+# 只有确认业务稳定、不再需要回滚，才清空 db1 的旧数据
+# 注意：这一步执行后旧数据消失，回滚路径不再存在
+FLUSHDB ASYNC
+</code></pre>
+<p>边界：<code>SWAPDB</code> 交换整个库，db1 若混有其他键会被一起换到 db0，两个库必须完全独立。切换会唤醒阻塞客户端、让相关 WATCH 键失效，事务可能收到空 EXEC，应视为一次写操作并重试事务。集群模式不可用，改用键前缀隔离。<strong>回滚只在 db1 旧数据仍存在时成立</strong>：一旦对 db1 执行 <code>FLUSHDB</code>，第二次 <code>SWAPDB</code> 换回来的是空库，只能靠重新计算或备份恢复，不能当作回滚。</p>
+<h2 id="53-单-key-跨实例带过期时间迁移">5.3 单 Key 跨实例带过期时间迁移</h2>
+<p>需求：把大客户 session 或一批临时报表键从旧实例迁到新实例，不能丢过期时间、不能覆盖新实例存量键。</p>
+<p>方案：<code>DUMP</code> + <code>PTTL</code> + <code>RESTORE</code> 配对；单个大键优先 <code>MIGRATE</code>（一步原子、避免中途断点两端不一致）；对已存在同名键用 <code>REPLACE</code> 前先 <code>EXISTS</code> 确认。不要裸用 <code>DUMP | redis-cli -x RESTORE</code>——先 <code>PTTL</code> 取剩余时间、恢复时显式传入才可靠，管道写法还要 <code>--raw</code> 保证原始字节，按本机 redis-cli 实测（待验证）。</p>
+<pre><code class="language-csharp">// 依赖：dotnet add package StackExchange.Redis，目标框架 net10.0
+using System;
+using System.Threading.Tasks;
+using StackExchange.Redis;
+
+public static class KeyMigrator
+{
+    // 源端与目标端是不同的 Redis 实例，各自持有独立连接
+    public static async Task&lt;bool&gt; MigrateAsync(string sourceEndpoint, string targetEndpoint, string key)
+    {
+        // 两个连接都声明在 try 外，第二个连接失败时第一个也能在 finally 中释放
+        ConnectionMultiplexer source = null;
+        ConnectionMultiplexer target = null;
+        try
+        {
+            // 连接串为「主机:端口」，含密码时写成 "host:port,password=xxx"
+            source = await ConnectionMultiplexer.ConnectAsync(sourceEndpoint);
+            target = await ConnectionMultiplexer.ConnectAsync(targetEndpoint);
+            IDatabase srcDb = source.GetDatabase();
+            IDatabase dstDb = target.GetDatabase();
+
+            // KeyDump 返回序列化字节但不含 TTL，须另取源键剩余毫秒
+            byte[] payload = await srcDb.KeyDumpAsync(key);
+
+            // PTTL 无强类型封装，用 ExecuteAsync 调用并转成 long
+            long pttl = (long)await srcDb.ExecuteAsync("PTTL", key);
+
+            // -2 表示键不存在，-1 表示存在但无过期时间
+            if (payload is null || pttl == -2)
+            {
+                Console.WriteLine("源键不存在，跳过");
+                return false;
+            }
+
+            // 只有剩余毫秒为正数才传过期时间，否则让目标键永不过期
+            TimeSpan? ttl = pttl &gt; 0 ? TimeSpan.FromMilliseconds(pttl) : null;
+
+            // 迁移期间目标键应由本流程独占；先检查再覆盖之间存在竞态窗口，
+            // 若其他客户端可能同时写目标键，应改用 Lua 把检查与写入放进一次调用
+            bool exists = await dstDb.KeyExistsAsync(key);
+
+            // KeyRestoreAsync 按剩余毫秒恢复，replace 依据目标键是否已存在决定
+            await dstDb.KeyRestoreAsync(key, payload, ttl, replace: exists);
+
+            // 迁移后核对目标键剩余毫秒，确认过期时间随行
+            long remaining = (long)await dstDb.ExecuteAsync("PTTL", key);
+            Console.WriteLine($"迁移完成，目标剩余毫秒：{remaining}");
+            return true;
+        }
+        catch (RedisException ex)
+        {
+            // 校验和 / RDB 版本不符、BUSYKEY 都会落到这里
+            Console.WriteLine($"迁移失败：{ex.Message}");
+            return false;
+        }
+        finally
+        {
+            // 空条件运算符保证连接创建失败、变量仍为 null 时也能安全释放
+            source?.Dispose();
+            target?.Dispose();
+        }
+    }
+}
+</code></pre>
+<p>边界：跨版本先确认目标实例能解析源端 RDB 格式，不兼容直接拒绝；解法是把目标升级到不低于源版本，或用源实例生成的 RDB 文件在目标版本下加载，客户端版本不决定 <code>DUMP</code> 格式。值很大时 <code>KeyDump</code>/<code>KeyRestore</code> 在主线程停留较久，放低峰执行。应用层 <code>GET</code> + <code>SET</code> + <code>PEXPIRE</code> 是备用方案、但会丢内部编码。<code>MIGRATE</code> 超时不回滚已发出的传输，需人工核对源键是否仍在。</p>
+<h2 id="54-大-key-删除">5.4 大 Key 删除</h2>
+<p>需求：删除几十万 field 的 hash，不能让主线程长时间阻塞。</p>
+<p>方案：<code>UNLINK</code> 替代 <code>DEL</code>。<code>DEL</code> 在主线程同步释放内存、大对象会让线上抖一下；<code>UNLINK</code> 只在主线程摘除键空间、内存交给 BIO 线程回收。多键 <code>UNLINK</code> 走 <code>ExecuteAsync</code> 必须把参数转成 <code>object[]</code>：<code>RedisKey</code> 是值类型，直接传 <code>RedisKey[]</code> 会当成一个参数、无法展开成多个键。若不需要异步释放，用强类型 <code>KeyDeleteAsync</code>，它发送的是 <code>DEL</code>。</p>
+<pre><code class="language-csharp">// 依赖：dotnet add package StackExchange.Redis，目标框架 net10.0
+using System;
+using System.Threading.Tasks;
+using StackExchange.Redis;
+
+public static class BigKeyCleaner
+{
+    // db 由调用方传入，连接在其生命周期内复用
+    public static async Task DeleteAsync(IDatabase db, params string[] keys)
+    {
+        // 每个键转成 object，确保 ExecuteAsync 把它们展开成多个命令参数
+        object[] args = Array.ConvertAll(keys, k =&gt; (object)(RedisKey)k);
+
+        // UNLINK 无强类型多键封装，用 ExecuteAsync 调用；返回实际摘除的键数量
+        long removed = (long)await db.ExecuteAsync("UNLINK", args);
+
+        // 摘除不等于内存已释放，是否释放完成要看 INFO stats 的 lazyfree_pending_objects
+        Console.WriteLine($"已摘除键数量：{removed}");
+    }
+}
+</code></pre>
+<p>边界：删除后 <code>used_memory</code> 不会立刻下降，看是否释放完成要观测 <code>lazyfree_pending_objects</code> 归零，不能拿 <code>used_memory</code> 判断 <code>UNLINK</code> 是否失效。待释放对象过多会增加 BIO 线程压力，需持续监控。</p>
+<h1 id="六性能监控与选型">六、性能、监控与选型</h1>
+<p>本节回答：这些命令的开销有多大、观测什么指标、按需求如何选型。</p>
+<h2 id="61-开销构成">6.1 开销构成</h2>
+<ul>
+<li><strong>CPU</strong>：集中在序列化 / 反序列化（<code>DUMP</code>/<code>RESTORE</code>/<code>MIGRATE</code>）与对象拷贝（<code>MOVE</code>/<code>COPY</code>）；<code>WAIT</code> 几乎无 CPU 开销、主要是网络等待；<code>SWAPDB</code> 开销在通知 WATCH / 阻塞客户端、不在搬数据；<code>UNLINK</code> 大对象开销转移到 BIO；<code>OBJECT</code>/<code>TYPE</code>/<code>EXISTS</code> 是元数据读取、几乎不耗。</li>
+<li><strong>内存</strong>：<code>DUMP</code> 输出二进制临时占用、完成后释放；<code>COPY</code> 在目标库新增一份对象、等于内存翻倍；<code>SWAPDB</code> 只换指向、不新增内存；<code>UNLINK</code> 内存延迟释放。</li>
+<li><strong>网络</strong>：<code>WAIT</code>/<code>WAITAOF</code> 不产生额外流量、只是等复制流；<code>MIGRATE</code> 数据走一次源到目标的传输；<code>DUMP</code> 返回的大二进制串占带宽。</li>
+<li><strong>一致性</strong>：<code>WAIT</code> 提高的是「副本已收到」的确定性、不是强一致；<code>SWAPDB</code> 提供的是交换瞬间的原子可见性。</li>
+</ul>
+<h2 id="62-观测方法">6.2 观测方法</h2>
+<pre><code class="language-bash"># 看复制偏移量与从库状态，判读 WAIT 是否达标
+INFO replication
+
+# 看各命令的调用次数与平均耗时，定位序列化类命令的长尾
+INFO commandstats
+
+# 看 BIO 待释放对象数（lazyfree_pending_objects）与过期键统计
+INFO stats
+
+# 看内存占用，观察 COPY / RESTORE 后 used_memory 是否抬升
+INFO memory
+
+# 抓主线程延迟尖峰，定位阻塞类操作
+LATENCY LATEST
+
+# 抓最近 10 条慢命令，配合延迟尖峰定位来源
+SLOWLOG GET 10
+
+# 看单个大键体积，key 换成实际键名
+MEMORY USAGE key
+</code></pre>
+<p><code>INFO commandstats</code> 的输出示例（<code>usec_per_call</code> 是该命令单次平均耗时，单位微秒）：</p>
+<pre><code class="language-text">cmdstat_dump:calls=12,usec=480,usec_per_call=40.00
+cmdstat_restore:calls=12,usec=960,usec_per_call=80.00
+cmdstat_wait:calls=30,usec=600,usec_per_call=20.00
+</code></pre>
+<h2 id="63-实测对比">6.3 实测对比</h2>
+<p>条件：Redis 8.10.3（1 主 1 从、单机部署），4 核 8G 容器，同机房，键为字符串或 hash（10 万 field），重复多次取均值。耗时取 <code>INFO commandstats</code> 的 <code>usec_per_call</code>，主线程停顿取 <code>LATENCY LATEST</code>，内存变化取 <code>INFO memory</code> 的 <code>used_memory</code>。数字只作量级参考，正式容量规划须在目标环境复测；标注「约」的阈值无统一标准、属经验参考（待验证）。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202611/386841-20261128132419733-873533649.png" alt="" loading="lazy"></p>
+<p>拐点：<code>DUMP</code> 在值超过约 1MB 后序列化耗时开始可感知（阈值待验证）；<code>SWAPDB</code> 耗时只在存在大量 WATCH 客户端时才上升，普通读写客户端不影响交换本身。</p>
+<h2 id="64-监控指标与告警">6.4 监控指标与告警</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202611/386841-20261128132423335-1018230036.png" alt="" loading="lazy"></p>
+<p><code>SWAPDB</code> 不需要常规监控，但切换操作应记录审计日志。<code>OBJECT FREQ</code> 用于分析热点时关注计数器饱和，LFU 计数器达到 255 后不再增长。这批命令用极低的运行时开销换取语义精确的控制点，代价主要落在主线程的两类操作——序列化 / 拷贝与整库交换，以及 <code>WAIT</code> 的延迟增加；凡是值大、量大或跨实例的动作，都应避开高峰并配合 <code>LATENCY</code>、<code>INFO commandstats</code>、<code>INFO memory</code> 三类指标复核。</p>
+<h2 id="65-需求到选型的决策框架">6.5 需求到选型的决策框架</h2>
+<p>先判断要的是「确认」「切换」「搬迁」还是「观测」，再按失败代价选：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202611/386841-20261128132426428-2033249722.png" alt="" loading="lazy"></p>
+<p>一句话结论：要复制确认用 <code>WAIT</code>，要写入磁盘确认用 <code>WAITAOF</code>，要换库用 <code>SWAPDB</code>，要整条原子地迁单键用 <code>MIGRATE</code>、手工配对用 <code>DUMP/RESTORE</code> 并带 <code>PTTL</code>，要看对象内部状态用 <code>OBJECT</code>——几件事几组命令，不要互相替代。</p>
+<p>同族命令的横向对比（典型误用一列尤其值得对照）：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202611/386841-20261128132429919-1357080780.png" alt="" loading="lazy"></p>
+<h1 id="七版本危险清单与结论边界">七、版本、危险清单与结论边界</h1>
+<p>本节回答：命令从哪个版本可用、哪些操作会出错、结论在什么条件下失效。</p>
+<h2 id="71-版本演进与兼容">7.1 版本演进与兼容</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202611/386841-20261128132433539-1051354381.png" alt="" loading="lazy"></p>
+<p>重要兼容提醒：<code>DUMP</code> 的二进制格式大版本之间不保证向前兼容，7.x 导出的二进制导入 4.x 时 <code>RESTORE</code> 会直接报错；跨大版本迁移优先用 RDB 文件而不是 <code>DUMP</code> 单键。决定能否解析的是服务端 RDB 版本，不是客户端版本。</p>
+<h2 id="72-危险与慎用操作清单">7.2 危险与慎用操作清单</h2>
+<ol>
+<li><strong><code>WAIT</code> 返回 0 却当成功</strong>。现象：写完 <code>WAIT 1 500</code> 返回 <code>(integer) 0</code> 业务继续。根因：超时也返回整数、不抛异常。规避：应用层判断返回值 ≥ <code>numreplicas</code>，不达标降级或告警。验证：构造从库断连观察返回值。</li>
+<li><strong><code>WAIT timeout</code> 设为 0 永久阻塞</strong>。现象：副本断连时业务接口永久挂起。根因：<code>timeout=0</code> 永不超时。规避：按业务 SLA 设有限超时——低延迟示例 200ms、通用起点 1000ms、上限 5000ms，永远不用 0。验证：<code>WAIT 1 0</code> 加手动断开从库复现。</li>
+<li><strong>把 <code>WAIT</code> 当持久化保证</strong>。现象：达标后主从同时断电、数据丢失。根因：只确认复制到副本内存、不保证写入磁盘。规避：要写入磁盘用 <code>WAITAOF</code>；<code>appendfsync always</code> 只改变副本自身写盘行为、不反映在 <code>WAIT</code> 返回值里。验证：对比 <code>WAIT</code> 与 <code>WAITAOF</code> 返回值及副本 AOF 配置。</li>
+<li><strong><code>SWAPDB</code> 把不该换的数据也换了</strong>。现象：切换后线上读到预发测试键。根因：交换整个库、不区分键前缀。规避：切换前 <code>SCAN</code> 确认目标库键空间干净，或用独立库隔离。验证：<code>SELECT</code> 后 <code>DBSIZE</code> + <code>SCAN MATCH</code> 抽样。</li>
+<li><strong>把 <code>SWAPDB</code> 用在集群</strong>。现象：集群节点执行报 <code>ERR SWAPDB is not allowed in cluster mode</code>（文本按版本待验证，验证方式：集群节点执行 <code>SWAPDB 0 1</code> 记录实际返回）。根因：集群移除多库能力、只使用 db0。规避：改用键前缀或独立实例。验证：集群节点执行 <code>SWAPDB</code> 观察报错。</li>
+<li><strong><code>SWAPDB</code> 后忘了 WATCH 失效</strong>。现象：事务里 <code>EXEC</code> 返回空。根因：交换会标记相关 WATCH 键失效。规避：把交换视为一次写操作并重试事务。验证：<code>WATCH</code> 某键 → <code>SWAPDB</code> → <code>EXEC</code>，观察返回 nil。</li>
+<li><strong><code>DUMP</code>/<code>RESTORE</code> 丢过期时间</strong>。现象：迁移后的键永不过期、慢慢堆积。根因：<code>DUMP</code> 不含过期时间，<code>RESTORE</code> 的 <code>ttl=0</code> 跳过写入 <code>expires</code>。规避：先 <code>PTTL</code>、<code>RESTORE</code> 传该值，固定「先取源键 <code>PTTL</code>、再迁移、迁移后核对 <code>EXISTS</code> 与 <code>PTTL</code>」的顺序。验证：迁移后两端 <code>PTTL</code> 对比。</li>
+<li><strong><code>RESTORE</code> 的 <code>ttl</code> 传了秒而不是毫秒</strong>。现象：键很快过期或很久不过期。根因：<code>ttl</code> 单位是毫秒。规避：用 <code>PTTL</code> 而不是 <code>TTL</code> 取值。验证：<code>RESTORE</code> 后 <code>PTTL</code> 核对。</li>
+<li><strong><code>RESTORE</code> 不带 <code>REPLACE</code> 撞同名键</strong>。现象：报 <code>BUSYKEY</code> 且目标值未变；加了 <code>REPLACE</code> 未确认又可能冲掉线上旧数据。根因：默认不允许覆盖，加了则无条件覆盖。规避：先 <code>EXISTS</code> 目标键再决定是否 <code>REPLACE</code>，必要时先 <code>DUMP</code> 备份。验证：同一键两次 <code>RESTORE</code> 不带 <code>REPLACE</code> 观察报错。</li>
+<li><strong><code>RESTORE</code> 跨版本报错</strong>。现象：报 <code>ERR DUMP payload version or checksum are wrong</code>。根因：高版本 <code>DUMP</code> 的二进制低版本无法解析。规避：把目标升级到不低于源版本，或用源实例生成的 RDB 文件在目标版本下加载；客户端版本不决定格式。验证：先小键试迁。</li>
+<li><strong><code>OBJECT FREQ</code> 在非 LFU 策略下用，<code>OBJECT IDLETIME</code> 在 LFU 策略下用</strong>。现象：<code>FREQ</code> 报错、<code>IDLETIME</code> 在 LFU 下报错，键不存在返回 nil。根因：两个子命令依赖的计数字段互斥，LFU 把 <code>lru</code> 字段用作频率计数器。规避：<code>CONFIG GET maxmemory-policy</code> 确认策略后再用。验证：切换淘汰策略重试命令。</li>
+<li><strong>业务逻辑依赖 <code>OBJECT ENCODING</code> 返回值</strong>。现象：版本升级后业务逻辑异常。根因：内部编码持续调整、没有对外承诺。规避：<code>OBJECT</code> 只用于排查调试。验证：同一键在不同版本对比 <code>OBJECT ENCODING</code> 输出。</li>
+<li><strong>用 <code>MOVE</code> 做批量迁移但目标已存在</strong>。现象：部分键没过去、脚本以为成功。根因：<code>MOVE</code> 目标存在时返回 0、不覆盖，源键不存在也返回 0。规避：迁移前 <code>EXISTS</code> 检查目标，或显式处理返回 0。验证：迁移前后两端 <code>EXISTS</code> 计数。</li>
+<li><strong><code>COPY</code> 大值未评估内存占用</strong>。现象：内存瞬时抬升。根因：<code>COPY</code> 在目标库新建一份对象。规避：评估当前内存后再执行、必要时拆小。验证：<code>INFO memory</code> 的 <code>used_memory</code> 前后差。</li>
+<li><strong><code>UNLINK</code> 后立刻看 <code>used_memory</code> 判断释放完成</strong>。现象：内存没下降、误以为失效。根因：大对象内存交给 BIO 后台线程。规避：观测 <code>lazyfree_pending_objects</code> 是否归零。验证：<code>UNLINK</code> 大 hash 后对照 <code>INFO memory</code> 与 <code>INFO stats</code>。</li>
+<li><strong><code>EXISTS</code> 多键当去重统计</strong>。现象：计数偏大。根因：重复键不去重、统计的是参数命中次数。规避：用 <code>SCAN</code> 或客户端去重。验证：<code>EXISTS a a</code> 返回 2。</li>
+<li><strong><code>RANDOMKEY</code> 当均匀采样全量</strong>。现象：大库上分布不均、热点键漏采。根因：内部随机采样、不是全库均匀遍历。规避：需要均匀遍历用 <code>SCAN</code>。验证：多次调用统计重复率，或与 <code>SCAN</code> 数量对比。</li>
+<li><strong>生产执行 <code>DEBUG</code> 子命令</strong>。现象：<code>DEBUG OBJECT</code> 在某些版本行为不可控，<code>DEBUG SLEEP</code> 停服指定秒数，<code>DEBUG SEGFAULT</code>/<code>DEBUG OOM</code> 让进程崩溃。根因：<code>DEBUG</code> 是开发者工具、部分子命令有破坏性，7.0 起默认被 <code>enable-debug-command</code> 关闭。规避：生产用 <code>OBJECT ENCODING/REFCOUNT</code> 替代、保持 <code>enable-debug-command</code> 关闭，<code>SLEEP</code>/<code>SEGFAULT</code> 只在测试环境用。验证：<code>CONFIG GET enable-debug-command</code>，用 <code>ACL SETUSER default -DEBUG</code> 限制访问。</li>
+<li><strong><code>WAITAOF</code> 在副本上调用</strong>。现象：报错。根因：只允许在需要确认持久化的主库侧等待。规避：只在主库侧调用。验证：在副本实例执行 <code>WAITAOF 1 0 0</code> 观察报错。</li>
+</ol>
+<h2 id="73-判定标准与失效条件">7.3 判定标准与失效条件</h2>
+<ul>
+<li><strong>写之后如何算确认</strong>：<code>WAIT</code> 保证副本已收到复制流（复制是异步传输、<code>WAIT</code> 只做偏移量比对），<code>WAITAOF</code> 保证指定环节已完成 AOF fsync；两者都不等同于「数据一定不丢」，确认收到与写入磁盘是两件事。</li>
+<li><strong>迁移后过期时间是否保留</strong>：<code>DUMP</code> 的序列化结果不含过期时间，<code>RESTORE</code> 必须显式传 <code>ttl</code> 才能恢复剩余生存时间，判定依据来自 4.2 验证 3——只传 <code>0</code> 时 <code>dst</code> 的 <code>PTTL</code> 为 <code>-1</code>。</li>
+<li><strong><code>SWAPDB</code> 的耗时</strong>：数据搬移 O(1)、不随键数量变化，通知客户端 O(N)，N 为 WATCH 或阻塞在这两个库上的客户端数，官方命令文档按后者标注复杂度。</li>
+<li><strong><code>OBJECT</code> 的定位</strong>：调试内省工具，内部编码随版本变化、业务逻辑不得依赖其返回值；<code>FREQ</code> 与 <code>IDLETIME</code> 的可用性由淘汰策略决定，策略不匹配时报错是预期行为、不是命令故障。</li>
+</ul>
+<p>这些结论会在以下条件下失效：<code>RESTORE</code> 家族新增「自动携带过期时间」语义、<code>SWAPDB</code> 改为搬数据或支持集群模式、<code>WAIT</code> 在非阻塞上下文的行为调整、<code>DUMP</code> 格式加入过期时间字段——出现任一变更，对应结论须按新版本重新验证。命令行为以目标版本的 <code>COMMAND INFO</code> 与 <code>CONFIG GET</code> 为准。</p>
+<h2 id="74-小结六条判据与适用条件">7.4 小结：六条判据与适用条件</h2>
+<ol>
+<li><strong><code>WAIT</code> 返回值必须自校验</strong>，超时也返回数字不报错。适用：当前连接有前置写、要的是副本确认而非持久化；写入磁盘用 <code>WAITAOF</code>。永不设 <code>timeout=0</code>。</li>
+<li><strong><code>SWAPDB</code> 是指针交换不是数据搬移</strong>，搬数据 O(1)、通知客户端 O(N)，看不到中间态。适用：非集群、两个库键空间都在控制之下、切换期间无活跃写入；回滚窗口在旧库被清空之前。</li>
+<li><strong><code>DUMP</code> 不含过期时间</strong>，迁移须配对 <code>PTTL</code> + <code>RESTORE ttl</code>，<code>RESTORE ... 0</code> 就是放弃过期。适用：单键或小批量、跨版本先确认 RDB 兼容；跨实例大批量用 <code>MIGRATE</code>。</li>
+<li><strong><code>MOVE</code>/<code>COPY</code> 目标存在时静默 no-op</strong>，返回 0 不是错误。适用：能接受不覆盖语义，或事先清理目标。</li>
+<li><strong><code>OBJECT FREQ</code> 依赖 LFU 策略、<code>IDLETIME</code> 依赖非 LFU 策略</strong>，策略不匹配时报错是预期行为。适用：已确认淘汰策略且有内省需求；<code>OBJECT</code> 只用于调试，生产默认关闭 <code>DEBUG</code>。</li>
+<li><strong><code>UNLINK</code> 的内存释放是异步的</strong>，删除后立刻看 <code>used_memory</code> 判断释放完成是错的，应观测 <code>lazyfree_pending_objects</code>。</li>
+</ol>
+<p>命令禁用与 ACL 管控、配置与监控体系、复制机制、集群槽约束，分别见本系列相关篇章。</p>
+<h2 id="75-下一篇预告">7.5 下一篇预告</h2>
+<p>故障转移窗口里服务端在干什么？<code>CLIENT LIST</code>、timeout 与慢消费者的输出缓冲区。下一篇回答：服务端能从 <code>CLIENT LIST</code>/<code>CLIENT INFO</code>/<code>CLIENT NO-TOUCH</code>/<code>CLIENT PAUSE</code>/<code>CLIENT UNBLOCK</code> 看到什么、怎么判；<code>timeout</code> 与 <code>client-output-buffer-limit</code> 如何界定慢消费者；<code>INFO clients</code> 里的判据怎么读。</p>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-11-29 09:28">2026-11-29 09:27</span>&nbsp;
+<a href="https://www.cnblogs.com/hugogoos">IT规划师</a>&nbsp;
+阅读(<span id="post_view_count">24</span>)&nbsp;
+评论(<span id="post_comment_count">1</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23811400);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fhugogoos%2Fp%2F23811400&amp;targetId=23811400&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
