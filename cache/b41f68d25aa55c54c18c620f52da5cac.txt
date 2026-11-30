@@ -1,0 +1,434 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/taotaoi/p/23803490" title="发布于 2026-11-30 19:16">
+    
+
+    <span role="heading" aria-level="2">用 Fody 改写方法体IL实现切面</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                <div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<h3 id="1前言">1.前言</h3>
+<p>最开始使用 <code>Fody</code>是在给业务服务做 <code>OpenTelemetry</code> 埋点封装。业务项目引用这套封装之后，一次请求从进站、业务方法、出站 HTTP、到 SQL，会串成同一条 <code>Trace</code>，再通过 <code>OTLP</code> 送到 <code>Collector</code>，不过这里不准备针对可观测和链路追踪继续展开，只是说下背景。</p>
+<p>本质就是在业务方法执行前后，维护 <code>Active Span</code>当然这类埋点能力，例如你写了一个业务方法，标记<code>[EventTracking]</code></p>
+<pre><code class="language-.cs">[EventTracking]
+public string Hello(string name)
+{
+    return "hi " + name;
+}
+
+</code></pre>
+<p>通过这个库之后会变成</p>
+<pre><code class="language-.cs">[EventTracking]
+public string Hello(string name)
+{
+  	// 一开始做点事 
+    try
+    {
+        result = $Rougamo_Hello(name);    //执行用户代码
+    }
+    catch (Exception exception)
+    {
+        // 抛异常时
+	      // 离开方法
+        throw;
+    }
+    // 正常返回时
+ 		// 离开方法
+    return result;
+}
+
+private string $Rougamo_Hello(string name)
+{
+    return "hi " + name;   // 你写的代码，原样留着
+}
+</code></pre>
+<p>如果你理解，在这我提前说一下，本质上用动态代理同样可以实现同样的切面，但是切面仅仅只是Fody的一个特性，<strong>更厉害的是它可以直接修改 DLL 的 IL 字节码</strong></p>
+<p>那时候顺着代码只是简单看了下，发现是基于一个开源库<a href="https://github.com/inversionhourglass/Rougamo" target="_blank" rel="noopener nofollow">Rougamo</a> 再次封装的，不是直接使用<code>Fody</code>来做的，后面就没看了，感兴趣的可以去看看。封装层级如下：</p>
+<div class="mermaid">flowchart LR
+    subgraph app["业务代码"]
+        marks["[EventTracking] / ITrack"]
+    end
+    subgraph aspect["自己写的切面"]
+        attr["EventTrackingAttribute : MoAttribute"]
+    end
+    subgraph weave["编译后织入"]
+        rougamo["Rougamo.Fody：真正改方法 IL 的 weaver"]
+        fody["Fody：宿主，负责调用 weaver"]
+        cecil["Mono.Cecil：读写程序集、改 IL"]
+    end
+    marks --&gt; attr
+    attr --&gt; rougamo
+    rougamo --&gt; fody
+    fody --&gt; cecil
+    classDef danger fill:red,stroke:firebrick,color:white
+    class weave danger
+
+</div><h3 id="2abp框架使用fodyweaversxml">2.ABP框架使用FodyWeavers.xml</h3>
+<p>关于这个埋点的就这样吧，大概介绍下就行。由于项目是使用ABP vNEXT 框架的，我在使用<code>ABP Studio</code>创建类的时候。发现类库默认会带一个叫 <code>FodyWeavers.xml</code> 的文件。打开以后，里面有这么一行：</p>
+<pre><code class="language-xml">&lt;ConfigureAwait ContinueOnCapturedContext="false" /&gt;
+</code></pre>
+<p>比较感兴趣就去特意了解学习了下。前面介绍动态代理时，我们让调用先经过代理对象，再由代理决定什么时候进入原方法。拿日志举例，代理可以在调用前、调用后各记一条。这种方式适合处理方法调用的边界。但如果需求变成把某个方法内部的每个 <code>await</code> 都改成 <code>await xxx.ConfigureAwait(false)</code>，代理拿到的是方法调用和返回的 <code>Task</code>，并不能修改原方法本身写的代码.</p>
+<p>ABP就有这样的例子，它在 <code>Volo.Abp.Core</code> 导了一份 <code>configureawait.props</code>，把异步等待的约定接入 Release 构建，说白了，他想做的事情就是给所有的异步等待方法在后面加<code>.ConfigureAwait(false)</code>。</p>
+<pre><code class="language-.cs">//这是你自己写的代码
+public Task Execute()
+{
+	await SomeAsyncWork()
+}
+
+//执行时需要是下面这样
+public Task Execute()
+{
+	await SomeAsyncWork().ConfigureAwait(false);
+}
+</code></pre>
+<p>暂时别关注为什么要加<code>.ConfigureAwait(false)</code> 咱们不讨论异步状态机的知识点，搞不清楚也没关系，现在关注点只需要放在用什么手段可以改我的代码？因为我的代码已经在我磁盘上写好了，你咋改呢？先接着看</p>
+<h3 id="3举个小例子">3.举个小例子</h3>
+<p>先把问题缩小一点，我想让<code>PrintSomeMsg()</code>方法执行前使用<code>Console.WriteLine</code>输出一行标记</p>
+<pre><code class="language-csharp">public static void PrintSomeMsg()
+{
+    Console.WriteLine("Are you ok?");
+  
+    Console.WriteLine("今天是2026年11月27日");
+}
+</code></pre>
+<p>如果多个方法都要加相同的输出，就会出现一大堆重复语句，这时我们想能不能给方法打一个特性，只要标记了的在运行时，先打印 <code>Are you ok?</code>字符然后在执行后面的代码，如果能这样就优雅了不少。</p>
+<pre><code class="language-csharp">[SayOK]
+public static void PrintSomeMsg()
+{
+    Console.WriteLine("今天是2026年11月27日");
+}
+</code></pre>
+<p>但特性只是标记，光把 <code>[SayOK]</code> 写上去，CLR肯定不会替我们执行那行输出，那谁来读取这个标记，又怎么让方法多做一件事？</p>
+<h3 id="3fody-执行过程">3.Fody 执行过程</h3>
+<h4 id="1emit-运行时生成方法">1.Emit 运行时生成方法</h4>
+<p>这里就要从 IL 说起，C# 代码编译后会成为程序集，方法体也会变成 IL指令，前面做动态代理时如果接触过 <code>Reflection.Emit</code>应该对 <code>OpCodes</code>、<code>ILGenerator.Emit(...)</code> 这些 API 有印象，它们可以在<strong>运行时生成新的动态方法或类型</strong>，写出方法体的 IL</p>
+<p><strong>方法及IL</strong></p>
+<p><img src="https://img2024.cnblogs.com/blog/1264751/202611/1264751-20261127152816705-1520540900.png" alt="image" loading="lazy"></p>
+<p>下面几行会在运行时生成一个新方法，并给它写入加载字符串、调用 <code>WriteLine</code>、返回的 IL</p>
+<pre><code class="language-csharp">using System.Reflection.Emit;
+
+static Action BuildSayHiMethod()
+{
+    var method = new DynamicMethod("SayHihHi", typeof(void), Type.EmptyTypes);
+    var il = method.GetILGenerator();
+    
+    il.Emit(OpCodes.Ldstr, "HI  hi");
+    il.Emit(OpCodes.Call, typeof(Console).GetMethod(
+        nameof(Console.WriteLine), new[] { typeof(string) })!);
+    il.Emit(OpCodes.Ret);
+
+    return (Action)method.CreateDelegate(typeof(Action));
+}
+
+var sayHi = BuildSayHiMethod();
+sayHi();
+</code></pre>
+<p>上面这个代码，运行时会生成并执行一个新的 <code>SayHihHi()</code>方法，不会把项目中原有的 <code>PrintSomeMsg()</code> 改掉。</p>
+<p>而<code>Fody</code> 处理的是另一份东西，<strong>已经被 C# 编译器生成的程序集</strong>，Fody会把这个过程接入 <code>MSBuild</code>在编译构建过程中加载编织器，也就是<code>Weaver</code>，再由<code>Weaver</code> 读取并修改目标方法的 IL，最后留下改写后的程序集。</p>
+<p>整个过程可以按时间顺序理解：</p>
+<div class="mermaid">flowchart LR
+    src["写 C# 源码&lt;br/&gt;在 PrintSomeMsg() 上标 [SayOK]"]
+    csc["C# 编译器"]
+    dll1["生成 DLL&lt;br/&gt;里面是原始的 PrintSomeMsg()"]
+    weave["Fody 加载自定义 Weaver&lt;br/&gt;Weaver 用 Mono.Cecil 修改 IL"]
+    dll2["得到新的 DLL&lt;br/&gt;方法里多了新增指令"]
+    run[".NET 运行程序"]
+    exec["调用 PrintSomeMsg()&lt;br/&gt;先执行新增逻辑，再执行原有代码"]
+
+    src --&gt; csc --&gt; dll1 --&gt; weave --&gt; dll2 --&gt; run --&gt; exec
+
+</div><p><code>Fody</code> 负责把编织过程接进代码编译的流程然后加载 Weaver 。但是给哪些方法插入什么代码由具体的 <code>Weaver</code> 决定。例如 <code>PropertyChanged.Fody</code> 会在属性 setter 中加入变更通知，我们也可以写自己的 <code>Weaver</code>。</p>
+<h4 id="2编译相关概念梳理">2.编译相关概念梳理</h4>
+<p>我相信如果有细心或者一点基础的小伙伴，在看到 <strong>动态代理、Emit、源生成器、Fody、以及.NET8自带的Interceptor</strong> 时肯定会和我一样一脸懵逼，这么多东西到底有啥区别，那么下面把嘴张开：</p>
+<ol>
+<li>
+<p><strong><code>Fody做IL织入</code></strong>，它发生在程序已经编译成程序集之后、整个构建结束之前，它修改的是目标模块中的方法体IL代码以及程序集的元数据，说到元数据，如果你使用反射拿到的就是织入之后的内容，或者你反编译dll后你会发现和你源码是不太一样的。</p>
+</li>
+<li>
+<p><strong><code>Reflection.Emit</code></strong>发生在程序运行时，它做的事情就是运行时创建生成IL代码，然后把它编译成委托再调用这个委托来执行逻辑，不过我之前在工作中用的时候使用.NET7 发现它生成的东西不能保存到文件，后面查资料才知道<code>DynamicMethod</code> 只能驻留内存，TypeBuilder 在 .NET 5~8 只支持内存运行，不过我又重新查了资料再.NET9 之后使用 PersistedAssemblyBuilder 又可以保存为全新 dll了</p>
+</li>
+<li>
+<p><strong><code>Source Generator</code></strong> 发生在 C# 编译过程中，它增加的是参与编译的源代码，原理就是Roslyn，但是Roslyn不局限于只做这个，感兴趣可以看我之前关于roslyn的分享</p>
+</li>
+<li>
+<p><strong><code>C# 12中的Interceptor </code></strong>在 C# 编译过程中跟<code>Source Generator</code> 一起配合，替换源码里指定的调用点，把原来的方法调用直接改成调用拦截器方法，不过原方法本身不变，变的是调用的地方，简单说就是编译时修改调用这个方法的代码，只不过他和<code>Fody</code>的区别是它是官方在csc编译语法树时完成的</p>
+</li>
+<li>
+<p><strong><code>运行时代理 和 IInterceptor</code></strong> 发生在程序运行时，它动态生成代理类型实现方法拦截，底层几乎多半也是<code>Emit</code>，但是一些AOP框架做了封装，好处就是对业务代码友好，不用手撸Emit相关的代码语法，因为那玩意之前没有AI的时候确实很让人头疼，<strong>写的人需要理解IL执行栈的规则，你才能通过 C# API 拼出正确的指令，不过话说回来就算有了AI，如果你不知道原理，你写出来我不否认能用，但是你也不能否认只有AI能维护了</strong>。</p>
+</li>
+</ol>
+<p>如果要做切面，他们的目标都是一致的，只是五种做法动手的时机和改动的对象不一样而已</p>
+<p><img src="https://img2024.cnblogs.com/blog/1264751/202605/1264751-20260524185911365-1045629049.png" alt="image" loading="lazy"></p>
+<p><u><strong>感兴趣的小伙伴可以了解下C#代码的编译流程，体会一下什么叫鸡生蛋蛋生鸡，用 C# 写出来的编译器，去编译 C# 代码，才让很多以前根本做不到、或者很难做的技术有了解决办法</strong></u>。</p>
+<p>所以上面介绍的这几种技术的概念也不是完全并列的，动态代理可以借助 <code>Reflection.Emit</code> 生成代理类，但无论代理类怎么生成，调用都要经过代理对象，而Fody 又可以改写目标程序集中的方法体。所以使用 Fody 即使调用方直接调用 <code>PrintSomeMsg()</code>，新增切面的逻辑代码也已经在目标方法体里面了</p>
+<h3 id="4-自定义实现weaver">4. 自定义实现Weaver</h3>
+<p><strong>1.以 <code>.NET 8</code> 为例用三个项目实现开头聊的`SayOk相关的内容</strong></p>
+<blockquote>
+<p><strong>如果你感兴趣，又不想手撸，你可以把我这个搭建例子的步骤，直接作为提示词给到Codex帮你生成，我已经手敲了一次，所以大伙没必要再浪费时间了，认真理解思路就行。</strong></p>
+</blockquote>
+<pre><code class="language-text">FodySample/
+├── FodySample.Contracts/
+│   ├── FodySample.Contracts.csproj
+│   └── SayOKAttribute.cs # 给业务代码使用的标记
+├── MyCustom.Fody/
+│   ├── MyCustom.Fody.csproj
+│   └── ModuleWeaver.cs # 构建时改写 IL
+└── FodySample.App/
+    ├── FodySample.App.csproj
+    ├── FodyWeavers.xml  # 启用哪个 Weaver
+    └── Program.cs  # 调用被标记的方法
+</code></pre>
+<p>可以在<code>MyCustom.Fody.csproj</code>引入包<code>Fody</code> 和 <code>FodyHelpers</code> ，反正最终我demo的版本分别是6.8.1和6.9.3，但一般在Demo入口或者应用要引用 <code>Fody</code> 核心包，具体的编织器项目引用的是 <code>FodyHelpers</code></p>
+<p><strong>2.用 SayOKAttribute 标出要改的方法</strong></p>
+<p><code>FodySample.Contracts/SayOKAttribute.cs</code>：</p>
+<pre><code class="language-csharp">namespace FodySample.Contracts;
+[AttributeUsage(AttributeTargets.Method)]
+public sealed class SayOKAttribute : Attribute
+{
+}
+</code></pre>
+<p>它的作用就是我们可以在方法上写 <code>[SayOK]</code>让这个信息进入编译后的程序DLL，在特性类中里没有打印语句<code>FodySample.Contracts.csproj</code> 就作为一个普通类库就可以了</p>
+<p><strong>3.在 ModuleWeaver 里找到方法，插入两条 IL</strong></p>
+<p>在<code>MyCustom.Fody.csproj</code>里面实现<code>BaseModuleWeaver</code>编写插件，定义一个类叫<code>ModuleWeaver.cs</code> 然后重写<code>Execute()</code></p>
+<pre><code class="language-csharp">using Fody;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
+
+namespace MyCustom.Fody;
+
+public class ModuleWeaver : BaseModuleWeaver
+{
+    public override void Execute()
+    {
+        var consoleType = FindTypeDefinition("System.Console");
+        if (consoleType is null)
+        {
+            Log.Error("找不到 System.Console");
+            return;
+        }
+
+        var writeLine = consoleType.Methods
+            .FirstOrDefault(m =&gt;
+                m.Name == nameof(Console.WriteLine) &amp;&amp;
+                m.Parameters.Count == 1 &amp;&amp;
+                m.Parameters[0].ParameterType.FullName == "System.String");
+
+        if (writeLine is null)
+        {
+            Log.Error("找不到 Console.WriteLine(string)");
+            return;
+        }
+
+        var writeLineRef = ModuleDefinition.ImportReference(writeLine);
+
+        foreach (var type in ModuleDefinition.Types)
+        {
+            if (type.IsModuleType || type.IsCompilerGenerated)
+                continue;
+
+            foreach (var method in type.Methods)
+            {
+                var hasSayOkAttr = method.CustomAttributes.Any(attr =&gt;
+                    attr.AttributeType.FullName == "FodySample.Contracts.SayOkAttribute");
+
+                if (!hasSayOkAttr || !method.HasBody || method.Body.Instructions.Count == 0)
+                    continue;
+
+                var il = method.Body.GetILProcessor();
+                var firstOp = method.Body.Instructions[0];
+
+                il.InsertBefore(firstOp, Instruction.Create(OpCodes.Ldstr, "Are you ok?"));
+                il.InsertBefore(firstOp, Instruction.Create(OpCodes.Call, writeLineRef));
+
+                Log.Info($"给方法 [{type.FullName}.{method.Name}] 织入了SayOk打印");
+            }
+        }
+    }
+
+    public override IEnumerable&lt;string&gt; GetAssembliesForScanning()
+    {
+        yield return "System.Private.CoreLib";
+        yield return "System";
+    }
+}
+
+</code></pre>
+<p>这段代码看着挺多的其实确实一点也不简单，但是你认真看主线就只有三步</p>
+<ol>
+<li>
+<p>找到带 <code>[SayOk]</code> 的方法</p>
+</li>
+<li>
+<p>找到 <code>Console.WriteLine(string)</code></p>
+</li>
+<li>
+<p>把调用它的 IL 放到原方法第一条指令之前。</p>
+</li>
+</ol>
+<p><code>ModuleDefinition</code> 就是需要处理的程序集，<code>Execute()</code> 遍历所有类型跟方法，靠特性的fullName筛选找到目标，<code>HasBody</code> 就是跳过没有实现的方法例如抽象方法、接口或者extern 外部方法 。</p>
+<p><code>FindTypeDefinition</code> 去找 <code>Console</code>类<code>ImportReference</code> 导入方法using引用，<code>GetAssembliesForScanning</code>作用是 Fody 去哪程序集找Console这个类型，因为Console它属于BCL，所以这里是System.Private.CoreLib 和 System，目的就是保证插进去的 IL 代码是可以跑起来的。</p>
+<hr>
+<p><strong>4.让项目在构建时加载 Weaver</strong></p>
+<p>先写 <code>FodySample.App/Program.cs</code>：</p>
+<pre><code class="language-csharp">using FodySample.Contracts;
+
+namespace FodySample.App;
+
+internal static class Program
+{
+    private static void Main() =&gt; PrintSomeMsg();
+
+  [SayOK]
+  public static void PrintSomeMsg()
+  {
+      Console.WriteLine("今天是2026年11月27日");
+  }
+}
+</code></pre>
+<p>这个时候 <code>PrintSomeMsg()</code> 只能打印日期输出，那么接下来我们让构建过程找到咱们上面自定义 <code>Weaver</code>。<code>FodySample.App/FodyWeavers.xml</code> 写成：</p>
+<pre><code class="language-xml">&lt;Weavers&gt;
+  &lt;MyCustom /&gt;
+&lt;/Weavers&gt;
+</code></pre>
+<p>最后再配置项目文件 <code>FodySample.App/FodySample.App.csproj</code>：</p>
+<pre><code class="language-xml">&lt;Project Sdk="Microsoft.NET.Sdk"&gt;
+  &lt;PropertyGroup&gt;
+    &lt;OutputType&gt;Exe&lt;/OutputType&gt;
+    &lt;TargetFramework&gt;net8.0&lt;/TargetFramework&gt;
+    &lt;ImplicitUsings&gt;enable&lt;/ImplicitUsings&gt;
+  &lt;/PropertyGroup&gt;
+
+  &lt;ItemGroup&gt;
+    &lt;PackageReference Include="Fody" Version="6.8.1" PrivateAssets="all" /&gt;
+    &lt;ProjectReference Include="..\FodySample.Contracts\FodySample.Contracts.csproj" /&gt;
+    &lt;WeaverFiles Include="..\MyCustom.Fody\bin\$(Configuration)\net8.0\MyCustom.Fody.dll" /&gt;
+  &lt;/ItemGroup&gt;
+
+  &lt;Target Name="EnsureWeaverBuilt" BeforeTargets="BeforeBuild"&gt;
+    &lt;MSBuild 
+      Projects="..\MyCustom.Fody\MyCustom.Fody.csproj"
+      Targets="Restore;Build"
+      Properties="Configuration=$(Configuration)" /&gt;
+  &lt;/Target&gt;
+&lt;/Project&gt;
+
+</code></pre>
+<ol>
+<li>
+<p><code>ProjectReference</code> 项目引用Contracts 项目，保证应用能使用 <code>[SayOK]</code></p>
+</li>
+<li>
+<p><code>WeaverFiles</code> 告诉 Fody 编织器 DLL 在哪里，<code>EnsureWeaverBuilt</code> 会先被还原和构建。</p>
+</li>
+<li>
+<p><code>FodyWeavers.xml</code> 中的 <code>&lt;MyCustom /&gt;</code> 决定这次构建实际执行哪个 Weaver，但是这里有2个坑</p>
+<p>如果类库只有一个<code>Weaver</code>就可以用程序集名，如果一个类库下有多个Weaver的实现，就需要在引入时调整一下</p>
+<pre><code class="language-xml">&lt;WeaverFiles Include="..\MyCustom.Fody\bin\$(Configuration)\net8.0\MyCustom.Fody.dll"&gt;
+  &lt;WeaverClassNames&gt;MethodWeaver;PropertyWeaver&lt;/WeaverClassNames&gt;
+&lt;/WeaverFiles&gt;
+</code></pre>
+<p>然后再xml中引用</p>
+<pre><code class="language-xml">&lt;Weavers&gt;
+  &lt;MethodWeaver /&gt;
+  &lt;PropertyWeaver /&gt;
+&lt;/Weavers&gt;
+</code></pre>
+<p>还有一个坑就是<code>FodyWeavers.xml</code>中</p>
+<ul>
+<li>最后一段如果是 <code>.Fody</code>就去掉这一段例如<code>MyCustome.Fody.dll</code> 写成 <code>&lt;MyCustome /&gt;</code>，<code>MyCustome.AAA.Fody.dll</code> 写成 <code>&lt;MyCustome.AAA /&gt;</code></li>
+<li>最后一段不是 <code>.Fody</code>的话 XML就用完整文件名，例如<code>MyCustome.AAA.dll</code> 写成 <code>&lt;MyCustome.AAA /&gt;</code>。</li>
+</ul>
+</li>
+</ol>
+<p>现在直接运行就会输出</p>
+<pre><code class="language-bash">dotnet run --project FodySample.App/FodySample.App.csproj
+
+Are you ok?
+今天是2026年11月27日
+</code></pre>
+<h3 id="5统一加上-configureawaitfalse">5.统一加上 ConfigureAwait(false)</h3>
+<blockquote>
+<p>看了上面的过程和举例子，我们再回过头看ABP框架 用的 <code>ConfigureAwait.Fody</code> 就算不知道细节，但是大概流程就知道他做啥的，反正要么改代码要么加代码</p>
+</blockquote>
+<h4 id="1设置后的样子">1.设置后的样子</h4>
+<p>假设咱们有这样的异步方法</p>
+<pre><code class="language-csharp">public async Task&lt;int&gt; GetValueAsync()
+{
+    await Task.Delay(10);
+    await Task.Delay(20).ConfigureAwait(true);
+    return 42;
+}
+</code></pre>
+<p>如果想要都采用 <code>ConfigureAwait(false)</code>给<strong>方法内部符合条件的 <code>await</code> 表达式</strong>设置它，<code>ConfigureAwait.Fody</code> 官方提供了一个库</p>
+<pre><code class="language-csharp">public async Task&lt;int&gt; GetValueAsync()
+{
+    await Task.Delay(10).ConfigureAwait(false);
+    await Task.Delay(20).ConfigureAwait(true); // 如果显式写了，就保留不动，没写的全加上
+    return 42;
+}
+</code></pre>
+<h4 id="4-按条件引入">4. 按条件引入</h4>
+<ol>
+<li>我们可以看Volo.Abp.Core源码的csproj文件，项目一开始就导入了根目录的 <code>configureawait.props</code>。</li>
+</ol>
+<p><img src="https://img2024.cnblogs.com/blog/1264751/202611/1264751-20261128131943715-1596855938.png" alt="image" width="1143" height="547" loading="lazy"></p>
+<ol start="2">
+<li>
+<p>打开 <code>configureawait.props</code>它引用 <code>Fody</code> 和 <code>ConfigureAwait.Fody</code> 对应的节点 <code>ItemGroup</code> 有 Release 条件也就是只有编译目标位Release时才会默认给每个dll加上ConfigureAwait(false)的</p>
+<pre><code class="language-xml">&lt;Project&gt;
+  &lt;ItemGroup Condition="'$(Configuration)' == 'Release'"&gt;
+      &lt;PackageReference Include="ConfigureAwait.Fody" PrivateAssets="All" /&gt;
+      &lt;PackageReference Include="Fody"&gt;
+        &lt;PrivateAssets&gt;All&lt;/PrivateAssets&gt;
+        &lt;IncludeAssets&gt;runtime; build; native; contentfiles; analyzers&lt;/IncludeAssets&gt;
+      &lt;/PackageReference&gt;
+  &lt;/ItemGroup&gt;
+
+  &lt;!-- The xsd only feeds editor completion and Fody rewrites it on every run. --&gt;
+  &lt;PropertyGroup&gt;
+      &lt;FodyGenerateXsd&gt;false&lt;/FodyGenerateXsd&gt;
+  &lt;/PropertyGroup&gt;
+
+  &lt;!-- Component assemblies keep their own FodyWeavers.xml: their lifecycle methods must
+       resume on the renderer's synchronization context. Unconditional because a solution
+       build compiles cross-solution project references with the default configuration. --&gt;
+  &lt;PropertyGroup Condition="$(MSBuildProjectName.EndsWith('.Bundling'))
+                            Or (!$(MSBuildProjectName.Contains('Blazor'))
+                                And !$(MSBuildProjectName.Contains('AspNetCore.Components')))"&gt;
+      &lt;WeaverConfiguration Condition="'$(WeaverConfiguration)' == ''"&gt;
+          &lt;Weavers&gt;
+              &lt;ConfigureAwait ContinueOnCapturedContext="false" /&gt;
+          &lt;/Weavers&gt;
+      &lt;/WeaverConfiguration&gt;
+  &lt;/PropertyGroup&gt;
+&lt;/Project&gt;
+
+</code></pre>
+</li>
+</ol>
+<h3 id="6适合的业务场景">6.适合的业务场景</h3>
+<p>其实光说技术实现效果感觉有点炫技和扯淡，好像价值不是很大，但是你让我想，我一时也不好拿技术匹配业务，多半是有了业务场景选择技术，所以这也是为什么学习的初衷，虽然可能现在用不到，但是可以积累，总会用到的时候，还有一个就是了解多了，可以让自己的洞察力有所提高，遇到一些奇怪问题，你可能大概能知道哪里出的问题，而不是只靠猜，或者去问AI。</p>
+<p>从开年到今年，我感觉自己陷入了一个误区，可能很多人和我一样有这个感觉，之前为了得到一个问题答案，翻源码、梳理流程，甚至开几十个浏览器标签页到处搜，一点点啃明白，现在有了AI 你只需要一输入问题，马上就能得到答案了，像之前那样学习一些东西，突然变得没有意义了，太特么浪费时间了，甚至有点不划算</p>
+<p>但是最近有时间我还是会选择慢下来去学习一些感兴趣的东西，输出手撸的笔记，因为AI来的快去得也快，昨晚问的早上就忘了， 很难建立连贯的知识体系，你可能会说我让AI输出完整的流程和解释不就行了吗？是的，那你就会很多md文档，然后看一段你发现自己没描述全面，回答的答案你又产生了一个问题，你又去问他，最后回答问题的sidebar就开了很多，但是最开始的那个md你都没看完</p>
+<p>一些感觉吧，可能有错觉.......</p>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0.16319444444444445" data-date-updated="2026-11-30 23:11">2026-11-30 19:16</span>&nbsp;
+<a href="https://www.cnblogs.com/taotaoi">yuyuyui</a>&nbsp;
+阅读(<span id="post_view_count">57</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23803490);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Ftaotaoi%2Fp%2F23803490&amp;targetId=23803490&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
