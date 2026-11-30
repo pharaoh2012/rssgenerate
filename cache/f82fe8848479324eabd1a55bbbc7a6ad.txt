@@ -1,0 +1,546 @@
+
+        <h1 class="postTitle">
+            <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/token-ai/p/23825700" title="发布于 2026-11-30 12:23">
+    
+        <img src="/images/aigc-marker.svg" class="text-front-icon" title="本文内容由AI生成" alt="AIGC标识">
+
+    <span role="heading" aria-level="2">用现代 C# 13/14 与 .NET 10 重塑 Avalonia Markdown 渲染引擎：从 174 倍加速到 99% 内存分配削减的工程实战</span>
+    
+
+</a>
+
+        </h1>
+            <div id="cnblogs_post_description" style="display: none">
+        
+        在为 Avalonia 12 打造组件库 TKCode.Arc 及流式 Markdown 引擎 StreamMark 过程中，通过压测定位 5 大性能悬崖，结合 C# 13/14 field、ReadOnlySpan
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<blockquote>
+<p><strong>摘要</strong>：在为 Avalonia 12 打造组件库 <strong>TKCode.Arc</strong> 及内置流式 Markdown 引擎 <strong>StreamMark</strong> 的过程中，我们对 Markdown 渲染链路与组件库基础设施做了一次系统性的深度压测与性能优化。本文不谈空洞的“语法糖科普”，而是结合真实业务场景，完整拆解我们如何以 <strong>压测定位悬崖 → 现代 C# 13/14 &amp; .NET 9–11 新特性落地 → 算法与渲染架构重构 → 同机交替 A/B 验证</strong> 的工程闭环，在保持 <strong>NativeAOT 0 条 IL 警告</strong> 与 <strong><code>net8.0 / net10.0 / net11.0</code> 多目标兼容</strong> 的前提下，实现 <strong>最高 174× 算法加速</strong>、<strong>600 行 Diff 流式总耗时降低 41.6%（少分配 85 MB）</strong>、<strong>千条会话搜索提速 8×–28×（分配降低 98.8%–99.96%）</strong>，并彻底封堵 4 处长期运行内存膨胀与会话泄漏点。</p>
+</blockquote>
+<hr>
+<h2 id="一背景为什么-ai-时代的桌面-markdown-格外考验基本功">一、背景：为什么 AI 时代的桌面 Markdown 格外考验基本功？</h2>
+<p>在构建 <strong>TKCode.Arc</strong>（一套面向 Avalonia 12 的现代组件库）时，Markdown 与 AI 对话渲染（<code>Markdown</code>、<code>ChatThread</code> 及底层引擎 <code>TKCode.Arc.StreamMark</code>）是最吃性能的“重灾区”之一：</p>
+<ol>
+<li><strong>高频流式输出</strong>：LLM 以 50~300 token/s 持续推送，每一帧都可能触发未闭合语法补全（<code>Remend</code>）、增量解析、语法高亮（TextMate）以及排版重绘；</li>
+<li><strong>重型内容混排</strong>：数百行的 <code>diff</code> 代码块、动态撑宽的 Markdown 表格、内联 HTML/CSS、LaTeX 公式（RaTeX Native）、Mermaid 图表；</li>
+<li><strong>超长会话常驻</strong>：一个 AI 桌面客户端往往开一整天，单个对话动辄上千条历史消息，要求虚拟化延迟解析（Deferred Entry）、即时全文搜索、切换会话不泄漏内存；</li>
+<li><strong>严格的工程门禁</strong>：整个 StreamMark 体系要求 <strong>零反射、NativeAOT 与 Trimming 警告全部当错误</strong>，同时组件库需多目标支持 <code>net8.0;net10.0;net11.0</code>，并受 <code>PublicApiAnalyzers</code> 约束不能破坏既有公开 API。</li>
+</ol>
+<p>在动手改第一行代码之前，我们给自己定了一条铁律：<strong>绝不凭感觉“拍脑袋优化”，先写压测探针把“性能悬崖”打出来。</strong></p>
+<div class="mermaid">flowchart LR
+    A["全维度压测探针&lt;br/&gt;功能 / 病态输入 / 流式帧耗时 / 堆内存"] --&gt; B["瓶颈归类&lt;br/&gt;算法悬崖 / 渲染重绘 / 短命分配 / 内存无界"]
+    B --&gt; C["精准打击&lt;br/&gt;C# 13/14 新特性 + 算法降维 + 分条渲染 + 有界缓存"]
+    C --&gt; D["多目标 + AOT 门禁&lt;br/&gt;net8/10/11 零警告 + NativeAOT Smoke"]
+    D --&gt; E["同机交替 A/B 验证&lt;br/&gt;HEAD vs OPT 3 轮中位数对比"]
+</div><hr>
+<h2 id="二压测打出的-5-个真实性能悬崖">二、压测打出的 5 个真实“性能悬崖”</h2>
+<p>在一台 Apple M5 机器上（.NET 10 Release + Avalonia Headless Skia），我们先对最新版基线 <code>HEAD (v1.3.2-preview.8)</code> 跑了一套极限探针，直接暴露出 5 个极具代表性的问题：</p>
+<table>
+<thead>
+<tr>
+<th>痛点类别</th>
+<th>压测场景</th>
+<th>基线实测表现</th>
+<th>根因定位</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>算法悬崖</strong></td>
+<td><code>Remend</code> 处理 5,000 层嵌套括号</td>
+<td><code>7.893 ms</code>（比 Markdig 完整解析还慢）</td>
+<td>从右向左逐个 <code>[</code> 向右扫描匹配 <code>]</code>，退化为 $O(N^2)$</td>
+</tr>
+<tr>
+<td><strong>流式渲染瓶颈</strong></td>
+<td>600 行 Diff 流式 100 帧（含 TextMate）</td>
+<td><code>1220.9 ms</code>，托管分配 <strong><code>177.8 MB</code></strong></td>
+<td>整块重绘无分条、TextMate 高亮无节流、每帧重建全量结构</td>
+</tr>
+<tr>
+<td><strong>搜索雪崩</strong></td>
+<td>1,000 条 Deferred 聊天记录搜索 1 个稀疏词</td>
+<td><code>31.90 ms</code>，分配 <strong><code>20.14 MB</code></strong></td>
+<td>直接把 997 条未解析的折叠消息全部同步 Markdig 解析</td>
+</tr>
+<tr>
+<td><strong>短命分配过重</strong></td>
+<td>CSS 样式 / UnifiedDiff / 围栏头高频解析</td>
+<td>单批分配 <code>240 KB ~ 1.7 MB</code></td>
+<td>遍布 <code>string.Split</code>、<code>Substring</code>、<code>Convert.ToInt32</code> 与字符串字典查找</td>
+</tr>
+<tr>
+<td><strong>长期内存隐患</strong></td>
+<td>大文档切换 / 失效图 / 脏语言名 / 清空会话</td>
+<td>滞留 <code>8 MB</code> 缓冲、缓存无上限、会话未 <code>Dispose</code></td>
+<td><code>StringBuilder</code> 只涨不缩、负缓存无上限、<code>CodeBlockState</code> 漏写 <code>: IDisposable</code></td>
+</tr>
+</tbody>
+</table>
+<p>明确了“病灶”，先放一张最终同机 3 轮交替 A/B 压测的核心成果总览图：</p>
+<p><img src="https://img2024.cnblogs.com/blog/3578564/202611/3578564-20261130122201331-737478512.png" alt="TKCode.Arc / StreamMark 核心性能优化成果总览" loading="lazy"></p>
+<p>接下来我们分三层展开治理：<strong>现代 C# 语法与运行时特性优化</strong>、<strong>算法与渲染架构升级</strong>、以及<strong>组件库整体工程化落地</strong>。</p>
+<hr>
+<h2 id="三现代-c-1314--net-911-新特性实战">三、现代 C# 13/14 + .NET 9–11 新特性实战</h2>
+<p>很多团队升级到新 SDK 后，往往只停留在语法糖层面。但在组件库底层热路径中，把 <strong>C# 13/14 语法</strong> 与 <strong>.NET 9–11 运行时 SIMD / 零分配 API</strong> 结合起来，可以同时拿到“代码更简洁”和“GC 压力腰斩”的双重收益。</p>
+<h3 id="31-c-14-field-关键字消灭-avalonia-directproperty-的样板字段">3.1 C# 14 <code>field</code> 关键字：消灭 Avalonia <code>DirectProperty</code> 的样板字段</h3>
+<p>在 Avalonia 组件库（如 TKCode.Arc）中，大量控件状态通过 <code>DirectProperty</code> 暴露。传统写法每个属性都要手工维护一个 <code>private</code> 后备字段，既冗长又容易在类内部绕过 setter 直接改字段导致忘记通知 UI：</p>
+<pre><code class="language-csharp">// 优化前：每个 DirectProperty 都要声明一对后备字段 + 属性
+private bool _isStreaming;
+private bool _isDocumentReady;
+private int _matchCount;
+private int _currentMatchIndex = -1;
+private bool _hasSelection;
+
+public bool IsStreaming
+{
+    get =&gt; _isStreaming;
+    private set =&gt; SetAndRaise(IsStreamingProperty, ref _isStreaming, value);
+}
+</code></pre>
+<p>升级到 C# 14 后，直接利用上下文关键字 <code>field</code>，后备字段由编译器自动生成并严格限定在属性访问器作用域内，<code>ref field</code> 可以无缝传给 Avalonia 的 <code>SetAndRaise</code>：</p>
+<pre><code class="language-csharp">// 优化后（C# 14）：零额外开销，封装更严格，代码量直接减半
+public bool IsStreaming
+{
+    get =&gt; field;
+    private set =&gt; SetAndRaise(IsStreamingProperty, ref field, value);
+}
+
+public int CurrentMatchIndex
+{
+    get =&gt; field;
+    private set =&gt; SetAndRaise(CurrentMatchIndexProperty, ref field, value);
+} = -1;
+</code></pre>
+<p>在 <code>TKCode.Arc.Markdown</code> 的 <code>Markdown.cs</code>、<code>TranscriptPanel.MaxContentWidth</code>、<code>DiffBodyView.Mode</code> 以及 <code>TextSegmentView.IsDocumentTail</code> 中全面落地后，不仅去掉了大量样板字段，更重要的是<strong>从语言层面杜绝了类内其他方法误绕过 <code>InvalidateMeasure</code> / <code>SetAndRaise</code> 逻辑的风险</strong>，且生成的 IL 与手写字段完全一致，100% NativeAOT 安全。</p>
+<h3 id="32-readonlyspanchar--searchvalueschar--simd彻底干掉热路径的-split-与-substring">3.2 <code>ReadOnlySpan&lt;char&gt;</code> + <code>SearchValues&lt;char&gt;</code> + SIMD：彻底干掉热路径的 <code>Split</code> 与 <code>Substring</code></h3>
+<p>组件库里的文本/协议解析器（内联 CSS、Unified Diff、代码围栏头、HTML class、Markdown 补全）最容易写出“看着优雅、GC 爆炸”的写法：<code>css.Split(';')</code>、<code>body.Split(' ')</code>、<code>val.Split(',').Select(int.Parse).ToArray()</code>。</p>
+<p>以 <code>CssStyle.cs</code> 的颜色与内联样式解析为例：</p>
+<ul>
+<li><strong>优化前</strong>：<code>Split(';')</code> 切分声明 → <code>Split(':')</code> 切分键值 → <code>Split(' ', '\t', ...)</code> 切分 <code>padding/margin</code> 四边值 → <code>Convert.ToInt32(hex.Substring(...), 16)</code> 解析十六进制颜色。500 条规则下来要分配 <strong>1.70 MB</strong> 临时字符串与数组。</li>
+<li><strong>优化后</strong>：
+<ol>
+<li>用静态 <code>SearchValues&lt;char&gt;</code> 承载分隔符集合，底层直接走 AVX2 / NEON <strong>SIMD 向量化扫描</strong>；</li>
+<li>全程使用 <code>ReadOnlySpan&lt;char&gt;</code> 切片推进游标，不再生成任何中间 <code>string[]</code> 或子串；</li>
+<li>间距解析使用 <code>stackalloc double[4]</code>，颜色十六进制改用位运算 <code>HexVal</code>（彻底告别 <code>Convert.ToInt32(span.ToString(), 16)</code>）。</li>
+</ol>
+</li>
+</ul>
+<pre><code class="language-csharp">private static readonly SearchValues&lt;char&gt; TokenSeparators = SearchValues.Create(" \t\n\r");
+private static readonly SearchValues&lt;char&gt; RgbSeparators = SearchValues.Create(", /");
+
+private static bool TryParseSpacing(ReadOnlySpan&lt;char&gt; value, out Thickness thickness)
+{
+    Span&lt;double&gt; parts = stackalloc double[4];
+    var count = 0;
+    while (!value.IsEmpty)
+    {
+        var nonWs = value.IndexOfAnyExcept(TokenSeparators);
+        if (nonWs &lt; 0)
+        {
+            break;
+        }
+        value = value[nonWs..];
+        var sep = value.IndexOfAny(TokenSeparators);
+        var token = sep &lt; 0 ? value : value[..sep];
+        value = sep &lt; 0 ? default : value[(sep + 1)..];
+        if (count &gt;= 4 || !TryParseLength(token, out var px, out var isPercent) || isPercent)
+        {
+            thickness = default;
+            return false;
+        }
+        parts[count++] = px;
+    }
+    // 按 CSS 1/2/3/4 边规则组装 Thickness ...
+}
+</code></pre>
+<p>同样的方法复用到其他高频解析器：</p>
+<ul>
+<li><strong><code>UnifiedDiff.cs</code></strong>：零分配 Span 逐行扫描与 hunk 头解析；12 连 <code>StartsWith</code> 改首字符 <code>switch</code> 分发；<code>DiffLayout.ChangedRanges</code> 的公共前缀计算改用 .NET 内置 SIMD 的 <code>ReadOnlySpan&lt;char&gt;.CommonPrefixLength()</code>；</li>
+<li><strong><code>TextScan.cs</code> / <code>EmphasisHandlers.cs</code> / <code>ComparisonOperatorHandler.cs</code></strong>：把围栏起始行 <code>FenceRunPattern().Match(text.Substring(...))</code> 替换为 10 行零分配 Span 扫描；正则捕获组读取从 <code>match.Groups[2].Value</code> 改为零分配的 <code>match.Groups[2].ValueSpan</code>；跨行跳转改用 <code>SearchValues.Create("\n\r\u2028\u2029")</code>；</li>
+<li><strong><code>CodeFenceInfo.Parse</code> &amp; <code>HtmlMapper.LanguageOf</code></strong>：全部用 Span 游标取代 <code>Split</code>。</li>
+</ul>
+<blockquote>
+<p><strong>多目标兼容踩坑提示（<code>net8.0;net10.0;net11.0</code>）</strong>：</p>
+<ol>
+<li><code>ReadOnlySpan&lt;char&gt;.IndexOfAnyExcept</code> 在 4 个字符时没有 4 参数重载，直接用 <code>static readonly SearchValues&lt;char&gt;</code> 既跨版本兼容又比传多字符更快；</li>
+<li><code>span.EndsWith('%')</code>（单 <code>char</code> 重载）在 <code>net10.0+</code> 可用但在 <code>net8.0</code> 下编译报错，写成 <code>span.Length &gt; 0 &amp;&amp; span[^1] == '%'</code> 零分配且全版本通用。</li>
+</ol>
+</blockquote>
+<h3 id="33-net-9-frozendictionarygetalternatelookupreadonlyspanchar零分配查字典">3.3 .NET 9+ <code>FrozenDictionary.GetAlternateLookup&lt;ReadOnlySpan&lt;char&gt;&gt;()</code>：零分配查字典</h3>
+<p>解析 CSS 命名颜色（如 <code>color: cornflowerblue;</code>）时，切出来的是 <code>ReadOnlySpan&lt;char&gt;</code>。在 .NET 8 时代，为了查 <code>Dictionary&lt;string, int&gt;</code>，你不得不调用 <code>span.ToString()</code> 分配一个临时字符串。</p>
+<p>升级到 .NET 9+ 后，<code>FrozenDictionary&lt;string, int&gt;</code> 不仅构建期做了完美哈希/紧凑布局优化，还支持 <strong><code>GetAlternateLookup&lt;ReadOnlySpan&lt;char&gt;&gt;()</code></strong>！结合组件库的多目标条件编译：</p>
+<pre><code class="language-csharp">private static readonly FrozenDictionary&lt;string, int&gt; NamedColors =
+    new Dictionary&lt;string, int&gt;(StringComparer.OrdinalIgnoreCase)
+    {
+        ["cornflowerblue"] = 0x6495ED,
+        ["rebeccapurple"] = 0x663399,
+        // ... 140+ 标准 CSS 命名色
+    }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+
+private static bool TryGetNamedColor(ReadOnlySpan&lt;char&gt; name, out int rgb)
+{
+#if NET9_0_OR_GREATER
+    return NamedColors.GetAlternateLookup&lt;ReadOnlySpan&lt;char&gt;&gt;().TryGetValue(name, out rgb);
+#else
+    return NamedColors.TryGetValue(name.ToString(), out rgb);
+#endif
+}
+</code></pre>
+<p>仅 <code>CssStyle_Parse500</code> 一项，配合 Span 化与 <code>FrozenDictionary</code> 交替查找，<strong>耗时从 <code>0.814 ms</code> 降至 <code>0.398 ms</code>（提速 2.05×），托管内存分配暴降 72.1%（<code>1.70 MB → 475 KB</code>）</strong>！</p>
+<p>整套现代 C# 13/14 与 .NET 9–11 零分配改造在 Core 核心解析链路上的实测效果如下：</p>
+<p><img src="https://img2024.cnblogs.com/blog/3578564/202611/3578564-20261130122223716-592371592.png" alt="现代 C# 13/14 + .NET 9–11 零分配改造实测" loading="lazy"></p>
+<hr>
+<h2 id="四算法与渲染架构优化真正决定数量级突破的-4-刀">四、算法与渲染架构优化：真正决定数量级突破的 4 刀</h2>
+<p>语言新特性负责把“常数因子”和“短命分配”压到极致，而想要实现 <strong>10× ~ 174× 的数量级跨越</strong>，必须结合算法降维、脏区渲染和内存生命周期治理。</p>
+<h3 id="41-数学不变量降维把-remend-括号扫描从-on2-压到-on提速-174">4.1 数学不变量降维：把 <code>Remend</code> 括号扫描从 $O(N^2)$ 压到 $O(N)$（提速 174×）</h3>
+<p>在流式补全器 <code>LinkImageHandler</code> 中，原来为了寻找“最右侧未闭合的 <code>[</code>”，代码从右向左枚举每个 <code>[</code>，然后对每个 <code>[</code> 调用 <code>FindMatchingClosingBracket</code> 向右扫到匹配的 <code>]</code>。遇到 5,000 层嵌套括号 <code>[[[...text...]]]</code> 时，扫描步数是 $1+2+\dots+5000 \approx 1.25 \times 10^7$ 次，直接退化成 <strong>$O(N^2)$</strong>！</p>
+<p>其实这里存在一个极其优雅的<strong>后缀平衡不变量</strong>：<br>
+从右向左扫描字符串，维护当前光标右侧“尚未被内部 <code>[</code> 消耗掉的 <code>]</code> 数量” <code>closeAvail</code>：</p>
+<ul>
+<li>遇到 <code>']'</code>：<code>closeAvail++</code>；</li>
+<li>遇到 <code>'['</code>：
+<ul>
+<li>若 <code>closeAvail &gt; 0</code>：右侧一定存在与之匹配的 <code>']'</code>，<code>closeAvail--</code>；</li>
+<li>若 <code>closeAvail == 0</code>：右侧<strong>绝对不可能</strong>存在可匹配的 <code>']'</code>（与原 <code>FindMatchingClosingBracket(text, idx) == -1</code> <strong>100% 数学等价</strong>）！此时只要不在代码块内，立刻补全返回。</li>
+</ul>
+</li>
+</ul>
+<p>配合 SIMD 向量化的 <code>LastIndexOfAny('[', ']')</code>，整段代码不仅逻辑更短，而且把病态输入压成了亚毫秒级：</p>
+<pre><code class="language-csharp">var span = text.AsSpan();
+var closeAvail = 0;
+var pos = span.Length;
+while (pos &gt; 0)
+{
+    var idx = span[..pos].LastIndexOfAny('[', ']');
+    if (idx &lt; 0)
+    {
+        break;
+    }
+    if (span[idx] == ']')
+    {
+        closeAvail++;
+    }
+    else if (closeAvail &gt; 0)
+    {
+        closeAvail--;
+    }
+    else if (!RemendUtils.IsInsideCodeBlock(text, idx))
+    {
+        var isImage = idx &gt; 0 &amp;&amp; text[idx - 1] == '!';
+        var openIndex = isImage ? idx - 1 : idx;
+        return HealUnclosedBracket(text, idx, isImage, openIndex, linkMode);
+    }
+    pos = idx;
+}
+</code></pre>
+<p><strong>实测结果</strong>：5,000 层嵌套括号耗时从 <strong><code>7.893 ms</code> 骤降至 <code>0.045 ms</code>，提速 174.3 倍</strong>，且所有流式属性测试与边界用例 100% 等价通过。</p>
+<h3 id="42-diffblockview-16-行分条脏区--40ms-后台高亮节流">4.2 <code>DiffBlockView</code> 16 行分条脏区 + 40ms 后台高亮节流</h3>
+<p>AI 代码助手经常吐出几百行的 <code>diff</code> 代码块。在优化前，流式追加 600 行 Diff（100 帧）竟然花了 <code>1.22 秒</code>、分配了 <code>177.8 MB</code> 托管内存。剖析后我们发现了 4 层叠加浪费：</p>
+<ol>
+<li><strong>整块重绘</strong>：每次末尾新增 6 行，整个 <code>DiffBodyView</code> 触发 <code>InvalidateVisual()</code>，把上面 594 行全部重录一遍；</li>
+<li><strong>后台 TextMate 无节流</strong>：普通代码块 <code>CodeBlockState</code> 有 40ms（25fps）流式节流，而 <code>DiffHighlightState</code> 每来一帧就跑一次新旧双侧完整高亮，还每次 <code>new List&lt;DiffLine&gt;</code> / <code>new HashSet</code>；</li>
+<li><strong>重复构造排版属性</strong>：<code>RunPropertiesFor</code> 没有按 <code>(foreground, fontStyle)</code> 缓存；文件头统计 <code>StatsLayout</code> 在 <code>Render</code> 里每帧创建再销毁；Split 模式下 <code>DiffLayout.Split(hunk)</code> 对同一个 hunk 算了两次；</li>
+<li><strong><code>_lineStarts</code> 全量重建</strong>：每帧对 600 行源码重扫 <code>\n</code> 重建数组。</li>
+</ol>
+<p>改造方案非常清晰：</p>
+<ul>
+<li><strong>16 行轻量子视觉 <code>DiffStripVisual</code> + <code>RowSignature</code></strong>：将长 Diff 每 16 行切为一个子 <code>Visual</code>，测量时比对每行签名（行类型、坐标、文本、行内改动区间、Token 是否重建），<strong>只对尾部变化的分条调用 <code>InvalidateVisual()</code></strong>；</li>
+<li><strong><code>DiffHighlightState</code> 40ms 流式节流 + 缓冲复用</strong>：流式开放期间合并高频请求，围栏闭合瞬间取消等待立即刷新；后台单工作线程复用 <code>_oldSide</code> / <code>_newSide</code> / <code>_activeKeys</code> 并按总行数预分配结果字典；</li>
+<li><strong>缓存全量补齐</strong>：缓存 <code>_runProps</code>、<code>_digitWidth</code>、<code>row.Stats</code>、静态 <code>IbeamCursor</code>，<code>HitTest</code> 改为二分查找 $O(\log N)$，纯追加时增量延展 <code>_lineStarts</code>。</li>
+</ul>
+<p><strong>实测结果</strong>：600 行 Diff 100 帧流式总耗时 <strong><code>1220.9 ms → 712.5 ms</code>（-41.6%）</strong>，托管内存分配 <strong><code>177.8 MB → 88.7 MB</code>（直降 50.1%，少分配 89 MB）</strong>。</p>
+<h3 id="43-deferred-虚拟化搜索的零漏检原文预过滤">4.3 Deferred 虚拟化搜索的“零漏检”原文预过滤</h3>
+<p><code>TranscriptView</code> 支持把屏外历史消息保持为 <code>Deferred</code>（仅存原始 Markdown 字符串，滚到视口再解析）。但此前一旦按 <code>Ctrl+F</code> 搜索，<code>SearchModel.Find</code> 会直接对全部 1,000 条消息强行解析再搜纯文本——搜一个只出现 11 次的词，也要把 997 条无关消息全解一遍！</p>
+<p><strong>工程难点在于</strong>：绝不能简单对原文跑 <code>raw.IndexOf(query)</code>！因为：</p>
+<ul>
+<li>用户搜 <code>bold text</code>，原文可能是 <code>**bold** *text*</code>；</li>
+<li>用户搜 <code>click here</code>，原文可能是 <code>[click](https://example.com) &lt;b&gt;here&lt;/b&gt;</code>；</li>
+<li>用户搜 <code>a &amp; b</code>，原文可能是 <code>a &amp;amp; b</code>；</li>
+<li>用户搜多空格文本，Markdown 排版后会折叠空白。</li>
+</ul>
+<p>因此我们在 <code>SearchModel.RawMarkdownMightContain</code> 里实现了一套<strong>零分配、保证零漏检（Zero False-Negative）</strong>的分层预过滤：</p>
+<ol>
+<li><strong>快路径</strong>：原文直接 <code>IndexOf(query)</code> 命中 → 立刻返回 <code>true</code>；</li>
+<li><strong>保守放行路径</strong>：若原文含 <code>&amp;</code>（可能有 HTML 命名/数字实体转义），或查询含非 ASCII 且原文含 <code>:</code>（可能有 <code>:emoji:</code> 短码映射），直接返回 <code>true</code> 交给真实解析器，宁可多解绝不漏检；</li>
+<li><strong>标记跳过匹配</strong>：对剩余 99% 的普通文档，用双指针在 <code>ReadOnlySpan&lt;char&gt;</code> 上跳过 <code>*_~</code> 等强调符、<code>&lt;tag&gt;</code> 标签、<code>](url)</code> 链接目标，并按空白折叠规则比对查询串，全程零分配。</li>
+</ol>
+<p><strong>实测结果</strong>（1,000 条 Deferred 聊天记录）：</p>
+<ul>
+<li><strong>稀疏命中（11 处）</strong>：耗时 <strong><code>31.90 ms → 3.78 ms</code>（提速 8.44×）</strong>，托管分配 <strong><code>20.14 MB → 233 KB</code>（-98.8%）</strong>，实际解析条数从 <code>997 条</code> 降至 <strong><code>11 条</code>（跳过 98.9%）</strong>；</li>
+<li><strong>零命中</strong>：耗时 <strong><code>32.11 ms → 1.14 ms</code>（提速 28.08×）</strong>，托管分配 <strong><code>20.14 MB → 7.4 KB</code>（-99.96%）</strong>，<strong>0 条</strong>额外解析；</li>
+<li><strong>全命中极限场景</strong>：100% 条目都命中时，预过滤仅引入约 ~2.5 ms 扫描成本，证明快路径代价极低。</li>
+</ul>
+<p>UI 流式渲染（Diff / Table / 长段落）与千条 Deferred 会话搜索的 A/B 实测对比：</p>
+<p><img src="https://img2024.cnblogs.com/blog/3578564/202611/3578564-20261130122224862-133187262.png" alt="UI 流式渲染与千条 Deferred 聊天搜索 A/B 对比" loading="lazy"></p>
+<h3 id="44-单块瘦身单行免重排快路径与长期内存封顶">4.4 单块瘦身、单行免重排快路径与长期内存封顶</h3>
+<p>在剖析一个 500 章节静态文档时，我们还发现每个 <code>TextSegmentView</code>（段落、标题、列表项、表格单元格）都在构造函数里“提前备好了一大堆不一定用得上的家当”：</p>
+<ul>
+<li>每个片段都预分配 <code>new TailFade(this)</code>（内部自带 <strong>6 个 <code>List&lt;T&gt;</code></strong>），但整篇文档同一时刻最多只有 <strong>1 个</strong>末尾片段会播放渐显动画；</li>
+<li>每个静态片段都常驻一份 <code>TextRunCache</code>（与 <code>SegmentLayout</code> 重复持有整形字形缓冲）；</li>
+<li><code>_images</code>、<code>_usedImages</code>、<code>_uncoveredRuns</code> 以及 <code>InlineTextSource</code> 里的 3 个 <code>Dictionary</code> 全部急切分配。</li>
+</ul>
+<p>逐项重构为<strong>按需延迟分配 + 单槽内联缓存</strong>后：</p>
+<ul>
+<li><code>TailFade</code> 仅在成为 <code>IsDocumentTail</code> 且处于流式状态时创建；</li>
+<li><code>TextRunCache</code> 仅在流式尾部、增量更新或窗口缩放重排时按需创建，脱离流式尾部后自动释放；</li>
+<li><code>InlineTextSource</code> 对纯文本片段直接返回 <code>DefaultProperties</code> 零字典分配，并对 <code>CharacterToGlyphMap</code> 做 1-entry 单槽缓存；</li>
+<li><code>TextSegmentView.EnsureLayout</code> 新增<strong>单行左对齐免重排快路径</strong>：当单行 LTR 文本已经不超宽时，避免 <code>TableBlockView</code>“先按 <code>Infinity</code> 测自然宽、再按列宽测高”时的二次重复整形。</li>
+</ul>
+<blockquote>
+<p><strong>一个值得分享的经典小坑</strong>：<br>
+在优化 <code>TableBlockView._rowHeights</code>（从每行 <code>new double[count]</code> 改为 <code>List&lt;double&gt;</code>）时，我们随手写了一句 <code>if (_rowHeights.Capacity &lt; _rows.Count) _rowHeights.Capacity = _rows.Count;</code>。结果压测立刻抓到性能回退！因为给 <code>List&lt;T&gt;.Capacity</code> 显式赋精确值会<strong>破坏 <code>List.Add</code> 默认的 2× 几何扩容策略</strong>，导致每追加 1 行就强制精确扩容并拷贝整段数组！去掉那句后，200 行表格的数组分配从 200 次降为 7 次，表格流式分配整体下降 <strong>13.4%</strong>。——这就是<strong>每次改动必须靠压测说话</strong>的价值。</p>
+</blockquote>
+<p>最后，补齐长期运行的 4 道内存安全阀：</p>
+<ol>
+<li><strong><code>StreamingDocument</code> 高水位回缩</strong>：从 8 MB 大文档切回 2 字符小文档时自动释放超大 <code>StringBuilder</code>，缓冲残留从 <strong><code>8,192 KB</code> 降至 <code>8 KB</code>（-99.9%）</strong>；</li>
+<li><strong><code>ImageMemoryCache._failures</code> 有界化</strong>：负缓存封顶 4,096 条，超限时优先清扫过期条目；</li>
+<li><strong><code>TextMateSyntaxHighlighter._scopeCache</code> 负缓存封顶</strong>：合法语言始终缓存，流式畸形/随机未知语言封顶 1,024 条；</li>
+<li><strong>生命周期闭环</strong>：<code>BlockStateStore.Clear()</code> / <code>Remap()</code> 与 <code>TranscriptPanel.SyncEntries()</code> 主动 <code>Dispose</code> 移出的 <code>IDisposable</code> 状态，并修复了 <code>CodeBlockState</code> 有 <code>Dispose()</code> 方法却忘了声明 <code>: IDisposable</code> 的隐蔽 Bug。</li>
+</ol>
+<p>单块瘦身与 4 道长期运行内存安全阀的对比实测如下：</p>
+<p><img src="https://img2024.cnblogs.com/blog/3578564/202611/3578564-20261130122226028-1387866730.png" alt="静态大文档单块瘦身与长期运行内存安全阀对比" loading="lazy"></p>
+<hr>
+<h2 id="五如何将这套思路推广到组件库整体tkcodearc-工程实践">五、如何将这套思路推广到组件库整体（TKCode.Arc 工程实践）</h2>
+<p>Markdown 的优化不是孤立的，它沉淀出了一套可以直接复制到 <strong>TKCode.Arc</strong> 全库控件（表格、树形选择、富文本、图表、3D 视口、代码编辑器等）的现代 C# 优化规范：</p>
+<ol>
+<li><strong>Avalonia 属性层</strong>：所有 <code>DirectProperty</code> 统一用 C# 14 <code>field</code> 关键字消除私有后备字段；状态型私有控制属性（如布局模式、切换开关）同样优先使用 <code>field</code> 保证变更必触发 <code>InvalidateMeasure</code> / <code>InvalidateVisual</code>。</li>
+<li><strong>渲染 <code>Render()</code> 零分配铁律</strong>：严禁在 <code>Render(DrawingContext)</code> 中 <code>new Pen(...)</code>、<code>new SolidColorBrush(...)</code>、<code>new Typeface(...)</code> 或使用 LINQ；画笔与字体按样式对象引用缓存（如本次同时清理了 <code>DiagramBlockView</code> 与 <code>RaTeXMathLayout</code> 的每帧 <code>new Pen</code>）。</li>
+<li><strong>文本与协议解析层</strong>：统一用 <code>ReadOnlySpan&lt;char&gt;</code> + <code>SearchValues&lt;char&gt;</code> + <code>stackalloc</code> 替代 <code>Split</code> / <code>Substring</code> / 临时集合；热路径静态查表统一 <code>FrozenDictionary</code> 并通过 <code>#if NET9_0_OR_GREATER</code> 启用 <code>GetAlternateLookup&lt;ReadOnlySpan&lt;char&gt;&gt;()</code>。</li>
+<li><strong>长列表 / 流式内容渲染层</strong>：不要让单个 <code>Control</code> 一次性绘制几百上千行；采用 <strong>16~32 行轻量子 <code>Visual</code> 分条 + 轻量值类型签名（<code>readonly record struct</code>）</strong> 做细粒度脏区重录，避免牵一发动全身。</li>
+<li><strong>缓存与异步会话治理</strong>：任何带外部输入 Key 的静态/实例缓存（失败记录、语言解析、字体回退、图片解码）必须明确<strong>容量上界与淘汰策略</strong>；任何持有后台任务或原生句柄的状态对象必须实现 <code>IDisposable</code> 并纳入容器的清理钩子。</li>
+<li><strong>门禁守护</strong>：保持 <code>&lt;IsAotCompatible&gt;true&lt;/IsAotCompatible&gt;</code> 与 <code>IL2026–IL3053</code> 警告当错误，每一次性能优化后都跑一遍多目标构建（<code>net8.0;net10.0;net11.0</code>）+ NativeAOT <code>--smoke</code> 冒烟测试。</li>
+</ol>
+<hr>
+<h2 id="六完整实测成绩单head-v132-preview8-vs-优化后">六、完整实测成绩单（<code>HEAD v1.3.2-preview.8</code> vs 优化后）</h2>
+<p>为排除宿主机抖动和执行顺序偏差，我们使用独立的 <code>git worktree</code> 拉出未改动的 <code>HEAD (66923b67)</code>，与当前工作区使用<strong>完全相同的基准源码</strong>分别编译 Release 可执行文件，按 <code>HEAD → OPT → OPT → HEAD → HEAD → OPT</code> 交替跑完 3 轮（6 个独立进程），取各项<strong>中位数</strong>：</p>
+<h3 id="1-core-核心解析与零分配微基准">1. Core 核心解析与零分配微基准</h3>
+<table>
+<thead>
+<tr>
+<th>测试项</th>
+<th style="text-align: right">HEAD 耗时</th>
+<th style="text-align: right">优化后耗时</th>
+<th style="text-align: right">加速比</th>
+<th style="text-align: right">HEAD 分配</th>
+<th style="text-align: right">优化后分配</th>
+<th style="text-align: right">分配变化</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Remend_NestedBrackets_10k</code>（5000 层嵌套括号）</td>
+<td style="text-align: right"><code>7.893 ms</code></td>
+<td style="text-align: right"><strong><code>0.045 ms</code></strong></td>
+<td style="text-align: right"><strong>174.31×</strong></td>
+<td style="text-align: right"><code>104 B</code></td>
+<td style="text-align: right"><code>104 B</code></td>
+<td style="text-align: right"><code>0.0%</code></td>
+</tr>
+<tr>
+<td><code>Remend_MixedDoc_20KB</code>（围栏+强调+列表混合）</td>
+<td style="text-align: right"><code>0.119 ms</code></td>
+<td style="text-align: right"><strong><code>0.098 ms</code></strong></td>
+<td style="text-align: right"><strong>1.22×</strong></td>
+<td style="text-align: right"><code>157.3 KB</code></td>
+<td style="text-align: right"><strong><code>92.0 KB</code></strong></td>
+<td style="text-align: right"><strong>-41.5%</strong></td>
+</tr>
+<tr>
+<td><code>UnifiedDiff_600Lines_Full</code>（解析+Split+行内Diff）</td>
+<td style="text-align: right"><code>0.084 ms</code></td>
+<td style="text-align: right"><strong><code>0.060 ms</code></strong></td>
+<td style="text-align: right"><strong>1.41×</strong></td>
+<td style="text-align: right"><code>242.2 KB</code></td>
+<td style="text-align: right"><strong><code>135.7 KB</code></strong></td>
+<td style="text-align: right"><strong>-44.0%</strong></td>
+</tr>
+<tr>
+<td><code>CssStyle_Parse500</code>（500 条内联 CSS 规则）</td>
+<td style="text-align: right"><code>0.814 ms</code></td>
+<td style="text-align: right"><strong><code>0.398 ms</code></strong></td>
+<td style="text-align: right"><strong>2.05×</strong></td>
+<td style="text-align: right"><code>1,703.0 KB</code></td>
+<td style="text-align: right"><strong><code>475.0 KB</code></strong></td>
+<td style="text-align: right"><strong>-72.1%</strong></td>
+</tr>
+<tr>
+<td><code>CodeFenceInfo_Parse2000</code>（2000 次围栏头）</td>
+<td style="text-align: right"><code>0.126 ms</code></td>
+<td style="text-align: right"><code>0.130 ms</code></td>
+<td style="text-align: right"><code>0.97×</code></td>
+<td style="text-align: right"><code>492.0 KB</code></td>
+<td style="text-align: right"><strong><code>244.0 KB</code></strong></td>
+<td style="text-align: right"><strong>-50.4%</strong></td>
+</tr>
+</tbody>
+</table>
+<h3 id="2-ui-流式渲染会话搜索与静态大文档">2. UI 流式渲染、会话搜索与静态大文档</h3>
+<table>
+<thead>
+<tr>
+<th>测试项</th>
+<th style="text-align: right">HEAD 耗时</th>
+<th style="text-align: right">优化后耗时</th>
+<th style="text-align: right">加速比</th>
+<th style="text-align: right">HEAD 分配</th>
+<th style="text-align: right">优化后分配</th>
+<th>分配变化 / 备注</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Diff_600Lines_100Frames</code>（含 TextMate）</td>
+<td style="text-align: right"><code>1220.86 ms</code></td>
+<td style="text-align: right"><strong><code>712.51 ms</code></strong></td>
+<td style="text-align: right"><strong>1.71×</strong></td>
+<td style="text-align: right"><code>177.8 MB</code></td>
+<td style="text-align: right"><strong><code>88.7 MB</code></strong></td>
+<td><strong>-50.1%</strong>（少分配 89 MB）</td>
+</tr>
+<tr>
+<td><code>Table_200Rowsx5Cols</code>（200 帧动态撑宽）</td>
+<td style="text-align: right"><code>451.70 ms</code></td>
+<td style="text-align: right"><strong><code>437.12 ms</code></strong></td>
+<td style="text-align: right"><strong>1.03×</strong></td>
+<td style="text-align: right"><code>26.89 MB</code></td>
+<td style="text-align: right"><strong><code>23.29 MB</code></strong></td>
+<td><strong>-13.4%</strong></td>
+</tr>
+<tr>
+<td><code>LongParagraph_120Frames</code>（中英混排长段落）</td>
+<td style="text-align: right"><code>168.24 ms</code></td>
+<td style="text-align: right"><strong><code>154.68 ms</code></strong></td>
+<td style="text-align: right"><strong>1.09×</strong></td>
+<td style="text-align: right"><code>11.80 MB</code></td>
+<td style="text-align: right"><code>11.80 MB</code></td>
+<td><code>-0.0%</code></td>
+</tr>
+<tr>
+<td><code>Search_1000Deferred_Sparse</code>（稀疏 11 处命中）</td>
+<td style="text-align: right"><code>31.90 ms</code></td>
+<td style="text-align: right"><strong><code>3.78 ms</code></strong></td>
+<td style="text-align: right"><strong>8.44×</strong></td>
+<td style="text-align: right"><code>20.14 MB</code></td>
+<td style="text-align: right"><strong><code>233.4 KB</code></strong></td>
+<td><strong>-98.8%</strong>，解析 <code>997→11</code> 条</td>
+</tr>
+<tr>
+<td><code>Search_1000Deferred_Miss</code>（0 命中）</td>
+<td style="text-align: right"><code>32.11 ms</code></td>
+<td style="text-align: right"><strong><code>1.14 ms</code></strong></td>
+<td style="text-align: right"><strong>28.08×</strong></td>
+<td style="text-align: right"><code>20.14 MB</code></td>
+<td style="text-align: right"><strong><code>7.4 KB</code></strong></td>
+<td><strong>-99.96%</strong>，解析 <code>997→0</code> 条</td>
+</tr>
+<tr>
+<td><code>Search_1000Deferred_AllMatch</code>（100% 命中）</td>
+<td style="text-align: right"><code>29.06 ms</code></td>
+<td style="text-align: right"><code>31.62 ms</code></td>
+<td style="text-align: right"><code>0.92×</code></td>
+<td style="text-align: right"><code>21.04 MB</code></td>
+<td style="text-align: right"><strong><code>20.99 MB</code></strong></td>
+<td><code>-0.2%</code>，零漏检验证</td>
+</tr>
+<tr>
+<td><code>Mem_500Headings</code>（500 标题首屏）</td>
+<td style="text-align: right"><code>41.10 ms</code></td>
+<td style="text-align: right"><strong><code>35.81 ms</code></strong></td>
+<td style="text-align: right"><strong>1.15×</strong></td>
+<td style="text-align: right"><code>11.98 MB</code></td>
+<td style="text-align: right"><strong><code>11.11 MB</code></strong></td>
+<td><strong>-7.3%</strong>，常驻堆 <code>20.35→19.14 MB</code></td>
+</tr>
+<tr>
+<td><code>Mem_500Paragraphs_Mixed</code>（500 中英段落）</td>
+<td style="text-align: right"><code>116.01 ms</code></td>
+<td style="text-align: right"><strong><code>100.83 ms</code></strong></td>
+<td style="text-align: right"><strong>1.15×</strong></td>
+<td style="text-align: right"><code>25.65 MB</code></td>
+<td style="text-align: right"><strong><code>24.93 MB</code></strong></td>
+<td><strong>-2.8%</strong>，常驻堆 <code>40.03→39.61 MB</code></td>
+</tr>
+<tr>
+<td><code>Mem_500Lists_1000Items</code>（1000 列表项）</td>
+<td style="text-align: right"><code>91.27 ms</code></td>
+<td style="text-align: right"><strong><code>75.93 ms</code></strong></td>
+<td style="text-align: right"><strong>1.20×</strong></td>
+<td style="text-align: right"><code>30.20 MB</code></td>
+<td style="text-align: right"><strong><code>28.37 MB</code></strong></td>
+<td><strong>-6.1%</strong>，常驻堆 <code>43.90→41.84 MB</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="3-长期运行内存边界与稳定性">3. 长期运行内存边界与稳定性</h3>
+<table>
+<thead>
+<tr>
+<th>检查项</th>
+<th>HEAD</th>
+<th>优化后</th>
+<th>结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>StreamingDocument</code> 8MB 后切 <code>"hi"</code></td>
+<td>滞留 <code>8,192 KB</code></td>
+<td><strong><code>8 KB</code></strong></td>
+<td><strong>-99.9%</strong>（1,024× 压缩）</td>
+</tr>
+<tr>
+<td><code>ImageMemoryCache._failures</code>（5,000 次失败）</td>
+<td><code>5,000</code>（无上限）</td>
+<td><strong><code>904</code></strong>（上限 4,096）</td>
+<td>有界可回收</td>
+</tr>
+<tr>
+<td><code>TextMateSyntaxHighlighter._scopeCache</code>（2,000 脏语言）</td>
+<td><code>2,000</code>（无上限）</td>
+<td><strong><code>1,024</code></strong>（负缓存封顶）</td>
+<td>有界可控</td>
+</tr>
+<tr>
+<td><code>BlockStateStore.Clear()</code> &amp; <code>CodeBlockState</code></td>
+<td><code>False / False</code></td>
+<td><strong><code>True / True</code></strong></td>
+<td>会话完整释放</td>
+</tr>
+<tr>
+<td>NativeAOT (<code>osx-arm64</code>) 发布与 <code>--smoke</code></td>
+<td>—</td>
+<td><strong>0 IL 警告，16/16 PASS</strong></td>
+<td>全门禁通过</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p><strong>客观补充——关于非虚拟化大文档的架构边界</strong>：<br>
+从表格可以看到，500 个中英段落的非虚拟化 <code>MarkdownView</code> 优化后仍占用约 <code>39.6 MB</code> 常驻堆。经拆分定位，其中 <strong>85% 以上来自 Avalonia 框架层的可视树节点、属性存储与 HarfBuzz/Skia 字形缓存</strong>——这是非虚拟化一次性挂载上千个 <code>Control</code> 的客观下限。因此在产品架构选型上，单篇短文档用 <code>MarkdownView</code>，而超长文档或多轮 AI 对话务必使用自带虚拟化与延迟解析的 <code>TranscriptView</code>（实测千条消息常驻视口节点仅 3~14 条）。</p>
+</blockquote>
+<hr>
+<h2 id="七结语">七、结语</h2>
+<p>回看这一轮优化，最深的体会是三句话：</p>
+<ol>
+<li><strong>新语法是手术刀</strong>：C# 14 的 <code>field</code>、<code>ReadOnlySpan&lt;char&gt;</code>、<code>SearchValues&lt;char&gt;</code>、<code>FrozenDictionary.GetAlternateLookup</code> 让零分配代码写起来既克制又优雅，不再需要为了性能去写丑陋的 <code>unsafe</code> 指针；</li>
+<li><strong>算法与架构决定上限</strong>：真正带来 10× 甚至 174× 飞跃的，往往是把 $O(N^2)$ 降维成 $O(N)$、把整块重绘拆成分条脏区、把盲目全量解析改成零漏检预过滤；</li>
+<li><strong>压测是唯一裁判</strong>：从一开始定位 5 大悬崖，到中途抓出 <code>List.Capacity</code> 的反向优化，再到最后用独立 <code>HEAD</code> worktree 跑 3 轮交替 A/B 对比，每一次判断都有可复现的数据背书。</li>
+</ol>
+<p>如果你也在用 Avalonia 或 .NET 10 开发高性能桌面应用与组件库，欢迎在评论区交流讨论你的性能调优踩坑经历！</p>
+
+
+</div>
+<div class="clear"></div>
+
+        <div class="postDesc">posted on 
+<span id="post-date" data-last-update-days="0.0020833333333333333" data-date-updated="2026-11-30 12:26">2026-11-30 12:23</span>&nbsp;
+<a href="https://www.cnblogs.com/token-ai">239573049</a>&nbsp;
+阅读(<span id="post_view_count">60</span>)&nbsp;
+评论(<span id="post_comment_count">1</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23825700);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Ftoken-ai%2Fp%2F23825700&amp;targetId=23825700&amp;targetType=0" target="_blank">举报</a>
+</div>
+    
