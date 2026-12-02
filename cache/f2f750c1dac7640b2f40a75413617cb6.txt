@@ -1,0 +1,321 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/xxyw/p/23850465" title="发布于 2026-12-02 14:39">
+    
+
+    <span role="heading" aria-level="2">被读者一针见血点出 2 个短板后，我把纯内存 RAG 改出了 DisMax 同义召回和 9.4ms 增量倒排（提速 175 倍）</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                <div id="cnblogs_post_body" class="blogpost-body blogpost-body-html">
+<p dir="auto" data-line-start="10" data-line-end="10">前几天分享了我做的轻量级本地知识库工具 <strong data-line-start="10" data-line-end="10">AI Knowledge Studio</strong>（不依赖 Docker 和向量数据库，用纯内存改良 BM25 跑通了几千篇文档与 Excalidraw 架构图检索）。</p>
+<p dir="auto" data-line-start="12" data-line-end="12">文章发出去没多久，有位朋友在评论区直接丢出两个特别精准、一眼看穿底层实现的硬核问题：</p>
+<blockquote class="relative my-2 ps-4 before:absolute before:inset-y-0 before:start-0 before:w-1 before:rounded-full before:bg-border" data-line-start="14" data-line-end="14">
+<p dir="auto" data-line-start="14" data-line-end="14">「这套在几千篇文档里成立，BM25 对错误码、表名、IP 的精确召回确实比向量稳。我比较在意中文同义召回：用户说“网关超时”，文档写“502 网关配置”，停用词过滤和多词共现能补多少？另外 3ms 热更新是只重算变更文件的倒排，还是整库重建？」</p>
+</blockquote>
+<p dir="auto" data-line-start="16" data-line-end="16">这两句问得非常到位，直接把之前的两个真实短板戳了出来：</p>
+<ol data-line-start="17" data-line-end="18">
+<li dir="auto" data-line-start="17" data-line-end="17"><strong data-line-start="17" data-line-end="17">同义召回短板</strong>：停用词过滤 + 多词共现只能救「部分词重叠」，遇到「网关超时 ↔ 502 网关配置」这种半重叠，顶多靠“网关”沾点边；要是遇到「机器卡死 ↔ CPU 100% 负载飙高」这种<strong data-line-start="17" data-line-end="17">零字面重叠</strong>，纯 BM25 基本直接抓瞎。</li>
+<li dir="auto" data-line-start="18" data-line-end="18"><strong data-line-start="18" data-line-end="18">热更新短板</strong>：之前所谓的 3ms 其实是「目录变动探测 3ms」，探测到有改动后，虽然复用了文档解析缓存，但切块与全局 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="18" data-line-end="18">doc_freqs</code> 依然走了一遍全量重建——几百篇文档无感，到了 1,000+ 篇改一个字就会卡顿 1.6 秒。</li>
+</ol>
+<p dir="auto" data-line-start="20" data-line-end="20">与其在评论区画大饼，不如直接趁热动手把这两个问题彻底改掉。</p>
+<p dir="auto" data-line-start="22" data-line-end="22">改造全程坚持一条红线：<strong data-line-start="22" data-line-end="22">不引入任何向量库、Embedding 模型或新的第三方依赖，全部用 Python 标准库 + 纯内存结构实现，保住 ~40MB 的轻量体积。</strong> 下面把具体的算法设计、<strong data-line-start="22" data-line-end="22">实测中踩到的 4 个隐蔽工程坑</strong>，以及 1,000 篇文档的压测数据完整复盘出来，供同样在做轻量检索的朋友参考。</p>
+<hr>
+<h2 id="user-content-一零向量库下怎么补齐中文同义召回还不把精确匹配搞崩" dir="auto" data-line-start="26" data-line-end="26"><strong>一、零向量库下，怎么补齐「中文同义召回」还不把精确匹配搞崩？</strong></h2>
+<p dir="auto" data-line-start="28" data-line-end="28">最容易想到的做法是：建一张同义词表，把扩展词直接塞进查询词列表里一起算 BM25。</p>
+<p dir="auto" data-line-start="30" data-line-end="30"><strong data-line-start="30" data-line-end="30">千万别这么干。</strong> 粗暴混算的后果是：原查询词的权重会被大量同义词稀释，一旦某篇无关文档碰巧堆了好几个同义词，反而会把字面精确匹配的文档挤到后面，把 BM25 最宝贵的「精确召回优势」给毁了。</p>
+<h3 id="user-content-11-独立低权重通道--轻量双向领域词表" dir="auto" data-line-start="32" data-line-end="32"><strong>1.1 独立低权重通道 + 轻量双向领域词表</strong></h3>
+<p dir="auto" data-line-start="34" data-line-end="34">最终采用的方案是在原有三层打分通道（英文专有词 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="34" data-line-end="34">2.6x</code> / 中文实义词组 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="34" data-line-end="34">1.4x</code> / 中文单字兜底 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="34" data-line-end="34">0.12x</code>）之外，新增一条<strong data-line-start="34" data-line-end="34">完全独立的低权重同义词通道</strong>：</p>
+<ul data-line-start="36" data-line-end="46">
+<li dir="auto" data-line-start="36" data-line-end="41"><strong data-line-start="36" data-line-end="36">零依赖内存词表（~4KB）</strong>：整理高频运维排障、研发架构、企业办公、备考等领域的双向同义词组，例如：
+<ul data-line-start="37" data-line-end="41">
+<li dir="auto" data-line-start="37" data-line-end="37"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="37" data-line-end="37">("超时", "timeout", "504", "502", "响应慢", "请求超时", "bad gateway")</code></li>
+<li dir="auto" data-line-start="38" data-line-end="38"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="38" data-line-end="38">("网关", "nginx", "gateway", "反向代理", "转发")</code></li>
+<li dir="auto" data-line-start="39" data-line-end="39"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="39" data-line-end="39">("卡死", "cpu", "负载", "load", "飙高", "打满", "满载", "死循环", "高负载", "卡顿")</code></li>
+<li dir="auto" data-line-start="40" data-line-end="40"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="40" data-line-end="40">("内存溢出", "oom", "内存打满", "爆内存", "内存不足", "内存泄漏", "大key", "bigkey")</code></li>
+<li dir="auto" data-line-start="41" data-line-end="41"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="41" data-line-end="41">("锁表", "死锁", "锁阻塞", "慢查询", "阻塞", "lock")</code></li>
+</ul>
+</li>
+<li dir="auto" data-line-start="42" data-line-end="46"><strong data-line-start="42" data-line-end="42">严格控权，绝不反客为主</strong>：
+<ul data-line-start="43" data-line-end="46">
+<li dir="auto" data-line-start="43" data-line-end="43">同义词通道基础权重压低至英文/数字 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="43" data-line-end="43">0.62x</code>、中文 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="43" data-line-end="43">0.48x</code>（不到原词的 1/3）；</li>
+<li dir="auto" data-line-start="44" data-line-end="44">当“原核心词 + 同义扩展词”协同命中（例如查「网关超时」命中「网关 + 502」）时，只给予温和的 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="44" data-line-end="44">×1.28</code> 协同提权与 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="44" data-line-end="44">+10.0</code> 的 3 行滑动窗口奖励，严格低于精确多词共现的 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="44" data-line-end="44">×2.2+</code> 与 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="44" data-line-end="44">+18.0 × hits</code>；</li>
+<li dir="auto" data-line-start="45" data-line-end="45">多概念查询采用<strong data-line-start="45" data-line-end="45">按触发源词轮询扩展（Round-Robin）</strong>，避免第一个概念就把扩展上限 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="45" data-line-end="45">max_synonyms=16</code> 占满，导致后面的概念没机会扩展；</li>
+<li dir="auto" data-line-start="46" data-line-end="46">若用户输入了英文词（如 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="46" data-line-end="46">timeout 怎么查</code>），旧版对“零精确英文命中”会施加 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="46" data-line-end="46">0.18</code> 的重罚；新版判断如果命中了该英文词的显式同义词（如 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="46" data-line-end="46">504</code> / <code class="whitespace-pre-wrap" dir="ltr" data-line-start="46" data-line-end="46">超时</code>），将惩罚软化至 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="46" data-line-end="46">0.65</code>。</li>
+</ul>
+</li>
+</ul>
+<h3 id="user-content-12-实测过程中踩到的-3-个真坑非常典型" dir="auto" data-line-start="48" data-line-end="48"><strong>1.2 实测过程中踩到的 3 个真坑（非常典型）</strong></h3>
+<p dir="auto" data-line-start="50" data-line-end="50">逻辑写完后，拿真实知识库一跑回归测试，立刻暴露出 3 个教科书级别的检索坑：</p>
+<h4 id="user-content-坑-1同义词团伙膨胀synonym-clique-inflation" dir="auto" data-line-start="52" data-line-end="52"><strong>坑 1：同义词“团伙膨胀”（Synonym Clique Inflation）</strong></h4>
+<p dir="auto" data-line-start="53" data-line-end="53">起初我在词表里顺手加了一组 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="53" data-line-end="53">("服务器", "主机", "机器", "节点", "宿主机")</code>。结果拿 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="53" data-line-end="53">机器卡死怎么办</code> 去搜内置的 15 篇多格式示例库时，<strong data-line-start="53" data-line-end="53">排名第 1 的居然是《企业服务器与云资源资产台账.xlsx》，把真正的《SRE 运维手册：CPU 突发 100% 排查指南》挤到了第 2！</strong></p>
+<p dir="auto" data-line-start="55" data-line-end="55">拆开打分日志一看，原因特别典型：</p>
+<ul data-line-start="56" data-line-end="58">
+<li dir="auto" data-line-start="56" data-line-end="56">查询拆出两个概念：<code class="whitespace-pre-wrap" dir="ltr" data-line-start="56" data-line-end="56">机器</code> 和 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="56" data-line-end="56">卡死</code>。</li>
+<li dir="auto" data-line-start="57" data-line-end="57">Excel 资产表的文件名、Sheet 标题和表头同时撞上了 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="57" data-line-end="57">服务器</code> 和 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="57" data-line-end="57">主机</code>——<strong data-line-start="57" data-line-end="57">这两个词全都是由同一个源词「机器」扩出来的</strong>！</li>
+<li dir="auto" data-line-start="58" data-line-end="58">线性累加不仅让单概念拿到双倍分，还骗过了「多同义词窗口共现奖励」，硬生生靠一个泛化主语击败了真正命中 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="58" data-line-end="58">CPU 满载</code> 的排障 SOP。</li>
+</ul>
+<p dir="auto" data-line-start="60" data-line-end="60"><strong data-line-start="60" data-line-end="60">解法：按触发源词做 DisMax（Disjunction-Max）聚合！</strong></p>
+<div class="md-code-surface relative whitespace-pre-wrap word-break-all my-2 rounded-xl bg-muted border" dir="ltr" data-line-start="62" data-line-end="73">
+<div class="min-h-7 relative box-border flex flex-row items-center justify-between rounded-t border-b border-border px-2 py-0.5">
+<div class="font-sans text-base text-muted-foreground">python</div>
+<div class="flex flex-row items-center gap-2 justify-end">&nbsp;</div>
+</div>
+<div class="p-3">
+<div class="code-block w-full text-sm cursor-text  " dir="ltr">
+<div class="flex flex-col w-full">
+<div class="code-line " data-index="0" data-line-number="1" data-line-start="1" data-line-end="1">
+<div class="line-content"><span class="token comment"># 记录每个扩展同义词归属的触发源词 syn_seed_map[syn_term] = seed</span></div>
+</div>
+<div class="code-line " data-index="1" data-line-number="2" data-line-start="2" data-line-end="2">
+<div class="line-content"><span>syn_scores_by_seed <span class="token operator">=<span> defaultdict<span class="token punctuation">(<span class="token builtin">list<span class="token punctuation">)</span></span></span></span></span></span></div>
+</div>
+<div class="code-line " data-index="2" data-line-number="3" data-line-start="3" data-line-end="3">
+<div class="line-content"><span class="token keyword">for<span> st <span class="token keyword">in<span> synonym_terms<span class="token punctuation">:</span></span></span></span></span></div>
+</div>
+<div class="code-line " data-index="3" data-line-number="4" data-line-start="4" data-line-end="4">
+<div class="line-content"><span> <span class="token punctuation">.<span class="token punctuation">.<span class="token punctuation">.</span></span></span></span></div>
+</div>
+<div class="code-line " data-index="4" data-line-number="5" data-line-start="5" data-line-end="5">
+<div class="line-content"><span> syn_scores_by_seed<span class="token punctuation">[<span>syn_seed_map<span class="token punctuation">.<span>get<span class="token punctuation">(<span>st<span class="token punctuation">,<span> st<span class="token punctuation">)<span class="token punctuation">]<span class="token punctuation">.<span>append<span class="token punctuation">(<span>term_score<span class="token punctuation">)</span></span></span></span></span></span></span></span></span></span></span></span></span></span></span></span></div>
+</div>
+<div class="code-line " data-index="5" data-line-number="6" data-line-start="6" data-line-end="6">&nbsp;</div>
+<div class="code-line " data-index="6" data-line-number="7" data-line-start="7" data-line-end="7">
+<div class="line-content"><span class="token comment"># 同一源词扩出的多个同义词只取最高分 + 0.15x 微调，杜绝单概念膨胀</span></div>
+</div>
+<div class="code-line " data-index="7" data-line-number="8" data-line-start="8" data-line-end="8">
+<div class="line-content"><span class="token keyword">for<span> s_scores <span class="token keyword">in<span> syn_scores_by_seed<span class="token punctuation">.<span>values<span class="token punctuation">(<span class="token punctuation">)<span class="token punctuation">:</span></span></span></span></span></span></span></span></span></div>
+</div>
+<div class="code-line " data-index="8" data-line-number="9" data-line-start="9" data-line-end="9">
+<div class="line-content"><span> best_s <span class="token operator">=<span> <span class="token builtin">max<span class="token punctuation">(<span>s_scores<span class="token punctuation">)</span></span></span></span></span></span></span></div>
+</div>
+<div class="code-line " data-index="9" data-line-number="10" data-line-start="10" data-line-end="10">
+<div class="line-content"><span> score <span class="token operator">+=<span> best_s <span class="token operator">+<span> <span class="token number">0.15<span> <span class="token operator">*<span> <span class="token punctuation">(<span class="token builtin">sum<span class="token punctuation">(<span>s_scores<span class="token punctuation">)<span> <span class="token operator">-<span> best_s<span class="token punctuation">)</span></span></span></span></span></span></span></span></span></span></span></span></span></span></span></span></span></span></div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<p dir="auto" data-line-start="75" data-line-end="75">同时做两条纪律约束：</p>
+<ol data-line-start="76" data-line-end="77">
+<li dir="auto" data-line-start="76" data-line-end="76">零字面重叠时的 3 行近邻奖励（<code class="whitespace-pre-wrap" dir="ltr" data-line-start="76" data-line-end="76">+4.0</code>），<strong data-line-start="76" data-line-end="76">必须来自 ≥ 2 个不同源词概念</strong>，同一源词的多个同义词挨在一起不计入共现；</li>
+<li dir="auto" data-line-start="77" data-line-end="77">剔除「机器 / 服务器」这种过于泛化的主语词组，只保留高信息熵的故障与领域语义词组。</li>
+</ol>
+<p dir="auto" data-line-start="79" data-line-end="79">改完再测 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="79" data-line-end="79">机器卡死怎么办</code>，Top 1~3 瞬间全部锁定在《SRE 运维应急手册》的「故障排查决策流图（CPU 满载）」与「SOP-02：CPU 突发 100% 排查指南」。</p>
+<h4 id="user-content-坑-2英文短词子串误杀room--oomdownload--load" dir="auto" data-line-start="81" data-line-end="81"><strong>坑 2：英文短词子串误杀（<code class="whitespace-pre-wrap" dir="ltr" data-line-start="81" data-line-end="81">room → oom</code>、<code class="whitespace-pre-wrap" dir="ltr" data-line-start="81" data-line-end="81">download → load</code>）</strong></h4>
+<p dir="auto" data-line-start="82" data-line-end="82">为了兼容中文无空格短语，最初在触发同义词和正文兜底时用了 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="82" data-line-end="82">if key in text</code> 子串匹配。自动化卫生测试一跑，瞬间抓出一堆误伤：</p>
+<ul data-line-start="83" data-line-end="85">
+<li dir="auto" data-line-start="83" data-line-end="83">搜 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="83" data-line-end="83">download 文件失败</code> → 触发 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="83" data-line-end="83">load</code> → 扩出 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="83" data-line-end="83">cpu / 卡死 / 飙高</code>；</li>
+<li dir="auto" data-line-start="84" data-line-end="84">搜 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="84" data-line-end="84">design 评审文档</code> → 触发 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="84" data-line-end="84">sign</code> → 扩出 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="84" data-line-end="84">鉴权 / token / sso</code>；</li>
+<li dir="auto" data-line-start="85" data-line-end="85">搜 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="85" data-line-end="85">爆内存怎么办</code> → 扩出 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="85" data-line-end="85">oom</code> → 误召回正文里写着 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="85" data-line-end="85">Meeting Room / Zoom</code> 的会议室预约文档！</li>
+</ul>
+<p dir="auto" data-line-start="87" data-line-end="87"><strong data-line-start="87" data-line-end="87">解法</strong>：用正则 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="87" data-line-end="87">^[a-z0-9_\-]+$</code> 严格区分纯 ASCII 单词与中文/多词短语。<strong data-line-start="87" data-line-end="87">纯英文/数字单词严禁做盲目子串扫描</strong>，只走分词器切出来的词边界索引（<code class="whitespace-pre-wrap" dir="ltr" data-line-start="87" data-line-end="87">body_counts</code> / <code class="whitespace-pre-wrap" dir="ltr" data-line-start="87" data-line-end="87">meta_counts</code>，已经天然支持 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="87" data-line-end="87">502错误</code>、<code class="whitespace-pre-wrap" dir="ltr" data-line-start="87" data-line-end="87">CPU飙高</code>、<code class="whitespace-pre-wrap" dir="ltr" data-line-start="87" data-line-end="87">nginx_502</code> 的边界拆分）；只有含中文或带空格的短语（如 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="87" data-line-end="87">bad gateway</code>、<code class="whitespace-pre-wrap" dir="ltr" data-line-start="87" data-line-end="87">内存打满</code>）才允许走子串兜底。</p>
+<h4 id="user-content-坑-3小语料高-df-场景下的-bm25-负-idf-陷阱" dir="auto" data-line-start="89" data-line-end="89"><strong>坑 3：小语料高 DF 场景下的 BM25 负 IDF 陷阱</strong></h4>
+<p dir="auto" data-line-start="90" data-line-end="90">写同义词通道 IDF 时，最初顺手把平滑常数从 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="90" data-line-end="90">1.0</code> 调小到了 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="90" data-line-end="90">0.9</code>：<code class="whitespace-pre-wrap" dir="ltr" data-line-start="90" data-line-end="90">math.log((N - df + 0.5) / (df + 0.5) + 0.9)</code>。</p>
+<p dir="auto" data-line-start="92" data-line-end="92">复查公式时惊出一身冷汗：只要某个常见词出现在超过 91% 的切片里（比如一个 10 篇文档的运维专库里，每篇都有 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="92" data-line-end="92">nginx</code>），括号内的值就会 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="92" data-line-end="92">&lt; 1.0</code>，取对数直接变成<strong data-line-start="92" data-line-end="92">负数</strong>——文档命中了同义词反而被倒扣分！改为标准 Lucene/BM25+ 的 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="92" data-line-end="92">+ 1.0</code> 正值平滑，并对所有 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="92" data-line-end="92">math.log</code> 入口加上 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="92" data-line-end="92">max(0.05, ...)</code> 兜底，彻底消除负 IDF 和并发场景下的 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="92" data-line-end="92">ValueError</code>。</p>
+<h3 id="user-content-13-同义召回--精确排序实测结果" dir="auto" data-line-start="94" data-line-end="94"><strong>1.3 同义召回 &amp; 精确排序实测结果</strong></h3>
+<p dir="auto" data-line-start="96" data-line-end="96">拿评论区原题和几组零重叠口语跑出来的真实打分如下：</p>
+<div class="group/md-table relative my-4 md-table-host" data-width-mode="column">
+<div class="pointer-events-none sticky top-0 z-[5] -mb-8 flex h-8 items-start justify-end px-2">&nbsp;</div>
+<div class="w-full overflow-x-auto overflow-y-hidden md-table-scroll">
+<div class="agy-md-table relative w-fit min-w-full rounded-lg overflow-hidden border md-table-frame" data-md-table=":r2u5:">
+<table class="md-table-el min-w-full border-separate border-spacing-0" data-line-start="98" data-line-end="104">
+<thead data-line-start="98" data-line-end="98">
+<tr data-line-start="98" data-line-end="98"><th class="bg-secondary px-3 py-2 text-start font-medium leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="98" data-line-end="98">测试场景</th><th class="bg-secondary px-3 py-2 text-start font-medium leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="98" data-line-end="98">查询语句</th><th class="bg-secondary px-3 py-2 text-start font-medium leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="98" data-line-end="98">Top 1 命中文档（得分）</th><th class="bg-secondary px-3 py-2 text-start font-medium leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="98" data-line-end="98">Top 2 / 对比文档（得分）</th></tr>
+</thead>
+<tbody data-line-start="100" data-line-end="104">
+<tr data-line-start="100" data-line-end="100">
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="100" data-line-end="100"><strong data-line-start="100" data-line-end="100">评论区原题（库内无“超时”字面）</strong></td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="100" data-line-end="100"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="100" data-line-end="100">网关超时</code></td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="100" data-line-end="100"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="100" data-line-end="100">01-502网关配置.md</code> (<strong data-line-start="100" data-line-end="100">18.58</strong>)</td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="100" data-line-end="100"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="100" data-line-end="100">02-网关基础简介.md</code> (3.30，排第 3)</td>
+</tr>
+<tr data-line-start="101" data-line-end="101">
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="101" data-line-end="101"><strong data-line-start="101" data-line-end="101">加入字面文档后（检验不稀释精确度）</strong></td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="101" data-line-end="101"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="101" data-line-end="101">网关超时</code></td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="101" data-line-end="101"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="101" data-line-end="101">00-网关超时精准排障.md</code> (<strong data-line-start="101" data-line-end="101">1503.56</strong>)</td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="101" data-line-end="101"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="101" data-line-end="101">01-502网关配置.md</code> (<strong data-line-start="101" data-line-end="101">17.69</strong>)</td>
+</tr>
+<tr data-line-start="102" data-line-end="102">
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="102" data-line-end="102"><strong data-line-start="102" data-line-end="102">零字面重叠（运维口语）</strong></td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="102" data-line-end="102"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="102" data-line-end="102">机器卡死怎么办</code></td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="102" data-line-end="102"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="102" data-line-end="102">03-SRE运维手册 :: CPU 满载/100%</code> (<strong data-line-start="102" data-line-end="102">3.75</strong>)</td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="102" data-line-end="102">同文档 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="102" data-line-end="102">SOP-02 紧急止血</code> (<strong data-line-start="102" data-line-end="102">3.54</strong>)</td>
+</tr>
+<tr data-line-start="103" data-line-end="103">
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="103" data-line-end="103"><strong data-line-start="103" data-line-end="103">零字面重叠（内存口语）</strong></td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="103" data-line-end="103"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="103" data-line-end="103">服务爆内存了怎么处理</code></td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="103" data-line-end="103"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="103" data-line-end="103">03-SRE运维手册 :: OOM-Killer 诊断</code> (<strong data-line-start="103" data-line-end="103">62.93</strong>)</td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="103" data-line-end="103">—</td>
+</tr>
+<tr data-line-start="104" data-line-end="104">
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="104" data-line-end="104"><strong data-line-start="104" data-line-end="104">英文词同义软化惩罚</strong></td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="104" data-line-end="104"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="104" data-line-end="104">timeout 怎么查</code></td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="104" data-line-end="104">字面含 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="104" data-line-end="104">timeout</code> 文档 (<strong data-line-start="104" data-line-end="104">5.76</strong>)</td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="104" data-line-end="104">无字面 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="104" data-line-end="104">504排查指南.md</code> (<strong data-line-start="104" data-line-end="104">1.08</strong>)</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+</div>
+<p dir="auto" data-line-start="106" data-line-end="106">可以看到，<strong data-line-start="106" data-line-end="106">“无精确文档时同义补全稳稳捞上来，有精确文档时原词绝对压制排第一”</strong> 的目标完全达成。</p>
+<hr>
+<h2 id="user-content-二把假热更新改成真正的按文件增量倒排提速-175-倍" dir="auto" data-line-start="110" data-line-end="110"><strong>二、把“假热更新”改成「真正的按文件增量倒排」（提速 175 倍）</strong></h2>
+<p dir="auto" data-line-start="112" data-line-end="112">接下来填第二个坑：去掉改动后的整库重建，做到<strong data-line-start="112" data-line-end="112">改动几个文件，就只解析、只分词、只重算那几个文件的倒排统计</strong>。</p>
+<h3 id="user-content-21-用-osscandir-拿-mtime-size-双签名windows-零额外-stat-开销" dir="auto" data-line-start="114" data-line-end="114"><strong>2.1 用 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="114" data-line-end="114">os.scandir</code> 拿 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="114" data-line-end="114">(mtime, size)</code> 双签名：Windows 零额外 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="114" data-line-end="114">stat</code> 开销</strong></h3>
+<p dir="auto" data-line-start="116" data-line-end="116">旧版目录检测用的是 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="116" data-line-end="116">os.walk</code> + 逐个文件调 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="116" data-line-end="116">os.path.getmtime()</code>。在 Windows 下，<code class="whitespace-pre-wrap" dir="ltr" data-line-start="116" data-line-end="116">os.walk</code> 虽然底层调了 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="116" data-line-end="116">scandir</code>，但返回文件名字符串时把 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="116" data-line-end="116">DirEntry</code> 扔掉了，导致 1,000 个文件要额外多发 1,000 次文件系统 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="116" data-line-end="116">stat</code> 系统调用。</p>
+<p dir="auto" data-line-start="118" data-line-end="118">新版改为手写栈遍历 + <code class="whitespace-pre-wrap" dir="ltr" data-line-start="118" data-line-end="118">os.scandir()</code>：</p>
+<ul data-line-start="119" data-line-end="120">
+<li dir="auto" data-line-start="119" data-line-end="119">在 Windows 上，<code class="whitespace-pre-wrap" dir="ltr" data-line-start="119" data-line-end="119">entry.stat(follow_symlinks=False)</code> 会<strong data-line-start="119" data-line-end="119">直接复用目录枚举 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="119" data-line-end="119">FindNextFileW</code> 已经带回来的 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="119" data-line-end="119">WIN32_FIND_DATA</code> 结构，零额外 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="119" data-line-end="119">stat</code> 系统调用</strong>；</li>
+<li dir="auto" data-line-start="120" data-line-end="120">顺手同时取回 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="120" data-line-end="120">st_mtime</code> 和 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="120" data-line-end="120">st_size</code> 组成双重变动签名——即使遇到 1ms 内极速覆写或同步工具保留原 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="120" data-line-end="120">mtime</code> 但字节数变了的场景，也能 100% 精准捕获。</li>
+</ul>
+<h3 id="user-content-22-按文件差量维护-doc_freqs-与-_total_token_len" dir="auto" data-line-start="122" data-line-end="122"><strong>2.2 按文件差量维护 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="122" data-line-end="122">doc_freqs</code> 与 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="122" data-line-end="122">_total_token_len</code></strong></h3>
+<p dir="auto" data-line-start="124" data-line-end="124">数据结构只增加了两个轻量字段：</p>
+<ul data-line-start="125" data-line-end="126">
+<li dir="auto" data-line-start="125" data-line-end="125"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="125" data-line-end="125">self._chunks_by_file: Dict[str, List[Dict]]</code>：按相对路径归档每个文件的切片列表；</li>
+<li dir="auto" data-line-start="126" data-line-end="126"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="126" data-line-end="126">self._total_token_len: int</code>：全局正文 token 总长度累加器（用来 O(1) 算 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="126" data-line-end="126">avg_doc_len</code>）。</li>
+</ul>
+<p dir="auto" data-line-start="128" data-line-end="128">核心增量同步流程 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="128" data-line-end="128">incremental_sync()</code> 非常干净：</p>
+<div class="md-code-surface relative whitespace-pre-wrap word-break-all my-2 rounded-xl bg-muted border" dir="ltr" data-line-start="130" data-line-end="150">
+<div class="min-h-7 relative box-border flex flex-row items-center justify-between rounded-t border-b border-border px-2 py-0.5">
+<div class="font-sans text-base text-muted-foreground">python</div>
+<div class="flex flex-row items-center gap-2 justify-end">&nbsp;</div>
+</div>
+<div class="p-3">
+<div class="code-block w-full text-sm cursor-text  " dir="ltr">
+<div class="flex flex-col w-full">
+<div class="code-line " data-index="0" data-line-number="1" data-line-start="1" data-line-end="1">
+<div class="line-content"><span>added<span class="token punctuation">,<span> modified<span class="token punctuation">,<span> removed <span class="token operator">=<span> self<span class="token punctuation">.<span>detect_file_changes<span class="token punctuation">(<span class="token punctuation">)</span></span></span></span></span></span></span></span></span></span></span></div>
+</div>
+<div class="code-line " data-index="1" data-line-number="2" data-line-start="2" data-line-end="2">
+<div class="line-content"><span class="token keyword">if<span> <span class="token keyword">not<span> added <span class="token keyword">and<span> <span class="token keyword">not<span> modified <span class="token keyword">and<span> <span class="token keyword">not<span> removed<span class="token punctuation">:</span></span></span></span></span></span></span></span></span></span></span></span></span></div>
+</div>
+<div class="code-line " data-index="2" data-line-number="3" data-line-start="3" data-line-end="3">
+<div class="line-content"><span> <span class="token keyword">return<span> <span class="token punctuation">{<span class="token string">"changed"<span class="token punctuation">:<span> <span class="token boolean">False<span class="token punctuation">,<span> <span class="token punctuation">.<span class="token punctuation">.<span class="token punctuation">.<span class="token punctuation">}</span></span></span></span></span></span></span></span></span></span></span></span></span></span></div>
+</div>
+<div class="code-line " data-index="3" data-line-number="4" data-line-start="4" data-line-end="4">&nbsp;</div>
+<div class="code-line " data-index="4" data-line-number="5" data-line-start="5" data-line-end="5">
+<div class="line-content"><span class="token comment"># 1. 对已删除 &amp; 已修改文件：先从全局 doc_freqs 与 _total_token_len 差量扣减</span></div>
+</div>
+<div class="code-line " data-index="5" data-line-number="6" data-line-start="6" data-line-end="6">
+<div class="line-content"><span class="token comment"># 计数 &lt;= 0 时立刻 pop，绝不残留僵尸 key</span></div>
+</div>
+<div class="code-line " data-index="6" data-line-number="7" data-line-start="7" data-line-end="7">
+<div class="line-content"><span class="token keyword">for<span> rel_path <span class="token keyword">in<span> removed<span class="token punctuation">:</span></span></span></span></span></div>
+</div>
+<div class="code-line " data-index="7" data-line-number="8" data-line-start="8" data-line-end="8">
+<div class="line-content"><span> self<span class="token punctuation">.<span>_remove_single_file<span class="token punctuation">(<span>rel_path<span class="token punctuation">)</span></span></span></span></span></span></div>
+</div>
+<div class="code-line " data-index="8" data-line-number="9" data-line-start="9" data-line-end="9">
+<div class="line-content"><span class="token keyword">for<span> rel_path <span class="token keyword">in<span> modified<span class="token punctuation">:</span></span></span></span></span></div>
+</div>
+<div class="code-line " data-index="9" data-line-number="10" data-line-start="10" data-line-end="10">
+<div class="line-content"><span> self<span class="token punctuation">.<span>_remove_single_file<span class="token punctuation">(<span>rel_path<span class="token punctuation">)</span></span></span></span></span></span></div>
+</div>
+<div class="code-line " data-index="10" data-line-number="11" data-line-start="11" data-line-end="11">&nbsp;</div>
+<div class="code-line " data-index="11" data-line-number="12" data-line-start="12" data-line-end="12">
+<div class="line-content"><span class="token comment"># 2. 仅对已修改 &amp; 新增文件：单文件提取、切片、分词，差量累加进 doc_freqs</span></div>
+</div>
+<div class="code-line " data-index="12" data-line-number="13" data-line-start="13" data-line-end="13">
+<div class="line-content"><span class="token keyword">for<span> rel_path<span class="token punctuation">,<span> <span class="token punctuation">(<span>full_path<span class="token punctuation">,<span> mtime<span class="token punctuation">,<span> size<span class="token punctuation">)<span> <span class="token keyword">in<span> modified<span class="token punctuation">.<span>items<span class="token punctuation">(<span class="token punctuation">)<span class="token punctuation">:</span></span></span></span></span></span></span></span></span></span></span></span></span></span></span></span></span></span></span></div>
+</div>
+<div class="code-line " data-index="13" data-line-number="14" data-line-start="14" data-line-end="14">
+<div class="line-content"><span> self<span class="token punctuation">.<span>_index_single_file<span class="token punctuation">(<span>full_path<span class="token punctuation">,<span> rel_path<span class="token punctuation">,<span> mtime<span class="token punctuation">,<span> size<span class="token punctuation">)</span></span></span></span></span></span></span></span></span></span></span></span></div>
+</div>
+<div class="code-line " data-index="14" data-line-number="15" data-line-start="15" data-line-end="15">
+<div class="line-content"><span class="token keyword">for<span> rel_path<span class="token punctuation">,<span> <span class="token punctuation">(<span>full_path<span class="token punctuation">,<span> mtime<span class="token punctuation">,<span> size<span class="token punctuation">)<span> <span class="token keyword">in<span> added<span class="token punctuation">.<span>items<span class="token punctuation">(<span class="token punctuation">)<span class="token punctuation">:</span></span></span></span></span></span></span></span></span></span></span></span></span></span></span></span></span></span></span></div>
+</div>
+<div class="code-line " data-index="15" data-line-number="16" data-line-start="16" data-line-end="16">
+<div class="line-content"><span> self<span class="token punctuation">.<span>_index_single_file<span class="token punctuation">(<span>full_path<span class="token punctuation">,<span> rel_path<span class="token punctuation">,<span> mtime<span class="token punctuation">,<span> size<span class="token punctuation">)</span></span></span></span></span></span></span></span></span></span></span></span></div>
+</div>
+<div class="code-line " data-index="16" data-line-number="17" data-line-start="17" data-line-end="17">&nbsp;</div>
+<div class="code-line " data-index="17" data-line-number="18" data-line-start="18" data-line-end="18">
+<div class="line-content"><span class="token comment"># 3. O(N_files) 轻量刷新扁平切片引用视图与 avg_doc_len（未变动文件 0 重分词、0 重解析）</span></div>
+</div>
+<div class="code-line " data-index="18" data-line-number="19" data-line-start="19" data-line-end="19">
+<div class="line-content"><span>self<span class="token punctuation">.<span>_rebuild_flat_views<span class="token punctuation">(<span class="token punctuation">)</span></span></span></span></span></div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<h3 id="user-content-23-改造时顺手扫掉的-2-个隐蔽边界坑-4" dir="auto" data-line-start="152" data-line-end="152"><strong>2.3 改造时顺手扫掉的 2 个隐蔽边界（坑 4）</strong></h3>
+<ol data-line-start="154" data-line-end="155">
+<li dir="auto" data-line-start="154" data-line-end="154"><strong data-line-start="154" data-line-end="154">文件被清空后的死循环陷阱</strong>：如果用户把一篇已有文档内容全删空了，切不出有效 chunk，但 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="154" data-line-end="154">_index_single_file</code> 依然必须把该文件的新 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="154" data-line-end="154">(mtime, size)</code> 记录下来——否则下次 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="154" data-line-end="154">detect_file_changes()</code> 还会觉得它有变动，陷入每次提问都触发同步的死循环。</li>
+<li dir="auto" data-line-start="155" data-line-end="155"><strong data-line-start="155" data-line-end="155">长 PDF 按需升级全量索引的统计泄漏</strong>：之前用户点名提问某本长 PDF 时，引擎会按需把前 3 页预览升级为全量章节，旧代码直接追加新切片，导致 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="155" data-line-end="155">doc_freqs</code> 被重复累加。改成复用 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="155" data-line-end="155">_remove_single_file()</code> + <code class="whitespace-pre-wrap" dir="ltr" data-line-start="155" data-line-end="155">_index_single_file()</code> 后，统计彻底严丝合缝。</li>
+</ol>
+<h3 id="user-content-24-10-阶段数学等价性校验--1000-篇文档实测压测" dir="auto" data-line-start="157" data-line-end="157"><strong>2.4 10 阶段数学等价性校验 + 1,000 篇文档实测压测</strong></h3>
+<p dir="auto" data-line-start="159" data-line-end="159">增量倒排最怕的是<strong data-line-start="159" data-line-end="159">“跑久了词频悄悄漂移，算出来的分和全量构建对不上”</strong>。</p>
+<p dir="auto" data-line-start="161" data-line-end="161">我专门写了一套自动化验证脚本，给 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="161" data-line-end="161">extract_file_to_markdown</code> 和 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="161" data-line-end="161">split_markdown_into_chunks</code> 挂了调用计数器，在临时库上连续执行 <strong data-line-start="161" data-line-end="161">10 个变异阶段</strong>：</p>
+<blockquote class="relative my-2 ps-4 before:absolute before:inset-y-0 before:start-0 before:w-1 before:rounded-full before:bg-border" data-line-start="163" data-line-end="163">
+<p dir="auto" data-line-start="163" data-line-end="163">无变动 → 新增 2 篇 → 修改 1 篇 → 同 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="163" data-line-end="163">mtime</code> 改字节数 → 清空已有文档 → 重填空白文档 → 删除 3 篇 → 单批次混合 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="163" data-line-end="163">+2 ~2 -2</code> → <code class="whitespace-pre-wrap" dir="ltr" data-line-start="163" data-line-end="163">auto_sync_if_changed</code> → 全部删空</p>
+</blockquote>
+<p dir="auto" data-line-start="165" data-line-end="165">每个阶段跑完后，立刻用全新的 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="165" data-line-end="165">RAGEngine.build_index()</code> 做全字段比对：</p>
+<ul data-line-start="166" data-line-end="167">
+<li dir="auto" data-line-start="166" data-line-end="166"><strong data-line-start="166" data-line-end="166">未变动文件调用次数</strong>：严格等于 <strong data-line-start="166" data-line-end="166"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="166" data-line-end="166">0</code></strong>；</li>
+<li dir="auto" data-line-start="167" data-line-end="167"><strong data-line-start="167" data-line-end="167">数学一致性</strong>：全部 10 个阶段的 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="167" data-line-end="167">doc_freqs</code>（无僵尸键）、<code class="whitespace-pre-wrap" dir="ltr" data-line-start="167" data-line-end="167">_total_token_len</code>、<code class="whitespace-pre-wrap" dir="ltr" data-line-start="167" data-line-end="167">avg_doc_len</code>、<code class="whitespace-pre-wrap" dir="ltr" data-line-start="167" data-line-end="167">total_docs</code>、<code class="whitespace-pre-wrap" dir="ltr" data-line-start="167" data-line-end="167">indexed_files</code> 及 5 组查询 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="167" data-line-end="167">search()</code> 返回得分，与全新全量构建 <strong data-line-start="167" data-line-end="167">100% 比特级一致</strong>。</li>
+</ul>
+<p dir="auto" data-line-start="169" data-line-end="169">随后在 Windows 笔记本上生成了 <strong data-line-start="169" data-line-end="169">1,000 篇 Markdown 文档（10 个目录，3,000 个切块）</strong> 进行实测压测：</p>
+<div class="group/md-table relative my-4 md-table-host" data-width-mode="column">
+<div class="pointer-events-none sticky top-0 z-[5] -mb-8 flex h-8 items-start justify-end px-2">&nbsp;</div>
+<div class="w-full overflow-x-auto overflow-y-hidden md-table-scroll">
+<div class="agy-md-table relative w-fit min-w-full rounded-lg overflow-hidden border md-table-frame" data-md-table=":r2uf:">
+<table class="md-table-el min-w-full border-separate border-spacing-0" data-line-start="171" data-line-end="176">
+<thead data-line-start="171" data-line-end="171">
+<tr data-line-start="171" data-line-end="171"><th class="bg-secondary px-3 py-2 text-start font-medium leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="171" data-line-end="171">指标（1,000 篇文档 / 3,000 切块）</th><th class="bg-secondary px-3 py-2 text-start font-medium leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="171" data-line-end="171">耗时实测</th><th class="bg-secondary px-3 py-2 text-start font-medium leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="171" data-line-end="171">说明</th></tr>
+</thead>
+<tbody data-line-start="173" data-line-end="176">
+<tr data-line-start="173" data-line-end="173">
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="173" data-line-end="173"><strong data-line-start="173" data-line-end="173">全量索引构建 (<code class="whitespace-pre-wrap" dir="ltr" data-line-start="173" data-line-end="173">build_index</code>)</strong></td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="173" data-line-end="173"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="173" data-line-end="173">1647.16 ms</code></td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="173" data-line-end="173">初次加载全库解析 + 分词 + 建倒排</td>
+</tr>
+<tr data-line-start="174" data-line-end="174">
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="174" data-line-end="174"><strong data-line-start="174" data-line-end="174">无变动目录扫描 (<code class="whitespace-pre-wrap" dir="ltr" data-line-start="174" data-line-end="174">detect_file_changes</code>)</strong></td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="174" data-line-end="174"><strong data-line-start="174" data-line-end="174"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="174" data-line-end="174">6.38 ms</code></strong></td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="174" data-line-end="174">10 次均值，<code class="whitespace-pre-wrap" dir="ltr" data-line-start="174" data-line-end="174">os.scandir</code> 零额外 <code class="whitespace-pre-wrap" dir="ltr" data-line-start="174" data-line-end="174">stat</code></td>
+</tr>
+<tr data-line-start="175" data-line-end="175">
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="175" data-line-end="175"><strong data-line-start="175" data-line-end="175">单文件修改增量热更新 (<code class="whitespace-pre-wrap" dir="ltr" data-line-start="175" data-line-end="175">incremental_sync</code>)</strong></td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="175" data-line-end="175"><strong data-line-start="175" data-line-end="175"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="175" data-line-end="175">9.41 ms</code></strong></td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="175" data-line-end="175">5 次均值，含扫描 + 单文件重分词 + 差量更新，<strong data-line-start="175" data-line-end="175">较全量重建提速 175.1 倍</strong></td>
+</tr>
+<tr data-line-start="176" data-line-end="176">
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="176" data-line-end="176"><strong data-line-start="176" data-line-end="176">3,000 切块全库检索 (<code class="whitespace-pre-wrap" dir="ltr" data-line-start="176" data-line-end="176">search</code>)</strong></td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="176" data-line-end="176"><code class="whitespace-pre-wrap" dir="ltr" data-line-start="176" data-line-end="176">42.75 ms</code></td>
+<td class="px-3 py-2 text-start leading-snug border-t border-b-0 border-s border-e-0 first:border-s-0" data-line-start="176" data-line-end="176">4 组含精确/同义查询均值</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+</div>
+<hr>
+<h2 id="user-content-三写在最后" dir="auto" data-line-start="180" data-line-end="180"><strong>三、写在最后</strong></h2>
+<p dir="auto" data-line-start="182" data-line-end="182">回头看，这次从看到评论到完成改造、踩坑、跑完千篇文档压测，只花了一个下午，但整个检索引擎的扎实度直接上了一个台阶——而且依然保持 <strong data-line-start="182" data-line-end="182">0 新增第三方依赖、纯本地内存秒开</strong>。</p>
+<p dir="auto" data-line-start="184" data-line-end="184">开源也好、独立做小工具也好，最宝贵的永远是这种<strong data-line-start="184" data-line-end="184">直击底层架构的真实技术讨论</strong>。再次感谢那位一针见血的读者朋友！</p>
+<p dir="auto" data-line-start="186" data-line-end="186">如果你平时也有大量 Markdown / Obsidian 笔记、Word / Excel / PDF 资料或 Excalidraw 架构图，又嫌 Docker + 向量库太重、担心隐私不敢上传云端，欢迎来体验这款约 40MB 的轻量本地工具（支持接入本地 Ollama 纯断网离线，也内置了免 Key 体验通道可直接试跑演示库）：</p>
+<ul data-line-start="188" data-line-end="188">
+<li dir="auto" data-line-start="188" data-line-end="188"><strong data-line-start="188" data-line-end="188">项目主页 &amp; 下载（Windows 安装版 / 绿色便携版）</strong>：<span class="inline"><a class="text-link" href="https://github.com/amigo267/AI-Knowledge-Studio" rel="noopener nofollow">https://github.com/amigo267/AI-Knowledge-Studio</a></span></li>
+</ul>
+<p dir="auto" data-line-start="190" data-line-end="190">大家如果在实际使用或轻量检索算法上还有其他坑点、优化建议（比如是否需要开放用户自定义同义词 JSON 词典），欢迎继续在评论区拍砖交流！</p>
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-02 14:39">2026-12-02 14:39</span>&nbsp;
+<a href="https://www.cnblogs.com/xxyw">黑风魔王</a>&nbsp;
+阅读(<span id="post_view_count">0</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23850465);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fxxyw%2Fp%2F23850465&amp;targetId=23850465&amp;targetType=0" target="_blank">举报</a>
+</div>
+        

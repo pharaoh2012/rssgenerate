@@ -1,0 +1,902 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/zrui-xyu/p/23847434" title="发布于 2026-12-02 10:06">
+    
+
+    <span role="heading" aria-level="2">MySQL 与 Redis 双写一致性：从 Cache-Aside 到 Binlog 兜底，一次讲透</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                    <div id="cnblogs_post_description" style="display: none">
+        
+        线上库里明明有货，缓存却显示无货——这种"偶尔对不上"的诡异问题，十有八九出在 MySQL 和 Redis 的双写一致性上。它也是后端面试几乎必问的一道题，背答案的人多，真正讲明白的人少。这篇文章把问题原理、主流方案、生产级代码、踩坑经验和选型策略一次讲透，适合被这个问题折磨过的一线开发者，也适合正在备战面试的同学。
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>线上库里明明有货，缓存却显示无货——这种"偶尔对不上"的诡异问题，十有八九出在 MySQL 和 Redis 的双写一致性上。它也是后端面试几乎必问的一道题，背答案的人多，真正讲明白的人少。这篇文章把问题原理、主流方案、生产级代码、踩坑经验和选型策略一次讲透，适合被这个问题折磨过的一线开发者，也适合正在备战面试的同学。</p>
+<h2 id="一先搞清楚不一致到底是从哪来的">一、先搞清楚：不一致到底是从哪来的</h2>
+<p>很多同学一上来就纠结"先删缓存还是先更新库"，方向其实偏了，得先想明白不一致的根源。</p>
+<p>MySQL 讲 ACID，Redis 追极致性能，<strong>两个独立存储、两套引擎，天生就不是一条心</strong>。跨存储没有原子的分布式提交：数据库事务提交了，Redis 的删除不一定跟着成功；Redis 删了，数据库更新也可能回滚。只要并发存在、网络存在，空窗期就一定存在。</p>
+<p><img alt="image" loading="lazy" data-src="https://img2024.cnblogs.com/blog/739056/202612/739056-20261202095949766-1652698813.png" class="lazyload"></p>
+<p>拆细一点，不一致就三个来源：</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left">根源</th>
+<th style="text-align: left">说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left"><strong>并发竞争</strong></td>
+<td style="text-align: left">读写时序交叉，旧值被回填进缓存</td>
+</tr>
+<tr>
+<td style="text-align: left"><strong>操作失败</strong></td>
+<td style="text-align: left">DB 更新成功、缓存操作失败，或者反过来</td>
+</tr>
+<tr>
+<td style="text-align: left"><strong>主从延迟</strong></td>
+<td style="text-align: left">写主库后读从库，从库的旧数据被回填进缓存</td>
+</tr>
+</tbody>
+</table>
+<p>对应到线上，就是三种经典翻车现场：</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left">翻车场景</th>
+<th style="text-align: left">过程</th>
+<th style="text-align: left">结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left">写 DB 成功，删缓存失败</td>
+<td style="text-align: left">线程 A 更新 DB → 删 Redis 失败 → 线程 B 读到旧缓存</td>
+<td style="text-align: left"><strong>脏数据常驻</strong></td>
+</tr>
+<tr>
+<td style="text-align: left">先删缓存，DB 更新失败</td>
+<td style="text-align: left">线程 A 删 Redis → DB 写失败回滚 → 缓存空、DB 旧</td>
+<td style="text-align: left">旧值回种，长期脏</td>
+</tr>
+<tr>
+<td style="text-align: left">并发读写乱序</td>
+<td style="text-align: left">线程 A 删缓存 + 写 DB，线程 B 读 DB 旧值写缓存</td>
+<td style="text-align: left">Redis 存旧值</td>
+</tr>
+</tbody>
+</table>
+<p>最典型的一个竞态时序长这样：</p>
+<blockquote>
+<p>时刻 T1：读请求 A 缓存 miss，查 DB 拿到旧值 V1<br>
+时刻 T2：写请求 B 更新 DB 为 V2，随后删除缓存<br>
+时刻 T3：读请求 A 才慢吞吞地把 V1 回填进缓存<br>
+结果：DB 是 V2，缓存是 V1，脏数据一直活到 TTL 过期</p>
+</blockquote>
+<p>这个窗口通常只有几毫秒到几十毫秒，但高并发下一天撞上几次并不稀奇。所以方案设计的核心就一句话：<strong>把窗口压到最窄，并且失败可兜底</strong>。</p>
+<p>目标也要定对：<strong>别承诺绝对强一致</strong>。硬上分布式事务或全局锁，吞吐直接塌方，缓存也就失去了意义。大厂的通用做法是——接受极短的不一致窗口，用最终一致性方案把窗口压到业务无感，再用 TTL 给所有异常兜底。</p>
+<blockquote>
+<p><strong>一句话定调：数据库是真理，Redis 只是影子。写操作只负责让影子失效，不负责重画影子。</strong></p>
+</blockquote>
+<p>病根清楚了，先别急着开药——有几个看似顺理成章的方案，用了就是事故。</p>
+<h2 id="二先排雷这三个方案千万别裸用">二、先排雷：这三个方案千万别裸用</h2>
+<table>
+<thead>
+<tr>
+<th style="text-align: left">错误方案</th>
+<th style="text-align: left">致命问题</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left">先更新 Redis，再更新 MySQL</td>
+<td style="text-align: left">Redis 成功、MySQL 失败 → 缓存有、库里没有，<strong>永久不一致</strong></td>
+</tr>
+<tr>
+<td style="text-align: left">先更新 MySQL，再<strong>更新</strong> Redis</td>
+<td style="text-align: left">并发写时落库顺序和落缓存顺序交叉，<strong>写覆盖</strong>留下旧值</td>
+</tr>
+<tr>
+<td style="text-align: left">读写全加分布式锁</td>
+<td style="text-align: left">吞吐直接塌方，Redis 缓存失去意义</td>
+</tr>
+</tbody>
+</table>
+<p>第二个最隐蔽，画个时序图就现形了：</p>
+<p><img alt="image" loading="lazy" data-src="https://img2024.cnblogs.com/blog/739056/202612/739056-20261202100003767-595202373.png" class="lazyload"></p>
+<p>这就引出了本题的第一个高频追问——</p>
+<h3 id="为什么是删除缓存而不是更新缓存">为什么是"删除缓存"，而不是"更新缓存"？</h3>
+<p>三个原因，面试时按顺序说：</p>
+<ol>
+<li><strong>并发写会互相覆盖</strong>。两个写线程落库顺序和落缓存顺序可能交叉，后写的旧值覆盖先写的新值；</li>
+<li><strong>重算成本高</strong>。缓存值经常是多表 JOIN 聚合出来的，每次写库都全量重算，白费 CPU，写性能也浪费；</li>
+<li><strong>删除天然契合懒加载</strong>。删掉之后下次读才回源重建，不读就不占内存，而且 <code>DEL</code> 是幂等的，重复执行、乱序执行都不怕。</li>
+</ol>
+<blockquote>
+<p><strong>划重点：缓存是派生数据，写操作只负责让它失效，重建交给读请求。</strong> 维护的状态最少，出错的概率就最小。</p>
+</blockquote>
+<p>雷排完了，主角登场。</p>
+<h2 id="三主方案cache-aside先更新库再删缓存">三、主方案：Cache-Aside，先更新库再删缓存</h2>
+<p>这就是业界说的 Cache Aside Pattern（旁路缓存模式），Facebook 的经典论文里用的也是它。<strong>90% 以上的互联网业务，闭眼选它。</strong></p>
+<p>流程就两句话：</p>
+<ul>
+<li><strong>读</strong>：先读 Redis，命中直接返回；miss 则读 MySQL，回写 Redis（必带过期时间）；</li>
+<li><strong>写</strong>：先更新 MySQL，再删除 Redis 对应 key。</li>
+</ul>
+<p><img alt="image" loading="lazy" data-src="https://img2024.cnblogs.com/blog/739056/202612/739056-20261202100018472-479624320.png" class="lazyload"></p>
+<h3 id="它为什么靠谱极端时序分析">它为什么靠谱？极端时序分析</h3>
+<p>先更库再删缓存唯一的脏数据窗口，需要同时满足三个条件：</p>
+<ol>
+<li>缓存刚好失效，读线程 A 查 DB 拿到旧值，还没来得及回写；</li>
+<li>写线程 B 更新 DB 完成，并删除了缓存；</li>
+<li>线程 A 慢吞吞地把旧值写回缓存。</li>
+</ol>
+<p>也就是说，<strong>读请求"查库到回填"的耗时，要大于"写库 + 删缓存"的总耗时</strong>。实际业务里读通常比写快，这个条件极其苛刻，概率极低，再叠加 TTL 兜底，基本可以忽略。这个"概率极低的原因"本身就是面试加分点，值得单独记一下。</p>
+<h3 id="基础版代码">基础版代码</h3>
+<pre><code class="language-java">@Service
+public class UserService {
+
+    @Autowired
+    private RedisTemplate&lt;String, Object&gt; redisTemplate;
+    @Autowired
+    private UserMapper userMapper;
+
+    private static final String USER_KEY = "user:info:";
+
+    /** 读：先查缓存，miss 后查库回写，务必带 TTL */
+    public User getUser(Long userId) {
+        String key = USER_KEY + userId;
+        User user = (User) redisTemplate.opsForValue().get(key);
+        if (user != null) {
+            return user;
+        }
+        user = userMapper.selectById(userId);
+        if (user != null) {
+            // 过期时间是兜底：所有补偿机制都失败时，靠它自动收敛
+            redisTemplate.opsForValue().set(key, user, 30, TimeUnit.MINUTES);
+        }
+        return user;
+    }
+
+    /** 写：先更新数据库，再删除缓存（是删除，不是更新） */
+    @Transactional(rollbackFor = Exception.class)
+    public void updateUser(User user) {
+        userMapper.updateById(user);
+        redisTemplate.delete(USER_KEY + user.getId());
+    }
+}
+</code></pre>
+<h3 id="但先别高兴这里藏着一个事务边界的坑">但先别高兴：这里藏着一个事务边界的坑</h3>
+<p>上面基础版其实还有个隐患：<code>redisTemplate.delete()</code> 写在 <code>@Transactional</code> 方法体里，意味着<strong>删除发生在事务提交之前</strong>。我之前就在这个点上翻过车，两种翻车姿势：</p>
+<ul>
+<li>删完缓存，事务后面回滚了：缓存空了、DB 没变，读请求把旧值又回种进去；</li>
+<li>删缓存和事务提交之间挤进来一个读请求：它读到未提交的旧值，回填缓存。</li>
+</ul>
+<blockquote>
+<p><strong>技术亮点：删缓存必须绑定在事务提交之后。</strong> 用 <code>TransactionSynchronizationManager</code> 注册同步器，或者用 <code>@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)</code> 发事件，两种写法效果等价，后者事件驱动更解耦。</p>
+</blockquote>
+<pre><code class="language-java">@Service
+public class UserService {
+
+    @Autowired
+    private UserMapper userMapper;
+    @Autowired
+    private StringRedisTemplate redisTemplate;
+
+    @Transactional(rollbackFor = Exception.class)
+    public void updateUser(User user) {
+        // 1. 只动数据库
+        userMapper.updateById(user);
+
+        // 2. 注册事务同步器：提交成功后才删缓存
+        TransactionSynchronizationManager.registerSynchronization(
+            new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    redisTemplate.delete("user:info:" + user.getId());
+                }
+            }
+        );
+    }
+}
+</code></pre>
+<p>即便如此，Cache-Aside 还有两个残余风险，面试时必须主动说出来，不然会被追问到崩：</p>
+<ul>
+<li><strong>风险一：极端并发回填</strong>——就是上面那个极端时序，概率低但不是零；</li>
+<li><strong>风险二：第二步删除失败</strong>——DB 提交成功，<code>redisTemplate.delete()</code> 遇上网络抖动或 Redis 短暂不可用，缓存就长期停在旧值上。</li>
+</ul>
+<p>这两个风险，分别对应后面两节的加固方案。先说风险一。</p>
+<h2 id="四加固一延迟双删给并发回填一记回马枪">四、加固一：延迟双删，给并发回填一记回马枪</h2>
+<p>有人可能会问：既然先更库再删缓存是对的，那我反过来，<strong>先删缓存再更库</strong>行不行？答案是：更糟。看这个翻车现场：</p>
+<p><img alt="image" loading="lazy" data-src="https://img2024.cnblogs.com/blog/739056/202612/739056-20261202100034821-1269736167.png" class="lazyload"></p>
+<p>读请求恰好插在"删缓存"和"更新 DB"之间，把旧值刷回了缓存，而且一脏就脏到下次更新。延迟双删（Delayed Double Delete）就是给这个流程打的补丁：<strong>更新前删一次，更新后延时再删一次</strong>，专门清掉窗口期内被并发读回填的旧值。</p>
+<p><img alt="image" loading="lazy" data-src="https://img2024.cnblogs.com/blog/739056/202612/739056-20261202100048615-1245959869.png" class="lazyload"></p>
+<h3 id="生产级代码">生产级代码</h3>
+<pre><code class="language-java">@Service
+public class StockService {
+
+    @Autowired
+    private StockMapper stockMapper;
+    @Autowired
+    private StringRedisTemplate redisTemplate;
+    @Autowired
+    private ThreadPoolTaskExecutor delayDeleteExecutor; // 自定义线程池，别用默认池
+    @Autowired
+    private RocketMQTemplate rocketMQTemplate;
+
+    // 延迟时间走配置中心，可不重启动态调整
+    @Value("${cache.delay-delete-time:500}")
+    private long delayDeleteTime;
+
+    @Transactional(rollbackFor = Exception.class)
+    public void updateStock(Long skuId, Integer newStock) {
+        String key = "stock:" + skuId;
+
+        // ① 第一次删除：先让缓存失效
+        redisTemplate.delete(key);
+
+        // ② 更新数据库
+        stockMapper.updateStock(skuId, newStock);
+
+        // ③ 异步延迟二次删除——千万别在业务线程里同步 sleep
+        delayDeleteExecutor.execute(() -&gt; {
+            try {
+                Thread.sleep(delayDeleteTime);
+                redisTemplate.delete(key);
+            } catch (Exception e) {
+                // ④ 二次删除仍失败，投 MQ 兜底，不把希望押在一次 delete 上
+                rocketMQTemplate.convertAndSend("cache-delete-retry", key);
+            }
+        });
+    }
+}
+</code></pre>
+<blockquote>
+<p><strong>技术亮点：删除动作脱离事务边界但库先提交成功；异步线程池隔离不拖慢主链路；二次删除失败走 MQ 补偿。</strong> 三层设计缺一不可。另外如果基础设施支持，用 MQ 的延迟消息替代 <code>Thread.sleep</code> 会更优雅。</p>
+</blockquote>
+<h3 id="延迟时间怎么定这是高频追问">延迟时间怎么定？这是高频追问</h3>
+<p>绝对不能拍脑袋。经验公式：</p>
+<blockquote>
+<p><strong>延迟时间 Δ &gt; 主从同步延迟 + 一次读请求"查库到回填"的耗时</strong></p>
+</blockquote>
+<p>实操上有三档做法：</p>
+<ol>
+<li><strong>压测定基线</strong>：压测数据库平均查询耗时，设为它的 2~3 倍；或者以接口 P99 响应时间为基线再留余量。主从延迟平时 1~50ms，高峰可能几百毫秒，一次读回填几十毫秒，所以 <strong>500ms~1s 是常见安全值</strong>；</li>
+<li><strong>配置中心动态调整</strong>：延迟时间放到配置中心（比如示例里的 <code>cache.delay-delete-time</code>），出问题随时调，不用重启服务；</li>
+<li><strong>动态计算</strong>：更严谨的做法是通过 <code>INFO replication</code> 的 offset 差值实时评估主从延迟。</li>
+</ol>
+<h3 id="延迟双删的边界它是补丁不是终态">延迟双删的边界：它是补丁，不是终态</h3>
+<p>说几句大实话，延迟双删有三个硬伤：</p>
+<ul>
+<li><strong>sleep 时间无法精准估算</strong>——设短了窗口没盖住，设长了缓存脏得更久；</li>
+<li><strong>读写分离架构下顾此失彼</strong>——第二次删除删不掉其他服务实例从从库读到并写入的旧数据；</li>
+<li><strong>每个写请求都多占一个异步线程</strong>，高并发下不是小数目。</li>
+</ul>
+<p>所以我的定位很明确：<strong>延迟双删适合"并发冲突较明显、但又不想上 MQ/Canal"的过渡加固，或者作为读写分离场景的辅助手段，不当主方案。</strong></p>
+<p>那风险二——删除失败——怎么办？这才是线上脏数据的头号来源。</p>
+<h2 id="五加固二删除失败必须可重试">五、加固二：删除失败必须可重试</h2>
+<p>场景很具体：DB 提交成功，<code>redisTemplate.delete()</code> 遇上网络抖动、Redis 短暂不可用、接口超时，删除没执行，缓存就长期停在旧值上。只写一行 <code>delete</code> 是不够的，删除失败必须可补偿。</p>
+<p><img alt="image" loading="lazy" data-src="https://img2024.cnblogs.com/blog/739056/202612/739056-20261202100102641-135698559.png" class="lazyload"></p>
+<h3 id="方案-amq-异步重试">方案 A：MQ 异步重试</h3>
+<p>MQ 天然支持重试，消费者挂了可以重消费，最终一致性有保障。生产上建议<strong>消息持久化 + 生产者确认 + 消费者手动 ACK</strong> 三件套配齐。</p>
+<pre><code class="language-java">// 删除失败时投递重试消息，消息体带唯一 ID 用于幂等
+public void deleteCacheWithRetry(String cacheKey) {
+    try {
+        Boolean deleted = redisTemplate.delete(cacheKey);
+        if (!Boolean.TRUE.equals(deleted)) {
+            sendDeleteMessage(cacheKey);
+        }
+    } catch (Exception e) {
+        // 异常场景同样投递，保证"最终必删"
+        sendDeleteMessage(cacheKey);
+    }
+}
+
+private void sendDeleteMessage(String cacheKey) {
+    CacheDeleteMessage message = new CacheDeleteMessage(
+            UUID.randomUUID().toString(), cacheKey);
+    rabbitTemplate.convertAndSend("cache-exchange", "cache.delete", message);
+}
+</code></pre>
+<pre><code class="language-java">@Component
+public class CacheDeleteConsumer {
+
+    @Autowired
+    private StringRedisTemplate redisTemplate;
+
+    @RabbitListener(queues = "cache-delete-queue")
+    public void handleDeleteMessage(CacheDeleteMessage message) {
+        // 1. 幂等校验：同一消息只处理一次
+        String idempotentKey = "cache:delete:idempotent:" + message.getMessageId();
+        if (Boolean.TRUE.equals(redisTemplate.hasKey(idempotentKey))) {
+            return;
+        }
+        try {
+            // 2. 删除缓存（delete 天然幂等）
+            redisTemplate.delete(message.getCacheKey());
+            // 3. 标记已处理，24 小时后自动清理
+            redisTemplate.opsForValue().set(idempotentKey, "1", 24, TimeUnit.HOURS);
+        } catch (Exception e) {
+            // 4. 抛异常触发 MQ 自动重试（如配置重试 3 次），
+            //    重试达上限进死信队列，告警人工介入
+            throw new RuntimeException("缓存删除失败: " + message.getCacheKey(), e);
+        }
+    }
+}
+</code></pre>
+<h3 id="方案-b本地重试表--定时任务面试加分写法">方案 B：本地重试表 + 定时任务（面试加分写法）</h3>
+<p>如果不想为了删缓存引入 MQ，或者要求"删除任务绝对不能丢"，可以用本地重试表。<strong>精髓在于：删除任务表和业务 SQL 放在同一个事务里</strong>——要么都成功，要么都回滚，任务绝不丢。</p>
+<pre><code class="language-java">@Transactional(rollbackFor = Exception.class)
+public void updateUser(User user) {
+    String cacheKey = "user:info:" + user.getId();
+
+    // 1. 更新数据库
+    userMapper.updateById(user);
+
+    // 2. 同事务写删除任务表——任务和业务 SQL 同生共死
+    CacheEvictTask task = new CacheEvictTask();
+    task.setCacheKey(cacheKey);
+    task.setStatus(0);          // 0 待处理
+    task.setRetryCount(0);
+    cacheEvictTaskMapper.insert(task);
+
+    // 3. 事务提交后尝试删除
+    TransactionSynchronizationManager.registerSynchronization(
+        new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                redisEvictService.evict(cacheKey, task.getId());
+            }
+        }
+    );
+}
+</code></pre>
+<pre><code class="language-java">@Component
+public class CacheEvictRetryJob {
+
+    @Autowired
+    private CacheEvictTaskMapper taskMapper;
+    @Autowired
+    private StringRedisTemplate redisTemplate;
+
+    // 定时扫描失败任务，补偿删除
+    @Scheduled(fixedDelay = 5000)
+    public void retryEvict() {
+        List&lt;CacheEvictTask&gt; tasks = taskMapper.selectFailedTasks();
+        for (CacheEvictTask task : tasks) {
+            try {
+                redisTemplate.delete(task.getCacheKey());
+                taskMapper.updateStatus(task.getId(), 1);  // 标记完成
+            } catch (Exception e) {
+                taskMapper.incrRetryCount(task.getId());
+                // 重试次数超阈值 → 告警，人工介入
+            }
+        }
+    }
+}
+</code></pre>
+<p>两种方式怎么选？</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left">补偿方式</th>
+<th style="text-align: left">特点</th>
+<th style="text-align: left">适用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left">本地立即重试</td>
+<td style="text-align: left">最简单，覆盖瞬时抖动</td>
+<td style="text-align: left">所有场景打底</td>
+</tr>
+<tr>
+<td style="text-align: left">MQ 异步重试</td>
+<td style="text-align: left">天然重试 + 死信 + 削峰</td>
+<td style="text-align: left">已有 MQ 基建的团队</td>
+</tr>
+<tr>
+<td style="text-align: left">本地重试表 + 定时任务</td>
+<td style="text-align: left">与业务同事务，任务绝不丢</td>
+<td style="text-align: left">不想引 MQ，或要求任务不丢</td>
+</tr>
+<tr>
+<td style="text-align: left">Canal binlog 兜底</td>
+<td style="text-align: left">业务零侵入，下一节细讲</td>
+<td style="text-align: left">中大型系统</td>
+</tr>
+</tbody>
+</table>
+<p>如果你连重试代码都不想写在业务链路里，那就上终极形态。</p>
+<h2 id="六终极形态canal-订阅-binlog业务代码零侵入">六、终极形态：Canal 订阅 Binlog，业务代码零侵入</h2>
+<p>前面所有方案都有一个共同点：<strong>业务代码要亲自管"删缓存"这件事</strong>。但业务代码"写完库再发消息/删缓存"始终是两步，两步之间任何一步失败都会不一致。而 Binlog 是数据库自己的行为——<strong>只要库写成功，变更就一定在 binlog 里</strong>。这是它与业务代码内嵌双写的根本区别。</p>
+<p>架构长这样：</p>
+<p><img alt="image" loading="lazy" data-src="https://img2024.cnblogs.com/blog/739056/202612/739056-20261202100117990-1719438511.png" class="lazyload"></p>
+<p>业务代码只写 MySQL，Canal 伪装成从库拉取解析 binlog，投递 MQ，消费者删缓存。删除失败由 MQ 自动重试，最终进死信队列兜底人工介入。同类工具还有 Debezium，思路一致。</p>
+<h3 id="消费者代码含幂等--重试--死信">消费者代码（含幂等 + 重试 + 死信）</h3>
+<pre><code class="language-java">@Component
+@RocketMQMessageListener(
+    topic = "binlog-cache-invalidation",
+    consumerGroup = "cache-evict-group"
+)
+public class CanalBinlogConsumer implements RocketMQListener&lt;CanalMessage&gt; {
+
+    @Resource
+    private StringRedisTemplate stringRedisTemplate;
+
+    @Override
+    public void onMessage(CanalMessage message) {
+        // 只处理 DML，过滤 DDL
+        if (Boolean.TRUE.equals(message.getIsDdl())) {
+            return;
+        }
+        message.getData().forEach(row -&gt; {
+            Object idVal = row.get("id");
+            if (idVal == null) return;
+            String cacheKey = "product:" + idVal;
+            try {
+                // 失效缓存（Delete）而非更新缓存（Put）：
+                // Delete 天然幂等，重复消费、消息乱序都不怕
+                stringRedisTemplate.delete(cacheKey);
+            } catch (Exception e) {
+                // 抛异常触发 MQ 阶梯重试（1s、5s、10s...）
+                // 达到上限进死信队列 + 告警，人工介入
+                throw new RuntimeException("Evict failed: " + cacheKey, e);
+            }
+        });
+    }
+}
+</code></pre>
+<blockquote>
+<p><strong>这套架构的三个技术亮点，面试直接报菜名：</strong></p>
+<ol>
+<li><strong>按主键哈希分区保序</strong>：Canal 侧配置 <code>canal.mq.partitionHash = shop_db.t_product:id</code>，同一行数据的连续修改路由到 MQ 同一 Queue，避免乱序消费导致旧值覆盖新值；也可以在消息里携带版本号做双重保险；</li>
+<li><strong>失效优于更新</strong>：<code>delete(key)</code> 比 <code>set(key, val)</code> 幂等性强得多，消息重复投递也安全；</li>
+<li><strong>业务零侵入</strong>：运营直接改数据库、定时任务批量刷数据、其他服务直连 DB——这些"绕过应用层"的写操作全都能被 binlog 捕获，这是人工双写永远做不到的。</li>
+</ol>
+</blockquote>
+<h3 id="两个必须注意的工程细节">两个必须注意的工程细节</h3>
+<p><strong>细节一：消费幂等。</strong> MQ 是"至少一次"投递，重复消息不可避免。删缓存本身幂等无所谓，但如果你在消费者里做的是"刷新缓存"而不是"删除"，就必须用唯一消息 ID 去重。推荐<strong>布隆过滤器快速判重 + Redis 精确校验</strong>的组合，极小内存开销挡住重复消费：</p>
+<pre><code class="language-java">@Override
+public void onMessage(MessageExt msg) {
+    String msgId = msg.getMsgId();
+    // 布隆过滤器大概率判重，Redis 精确二次确认
+    if (bloomFilterManager.mightContain("consumed", msgId)
+            &amp;&amp; Boolean.TRUE.equals(redisTemplate.hasKey("msg_consumed:" + msgId))) {
+        return;
+    }
+    BinlogEvent event = JSON.parseObject(msg.getBody(), BinlogEvent.class);
+    redisTemplate.delete(event.getCacheKey());
+    // 双重标记，防止重复消费
+    bloomFilterManager.put("consumed", msgId);
+    redisTemplate.opsForValue().set("msg_consumed:" + msgId, "1", 2, TimeUnit.HOURS);
+}
+</code></pre>
+<p><strong>细节二：位点持久化。</strong> Canal 的 binlog position / GTID 必须持久化，这样同步服务重启或断连重连后才能从持久化位点续传，不丢变更。</p>
+<h3 id="多级缓存的配套打法">多级缓存的配套打法</h3>
+<p>如果你用了本地缓存（Caffeine）+ Redis 的多级结构，会多出一个盲区：<strong>一个节点删了 Redis，其他节点 JVM 里的本地缓存还是旧值</strong>。解法是再起一个广播模式的消费组，每个应用实例都订阅同一 Topic，各自清掉本地缓存。消费顺序建议"<strong>先清本地，再删远端</strong>"，把脏数据窗口压到最短。分库分表场景同理：Canal 监听所有分库的 binlog，配合统一的缓存 key 命名规范即可，业务无感知。</p>
+<p>如果不想依赖 Canal Server，也可以用原生客户端直连：</p>
+<pre><code class="language-java">CanalConnector connector = CanalConnectors.newSingleConnector(
+        new InetSocketAddress("127.0.0.1", 11111), "example", "", "");
+connector.connect();
+connector.subscribe(".*\\..*");
+connector.rollback();
+
+while (true) {
+    Message message = connector.getWithoutAck(100);
+    long batchId = message.getId();
+    if (batchId == -1 || message.getEntries().isEmpty()) {
+        Thread.sleep(1000);
+        continue;
+    }
+    for (CanalEntry.Entry entry : message.getEntries()) {
+        if (entry.getEntryType() != CanalEntry.EntryType.ROWDATA) continue;
+        CanalEntry.RowChange rowChange =
+                CanalEntry.RowChange.parseFrom(entry.getStoreValue());
+        // 只关心 UPDATE / DELETE
+        if (rowChange.getEventType() == CanalEntry.EventType.UPDATE
+                || rowChange.getEventType() == CanalEntry.EventType.DELETE) {
+            String tableName = entry.getHeader().getTableName();
+            for (CanalEntry.RowData rowData : rowChange.getRowDatasList()) {
+                String id = getPrimaryKey(rowData);   // 解析行数据拿主键
+                redisTemplate.delete(tableName + ":info:" + id);
+            }
+        }
+    }
+    connector.ack(batchId);   // 确认消费，位点推进
+}
+</code></pre>
+<p>当然，这套方案不是没有代价：<strong>架构复杂度上升，且存在百毫秒到秒级的同步延迟</strong>，只适合最终一致性场景。小系统为它上 Canal 属于杀鸡用牛刀。</p>
+<blockquote>
+<p>写到这里全文已经过半，能读下来的都是狠人。点个关注不迷路，这个"高并发必考题"系列后面还要拆秒杀超卖和 MQ 消息不丢。</p>
+</blockquote>
+<p>写路径讲完了，读路径其实也暗藏杀机。</p>
+<h2 id="七读请求这边也别裸奔">七、读请求这边也别裸奔</h2>
+<p>双写一致性不只是写的事，读侧的几个细节不做，前面的努力会打折扣。</p>
+<p><strong>1. TTL 是最后防线，必须设置。</strong> 即使所有补偿机制全部失效，过期时间也能让脏数据自动收敛。生产上一般设 15 分钟到 2 小时，并且<strong>给 TTL 加随机偏移量</strong>，防止大量 key 同时过期引发缓存雪崩。</p>
+<p><strong>2. 防击穿：互斥锁重建 + 双重检查。</strong> 热点 key 失效的瞬间，大量请求会同时穿透到 DB。用互斥锁只放一个请求回源（singleflight 思想），其余请求等结果：</p>
+<pre><code class="language-java">public User getUserSafe(Long id) {
+    String key = "user:" + id;
+    User user = (User) redisTemplate.opsForValue().get(key);
+    if (user != null) {
+        return user;
+    }
+
+    // 缓存 miss：互斥锁只放一个请求回源
+    RLock lock = redissonClient.getLock(key + ":rebuild");
+    if (lock.tryLock(2, 5, TimeUnit.SECONDS)) {
+        try {
+            // 双重检查：拿到锁后再看一眼，避免重复回源
+            user = (User) redisTemplate.opsForValue().get(key);
+            if (user == null) {
+                user = userMapper.selectById(id);
+                if (user != null) {
+                    redisTemplate.opsForValue().set(key, user, 30, TimeUnit.MINUTES);
+                } else {
+                    // 空值也缓存，短 TTL，防穿透
+                    redisTemplate.opsForValue().set(key, "", 1, TimeUnit.MINUTES);
+                }
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+    return user;
+}
+</code></pre>
+<p>预算有限的版本可以用 <code>SETNX</code>（<code>setIfAbsent</code>）实现轻量互斥锁，记得设置过期时间防死锁。另一个小技巧：删完缓存后顺手挂一个几秒钟的短暂空值标记，也能挡住删除瞬间的击穿流量。</p>
+<p><strong>3. 防穿透：布隆过滤器 + 缓存空值。</strong> 查不存在的数据会每次都直击 DB，前置一层布隆过滤器拦截，漏网的用短 TTL 空值兜住。</p>
+<p><strong>4. 极热点用逻辑过期。</strong> 物理上不设置过期时间，值里存一个逻辑过期时间，读到过期就异步起线程重建缓存，当前请求先返回旧值——用短暂不一致换可用性。</p>
+<p><strong>5. 大 Key 删除别阻塞主线程。</strong> 批量清理时用 <code>SCAN</code> 渐进遍历，千万别 <code>KEYS *</code>；大 key 删除用 <code>UNLINK</code> 异步释放（Redis 4.0+）。</p>
+<p><strong>6. 降级策略。</strong> Redis 整体不可用时直接读数据库，保证业务可用性——缓存挂了系统不能跟着挂。</p>
+<p>如果业务方说：我一秒旧数据都不能忍呢？</p>
+<h2 id="八老板非要强一致先把代价摆上桌">八、老板非要强一致？先把代价摆上桌</h2>
+<p>真到强一致场景（账户余额、库存扣减、支付状态、秒杀核心数据），我的态度是：<strong>坦诚地把代价摆上桌，然后给出选项。</strong></p>
+<p>选项一：上分布式读写锁，用吞吐换一致。读锁共享（读读不互斥），写锁排他（阻塞所有读写），把"DB 更新 + 删缓存"串行化：</p>
+<pre><code class="language-java">@Service
+public class StockService {
+
+    @Resource
+    private RedissonClient redisson;
+    @Resource
+    private StringRedisTemplate redisTemplate;
+    @Resource
+    private StockMapper stockMapper;
+
+    /** 读：加读锁，读读共享、读写互斥 */
+    public Stock getStock(Long productId) {
+        RReadWriteLock rwLock = redisson.getReadWriteLock("lock:stock:" + productId);
+        RLock readLock = rwLock.readLock();
+        readLock.lock();
+        try {
+            String json = redisTemplate.opsForValue().get("stock:" + productId);
+            if (StringUtils.isNotBlank(json)) {
+                return JSON.parseObject(json, Stock.class);
+            }
+            Stock stock = stockMapper.selectById(productId);
+            if (stock != null) {
+                redisTemplate.opsForValue().set("stock:" + productId,
+                        JSON.toJSONString(stock), 30, TimeUnit.MINUTES);
+            }
+            return stock;
+        } finally {
+            readLock.unlock();
+        }
+    }
+
+    /** 写：加写锁，DB + 删缓存串行化 */
+    public void deductStock(Long productId, int qty) {
+        RReadWriteLock rwLock = redisson.getReadWriteLock("lock:stock:" + productId);
+        RLock writeLock = rwLock.writeLock();
+        writeLock.lock();
+        try {
+            stockMapper.deduct(productId, qty);
+            redisTemplate.delete("stock:" + productId);
+        } finally {
+            writeLock.unlock();
+        }
+    }
+}
+</code></pre>
+<blockquote>
+<p><strong>底层原理加分项</strong>：Redisson 写锁用 Hash 结构存 <code>UUID:ThreadId → 重入次数</code>，释放时用 Lua 脚本校验身份防止误删别人的锁；读锁为每个线程单独维护 Timeout Key 实现精确续期；看门狗机制默认每 10 秒自动续期到 30 秒，防止业务没执行完锁就过期。</p>
+</blockquote>
+<p>但注意：<strong>读写锁只对库存、余额这类极少数 key 用，别全站上</strong>，QPS 真的会腰斩。</p>
+<p>选项二：按场景换打法。</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left">场景</th>
+<th style="text-align: left">方案</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left">强一致读</td>
+<td style="text-align: left">直接读数据库，不走缓存</td>
+</tr>
+<tr>
+<td style="text-align: left">写并发高</td>
+<td style="text-align: left">分布式锁串行化</td>
+</tr>
+<tr>
+<td style="text-align: left">库存扣减</td>
+<td style="text-align: left">Redis Lua 原子扣减 + 数据库最终落账</td>
+</tr>
+<tr>
+<td style="text-align: left">资金类</td>
+<td style="text-align: left">数据库事务 + 幂等 + 对账</td>
+</tr>
+<tr>
+<td style="text-align: left">热点数据</td>
+<td style="text-align: left">本地缓存 + Redis + DB 多级兜底</td>
+</tr>
+<tr>
+<td style="text-align: left">秒杀削峰</td>
+<td style="text-align: left">Redis 预扣库存 + MQ 异步落库，牺牲强一致换可用性，靠对账兜底</td>
+</tr>
+</tbody>
+</table>
+<p>还有一种务实做法：把 Redis 当作<strong>只读缓存</strong>，TTL 设得极短（比如 1 秒），权威数据永远在 MySQL，写操作直接走 DB。真正的一致性靠数据库事务保证，Redis 只是性能层，不参与一致性的核心逻辑。</p>
+<p>顺带回答一个高频追问：<strong>能用 Seata 分布式事务吗？</strong> 可以，但不推荐，性能损耗大。更关键的是——Redis 根本不支持事务回滚，双写一致性本质是<strong>最终一致性问题</strong>，不是分布式事务问题。这句话说出来，直接加分。</p>
+<p>顺便把另外两个教科书方案也补全，面试时显得知识面完整：</p>
+<ul>
+<li><strong>Write-Through（写穿透）</strong>：写请求同时写缓存和 DB，缓存层保证同步。强一致但写性能差，适合写少、强一致要求的场景；</li>
+<li><strong>Write-Behind（异步写回）</strong>：只写缓存，由缓存异步批量刷 DB。性能极高但可能丢数据，适合点赞数、浏览量这类允许丢失的统计场景。</li>
+</ul>
+<p>难点都摊开了，最后用一张表收掉。</p>
+<h2 id="九高频难点速查表">九、高频难点速查表</h2>
+<p>先单独说一个最容易被忽略的角落——<strong>主从延迟</strong>：写主库后立刻读从库，从库还没同步，旧值就被回种进缓存了。解法有四：写后短窗口内的读<strong>强制走主库</strong>；<strong>写标记法</strong>（写时 <code>SETEX</code> 一个 flag，读时判断 flag 存在就直连主库）；等从库 <strong>GTID 位点</strong>追平再读；或者延迟双删补一刀。</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left">难点</th>
+<th style="text-align: left">翻车现象</th>
+<th style="text-align: left">解决方案</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left">并发读写乱序回填</td>
+<td style="text-align: left">旧值被回种，缓存长期脏</td>
+<td style="text-align: left">先更库后删缓存；延迟双删；Binlog 链路在提交后删除</td>
+</tr>
+<tr>
+<td style="text-align: left">删缓存失败</td>
+<td style="text-align: left">DB 新、缓存旧，脏数据常驻</td>
+<td style="text-align: left">本地重试 → MQ 重试 → 本地重试表 → Canal 兜底，层层递进</td>
+</tr>
+<tr>
+<td style="text-align: left">事务边界错位</td>
+<td style="text-align: left">事务回滚了缓存却空了</td>
+<td style="text-align: left"><code>AFTER_COMMIT</code> 事件 / 事务同步器，提交后才删</td>
+</tr>
+<tr>
+<td style="text-align: left">主从延迟脏读</td>
+<td style="text-align: left">回源读从库拿到旧值</td>
+<td style="text-align: left">强制读主 / 写标记法 / 等 GTID 位点 / 延迟双删</td>
+</tr>
+<tr>
+<td style="text-align: left">延迟时间难估算</td>
+<td style="text-align: left">设短没盖住窗口，设长脏更久</td>
+<td style="text-align: left">以 P99 为基线留余量；配置中心动态调；根本解法是 Binlog 链路</td>
+</tr>
+<tr>
+<td style="text-align: left">缓存击穿</td>
+<td style="text-align: left">热点 key 失效瞬间打穿 DB</td>
+<td style="text-align: left">互斥锁重建 + 双重检查；逻辑过期 + 异步刷新</td>
+</tr>
+<tr>
+<td style="text-align: left">缓存穿透</td>
+<td style="text-align: left">查不存在的数据直击 DB</td>
+<td style="text-align: left">布隆过滤器前置拦截 + 缓存空值（短 TTL）</td>
+</tr>
+<tr>
+<td style="text-align: left">缓存雪崩</td>
+<td style="text-align: left">大量 key 同时过期</td>
+<td style="text-align: left">TTL 加随机偏移；多级缓存</td>
+</tr>
+<tr>
+<td style="text-align: left">消息乱序</td>
+<td style="text-align: left">同一行两次修改乱序消费</td>
+<td style="text-align: left">按主键哈希分区 + 版本号；只删不写天然免疫</td>
+</tr>
+<tr>
+<td style="text-align: left">重复消费</td>
+<td style="text-align: left">MQ 至少一次投递</td>
+<td style="text-align: left">删除天然幂等；刷新场景用消息 ID + 布隆过滤器 + Redis 判重</td>
+</tr>
+<tr>
+<td style="text-align: left">Canal 断连丢位点</td>
+<td style="text-align: left">重启后变更丢失</td>
+<td style="text-align: left">binlog position / GTID 持久化，重连续传</td>
+</tr>
+<tr>
+<td style="text-align: left">大 Key 删除阻塞</td>
+<td style="text-align: left"><code>KEYS *</code>、大 key 删除卡主线程</td>
+<td style="text-align: left"><code>SCAN</code> 渐进遍历 + <code>UNLINK</code> 异步释放</td>
+</tr>
+<tr>
+<td style="text-align: left">多实例本地缓存盲区</td>
+<td style="text-align: left">一个节点删了 Redis，其他节点本地缓存还是旧值</td>
+<td style="text-align: left">MQ 广播模式消费组，各实例清本地缓存</td>
+</tr>
+<tr>
+<td style="text-align: left">分库分表同步</td>
+<td style="text-align: left">变更分散在多个库</td>
+<td style="text-align: left">Canal 监听所有分库 binlog + 统一 key 规范</td>
+</tr>
+<tr>
+<td style="text-align: left">概念混淆</td>
+<td style="text-align: left">把穿透、雪崩当一致性答</td>
+<td style="text-align: left">一致性管"新旧"，穿透管"有没有"，分开讲</td>
+</tr>
+</tbody>
+</table>
+<p>最后一步：怎么根据你的业务选方案。</p>
+<h2 id="十选型指南别三选一按业务组合">十、选型指南：别三选一，按业务组合</h2>
+<p>生产环境很少只押一个方案。先看演进逻辑：</p>
+<p><img alt="image" loading="lazy" data-src="https://img2024.cnblogs.com/blog/739056/202612/739056-20261202100138312-1418075929.png" class="lazyload"></p>
+<h3 id="方案横评总表">方案横评总表</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left">方案</th>
+<th style="text-align: left">一致性</th>
+<th style="text-align: left">性能</th>
+<th style="text-align: left">复杂度</th>
+<th style="text-align: left">适用场景</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left">先更缓存再更库</td>
+<td style="text-align: left">极差</td>
+<td style="text-align: left">高</td>
+<td style="text-align: left">低</td>
+<td style="text-align: left"><strong>完全不推荐</strong></td>
+</tr>
+<tr>
+<td style="text-align: left">先删缓存再更库</td>
+<td style="text-align: left">一般</td>
+<td style="text-align: left">高</td>
+<td style="text-align: left">低</td>
+<td style="text-align: left">需配合延迟双删</td>
+</tr>
+<tr>
+<td style="text-align: left"><strong>Cache-Aside（先更库再删缓存）</strong></td>
+<td style="text-align: left">最终一致</td>
+<td style="text-align: left">高</td>
+<td style="text-align: left">低</td>
+<td style="text-align: left"><strong>90% 业务首选</strong></td>
+</tr>
+<tr>
+<td style="text-align: left">延迟双删</td>
+<td style="text-align: left">较强</td>
+<td style="text-align: left">中</td>
+<td style="text-align: left">中</td>
+<td style="text-align: left">读写分离、一致性要求稍高</td>
+</tr>
+<tr>
+<td style="text-align: left">MQ 异步删除</td>
+<td style="text-align: left">最终一致</td>
+<td style="text-align: left">高</td>
+<td style="text-align: left">中</td>
+<td style="text-align: left">高并发 + 可容忍百毫秒延迟</td>
+</tr>
+<tr>
+<td style="text-align: left">Canal + Binlog</td>
+<td style="text-align: left">最终一致（更稳）</td>
+<td style="text-align: left">高</td>
+<td style="text-align: left">高</td>
+<td style="text-align: left">大厂中大型系统、彻底解耦</td>
+</tr>
+<tr>
+<td style="text-align: left">Write-Through</td>
+<td style="text-align: left">强一致</td>
+<td style="text-align: left">低</td>
+<td style="text-align: left">中</td>
+<td style="text-align: left">写少 + 强一致要求</td>
+</tr>
+<tr>
+<td style="text-align: left">Write-Behind</td>
+<td style="text-align: left">弱一致</td>
+<td style="text-align: left">极高</td>
+<td style="text-align: left">高</td>
+<td style="text-align: left">允许丢失的统计类数据</td>
+</tr>
+<tr>
+<td style="text-align: left">Redisson 读写锁</td>
+<td style="text-align: left">强一致</td>
+<td style="text-align: left">低</td>
+<td style="text-align: left">中</td>
+<td style="text-align: left">金融金额、秒杀库存等极少数 key</td>
+</tr>
+</tbody>
+</table>
+<h3 id="选型决策树">选型决策树</h3>
+<p><img alt="image" loading="lazy" data-src="https://img2024.cnblogs.com/blog/739056/202612/739056-20261202100509930-546086661.png" class="lazyload"></p>
+<h3 id="按业务等级对号入座">按业务等级对号入座</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left">业务等级</th>
+<th style="text-align: left">推荐组合</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left">普通业务（用户信息、内容资讯、用户画像）</td>
+<td style="text-align: left">更新 MySQL → 事务提交后删 Redis → TTL 兜底</td>
+</tr>
+<tr>
+<td style="text-align: left">可靠性要求高</td>
+<td style="text-align: left">同事务写删除任务表 → 事务后删缓存 → 定时重试兜底</td>
+</tr>
+<tr>
+<td style="text-align: left">复杂系统 / 中台</td>
+<td style="text-align: left">Canal 监听 Binlog → MQ 异步删除</td>
+</tr>
+<tr>
+<td style="text-align: left">强一致（余额、库存、支付、抢购资格）</td>
+<td style="text-align: left">不走缓存 / 读写锁串行化 / Redis Lua 原子扣减 + 对账</td>
+</tr>
+</tbody>
+</table>
+<p>库存、资金这类核心链路，常见的落地路线是<strong>"先更库再删缓存 + 延迟双删兜并发回填 + Binlog/MQ 兜删除失败"</strong>的组合拳；非核心的配置、列表类数据，Cache-Aside 加合理 TTL 就够了，不值得为它上 Canal。</p>
+<h3 id="上线后盯住四个指标">上线后盯住四个指标</h3>
+<p>方案落地不是终点，监控才是：<strong>缓存命中率、缓存删除失败率、MQ 消息堆积量、Canal 同步延迟</strong>。再配一个定时对账任务（Batch Repair）做最后的人工兜底，这套体系才算闭环。</p>
+<h2 id="十一面试加餐怎么把这题答出花">十一、面试加餐：怎么把这题答出花</h2>
+<p>最后送几个实战技巧。</p>
+<p><strong>回答节奏</strong>：按"定调 → 画图 → 解耦 → 代码 → 难点表"的顺序走，40 秒开场就能把节奏握在自己手里。开场一句话定调：</p>
+<blockquote>
+<p>"双写做不到绝对强一致，硬上分布式锁性能就废了。生产里我们只追最终一致性，标准打法是：Cache Aside + 只删不更新 + 失败可补偿。"</p>
+</blockquote>
+<p><strong>高频追问预判</strong>：</p>
+<ul>
+<li><strong>Q：延迟双删的时间怎么定？</strong><br>
+A：大于"主从同步 + 一次读回填"的耗时，以接口 P99 为基线留余量，经验值 500ms~1s，放配置中心动态调。</li>
+<li><strong>Q：缓存里是多表聚合结果，binlog 只变了其中一张表怎么办？</strong><br>
+A：维护一张"表 → 缓存 key 集合"的映射；或者干脆聚合缓存只靠短 TTL，不主动删——别为了一个字段反查所有关联 key，得不偿失。</li>
+<li><strong>Q：删除缓存为什么比更新缓存好？</strong><br>
+A：并发覆盖、重算成本、懒加载幂等，三连击，前文第三节有完整版。</li>
+</ul>
+<p><strong>两句收尾金句，挑一句顺口的背下来</strong>：</p>
+<blockquote>
+<p>"我不追求双写强一致，我用'先更 DB、提交后删缓存'把不一致窗口压到最小，用 binlog 把删失败兜住，用 TTL 给所有异常兜底；真要强一致再单独上读写锁，并且先把吞吐代价讲清楚。"</p>
+</blockquote>
+<p>或者十六字版：<strong>先库后删、失败可重试、最终必一致、兜底可告警。</strong></p>
+<p><strong>小抄记法</strong>：<code>更 DB → 提交 → 删 → 失败进 binlog → 全员带 TTL → 热点加把锁</code>，六步背下来，这题就稳了。</p>
+<h2 id="写在最后">写在最后</h2>
+<p>回顾一下全文要点：</p>
+<ul>
+<li>不一致的根源是<strong>两个独立存储没有原子提交</strong>，外加并发竞争和主从延迟；</li>
+<li>主方案是 <strong>Cache-Aside：先更库、事务提交后删缓存</strong>，删而不是更新；</li>
+<li>延迟双删补并发回填，MQ 重试 / 本地重试表补删除失败，<strong>Canal + Binlog 做业务零侵入的终极兜底</strong>；</li>
+<li>读侧配齐 TTL、互斥锁、空值缓存；强一致场景上读写锁或干脆不走缓存；</li>
+<li>没有银弹，<strong>按业务对不一致的容忍度选型，所有缓存必须带 TTL</strong>。</li>
+</ul>
+<p>落地建议也很简单：普通业务从 Cache-Aside + TTL 起步，跑稳了再按数据等级逐层加固，别一上来就上全套——过度设计和没有设计一样有害。</p>
+<p>双写一致性这道题真正考的不是 Redis，而是你对"分布式里没有银弹、但必须有退路"的工程感。</p>
+<p><strong>聊个具体的：你们线上双写一致性用的哪套方案？延迟双删的 sleep 定的多少毫秒，踩过什么坑？</strong> 评论区聊聊，我挨个回。觉得这篇有用的话，点赞、在看、转发三连支持一下，你们的支持是我持续拆解高频题的最大动力。</p>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-02 10:06">2026-12-02 10:06</span>&nbsp;
+<a href="https://www.cnblogs.com/zrui-xyu">Rain的Java大神实战圈</a>&nbsp;
+阅读(<span id="post_view_count">97</span>)&nbsp;
+评论(<span id="post_comment_count">2</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23847434);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fzrui-xyu%2Fp%2F23847434&amp;targetId=23847434&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
