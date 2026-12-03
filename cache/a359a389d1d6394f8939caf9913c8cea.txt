@@ -1,0 +1,269 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/vivotech/p/23858373" title="发布于 2026-12-03 10:31">
+    
+
+    <span role="heading" aria-level="2">从堆内存 91% 告警到高可用搜索：商城订单系统 Elasticsearch 重构之路</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                    <div id="cnblogs_post_description" style="display: none">
+        
+        本文介绍了vivo商城订单系统Elasticsearch集群堆内存告警的治理过程。首先，清理存量冷数据以降低风险；其次，将Elasticsearch底层能力封装RPC服务，完成版本升级和亿级数据迁移，并将单索引改造成分索引结构，上层业务场景进行适配和优化。
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body blogpost-body-html">
+<blockquote data-first-child="" data-pid="EvN00q4T">作者：vivo 互联网服务器团队- Wang Wei<br>本文介绍了 vivo 官方商城订单系统 Elasticsearch 集群堆内存告警的治理过程。首先，通过“新索引+别名切换”方案快速清理存量冷数据以降低宕机风险；其次，将 Elasticsearch 底层能力封装成 RPC 服务，完成 Elasticsearch v2.1 到 v6.8 版本升级和亿级数据迁移。另外，将单索引改造为分索引结构，针对不同业务场景设计多套跨索引查询方案。在此基础上，结合BulkProcessor 异步批量写入、乐观锁解决写拒绝与消费乱序问题，并优化 RefreshPolicy 策略来解决写入可见性问题。文章详细描述了方案设计、架构改造、上线实施及问题排查全过程。</blockquote>
+<p data-pid="3OHMCg8Q">1分钟看图掌握核心要点👇</p>
+<figure data-size="normal">
+<div class="RichText-ConditionalImagePortal"><img class="origin_image zh-lightbox-thumb lazy lazyload" height="1492" width="1054" data-caption="" data-size="normal" data-rawwidth="1054" data-rawheight="1492" data-original-token="v2-dd08556e41d5dae292a2dc7dca962e8e" data-original="https://pic3.zhimg.com/v2-dd08556e41d5dae292a2dc7dca962e8e_r.jpg" data-actualsrc="https://pic3.zhimg.com/v2-dd08556e41d5dae292a2dc7dca962e8e_1440w.jpg" data-lazy-status="ok" data-src="https://pic3.zhimg.com/80/v2-dd08556e41d5dae292a2dc7dca962e8e_720w.webp"></div>
+</figure>
+<h2>一、问题背景</h2>
+<p data-pid="Llo55ibi">2025年10月内销商城订单系统 Elasticsearch 集群堆内存出现严重告警，集群中某实例的<strong>堆内存占用率高达91%</strong>，节点无法释放堆内存，存在OOM与集群宕机风险，严重时可能使整个订单系统数据搜索功能瘫痪。</p>
+<p data-pid="1kYhMCbR">在收到内存告警之后，我们联系DBA一同对 Elasticsearch 集群展开观测，发现集群存在两个大索引（分别用于存储订单和售后单），数据总量近1TB。每个索引配置了4个主分片和1个副本，而集群有6个实例，分片分布不均，个别实例读写负载高。此外，订单系统目前使用的Elasticsearch集群版本较低，DBA反馈，低版本Elasticsearch难以维护，以往通过清理缓存来降低堆内存占用的方法在这个集群是无效的，重启实例会让这个集群宕机，宕机会出现数据丢失情况。</p>
+<figure data-size="normal">
+<div class="RichText-ConditionalImagePortal"><img class="origin_image zh-lightbox-thumb lazy lazyload" height="278" width="1080" data-size="normal" data-rawwidth="1080" data-rawheight="278" data-original-token="v2-a3937f9142ced4701ef2040f505bab1a" data-original="https://pica.zhimg.com/v2-a3937f9142ced4701ef2040f505bab1a_r.jpg" data-actualsrc="https://pica.zhimg.com/v2-a3937f9142ced4701ef2040f505bab1a_1440w.jpg" data-lazy-status="ok" data-src="https://pica.zhimg.com/80/v2-a3937f9142ced4701ef2040f505bab1a_720w.webp"></div>
+<figcaption>图1 Elasticsearch集群堆内存告警分析</figcaption>
+</figure>
+<h2>二、紧急避险方案</h2>
+<p data-pid="y5gLni4W">Elasticsearch 版本升级和架构改造需要时间，但问题紧急，必须优先思考：<strong>如何在不影响核心搜索业务的前提下，快速降低堆内存占用与宕机风险？</strong></p>
+<p data-pid="wVKM63kc">问题本质是海量数据。我们初步方案是<strong>清除冷数据</strong>（使用率低的存量订单和售后单），那么需要明确订单数据的使用范围。通过功能梳理，Elasticsearch搜索主要服务于：订单后台列表展示和导出、售后单管理业务，以及少量用户侧Dubbo接口（如客服聊天窗查询订单等）。联系运营和产品后确认：近三年订单基本覆盖日常工作需求，三年之前数据使用率极低。由此，我们确定了数据清理范围，并针对极少数场景可通过现有后台数据同步功能按需刷库。</p>
+<p data-pid="JAfzMt4C"><strong>Elasticsearch数据清理有两种方式。</strong></p>
+<p data-pid="IANYioO9"><strong>第一种</strong>是在老索引中直接删除三年前数据，但删除操作不会立刻释放存储空间，而是通过段合并（Segment Merge）回收，过程耗时长且不可控；且大量删除标记会导致查询时需跳过被标记文档，影响查询性能。</p>
+<p data-pid="4E0Dk4cG">我们采用<strong>第二种方式</strong>：在原集群创建新索引，将近三年订单写入新索引，再由DBA回收老索引。这种方式可复用后台现有功能，无需等待新服务上线。考虑到集群内存不稳定，实施过程可能出现实例突然宕机，我们选择在凌晨低峰期由DBA协助执行。</p>
+<p data-pid="UGOKwrck">还针对“分片分布不均、个别实例读写负载高”问题，在新索引创建时优化了分片设计。由于集群有6台实例节点，近三年正向订单索引的数据量不超过500GB，逆向订单索引的数据量不超过150GB。将正向订单索引主分片数设置为12，副本设置为1，将逆向订单索引主分片数设置为6，副本设置为1。</p>
+<p data-pid="5_BWvMIq">此分片设计主要考虑两个要点，</p>
+<ul>
+<li data-pid="KpR_UHel">首先，单分片数据量基本控制20GB至50GB，过大可能使故障恢复速度变慢，过小可能导致分片数量增多，占用过高的CPU和内存；</li>
+<li data-pid="i8nQFBZ9">其次，主分片数是集群节点数的整数倍，能使分片均匀落到每个实例节点。</li>
+</ul>
+<figure data-size="normal">
+<div class="RichText-ConditionalImagePortal"><img class="origin_image zh-lightbox-thumb lazy lazyload" height="393" width="1080" data-size="normal" data-rawwidth="1080" data-rawheight="393" data-original-token="v2-9b7ef3b9ef574f96b66c0e16f24451d8" data-original="https://pica.zhimg.com/v2-9b7ef3b9ef574f96b66c0e16f24451d8_r.jpg" data-actualsrc="https://pica.zhimg.com/v2-9b7ef3b9ef574f96b66c0e16f24451d8_1440w.jpg" data-lazy-status="ok" data-src="https://pica.zhimg.com/80/v2-9b7ef3b9ef574f96b66c0e16f24451d8_720w.webp"></div>
+<figcaption>图2 订单系统数据恢复流程图</figcaption>
+</figure>
+<p data-pid="GRoYmgfq">数据清理方案实施具体流程如下：</p>
+<figure data-size="normal">
+<div class="RichText-ConditionalImagePortal"><img class="origin_image zh-lightbox-thumb lazy lazyload" height="104" width="1080" data-size="normal" data-rawwidth="1080" data-rawheight="104" data-original-token="v2-cbdf4c19d913d8762ae034efff33424f" data-original="https://pic2.zhimg.com/v2-cbdf4c19d913d8762ae034efff33424f_r.jpg" data-actualsrc="https://pic2.zhimg.com/v2-cbdf4c19d913d8762ae034efff33424f_1440w.jpg" data-lazy-status="ok" data-src="https://pic2.zhimg.com/80/v2-cbdf4c19d913d8762ae034efff33424f_720w.webp"></div>
+<figcaption>图3 短期方案实施流程</figcaption>
+</figure>
+<p data-pid="rwGyZ_fo">上述流程存在一个问题，步骤4已将方案实施阶段增量订单做了一次同步，但方案实施之后，点检发现后台订单列表存在部分数据状态与实际不一致。</p>
+<p data-pid="qAHQwd9B"><strong>根因分析：</strong>我们通过日志中心跟踪一笔问题单的全链路，排查下来发现，步骤4仅同步了步骤2到步骤3期间增量订单，而在此时间窗口内发生状态变更的存量订单，其最新状态未刷新至新索引。例如，某订单orderA创建时间是12:00，状态是S1，2:00开始执行步骤2，orderA状态S1被刷入新索引；刷完S1之后，orderA状态变更为S2，因为此时还未执行步骤3切换别名，对外服务的仍是原索引，因此，状态S2只写入原索引，新索引的orderA状态仍是S1；接着，2:05执行步骤3，因为数据同步是按订单创建时间维度分批，步骤3仅能将创建时间是2:00～2:05增量订单状态刷入新索引，导致新索引的orderA状态停留在S1，后台订单列表展示状态不对。为解决这一问题，对近三月订单进行二次重刷，修复了问题，确认无问题之后，执行步骤6。</p>
+<p data-pid="OBw72WDr">至此，成功执行了紧急清理方案。通过监控数据发现，自13号凌晨方案实施之后，堆内存稳定在75%以下。</p>
+<figure data-size="normal">
+<div class="RichText-ConditionalImagePortal"><img class="origin_image zh-lightbox-thumb lazy lazyload" height="601" width="1080" data-size="normal" data-rawwidth="1080" data-rawheight="601" data-original-token="v2-447615c3b496464ceee86fc8824f4b24" data-original="https://pic1.zhimg.com/v2-447615c3b496464ceee86fc8824f4b24_r.jpg" data-actualsrc="https://pic1.zhimg.com/v2-447615c3b496464ceee86fc8824f4b24_1440w.jpg" data-lazy-status="ok" data-src="https://pic1.zhimg.com/80/v2-447615c3b496464ceee86fc8824f4b24_720w.webp"></div>
+<figcaption>图4 短期方案上线前后堆内存使用率对比</figcaption>
+</figure>
+<h2>三、技术架构改造</h2>
+<p data-pid="eoaeHhqn">临时方案的成功实施一定程度上降低了Elasticsearch集群宕机风险，但没有解决根本问题。未来随着数据增长，堆内存告警将重现。要消除这种风险，支撑海量订单数据的稳定搜索能力，必须从业务底层架构进行改造。</p>
+<h2>3.1 方案初步探索</h2>
+<p data-pid="OptJeobo">本次改造有两个目标，<strong>一是</strong>针对低版本Elasticsearch堆内存管理等能力不足问题，进行集群和客户端版本升级，<strong>二是</strong>针对单个大索引性能差的问题，改造成分索引架构并实现索引自动管理，同时将冷热数据分离，根据业务场景控制数据扫描范围，降低查询平均响应时间。</p>
+<p data-pid="rLad21ZI">最直接的方案是在<strong>原系统升级 Elasticsearch 客户端版本并展开技术改造</strong>，但由于订单系统使用的框架和各项组件版本比较老旧，直接升级Elasticsearch会引发大量兼容问题（包括需要将vivo-commons升级到vivo-boot，还需要调整spring-session、spring-freemarker、rabbitmq配置等一系列组件），开发工作量较大，且项目尚未建立自动化测试用例，人工回归验证的场景多，综合评估下来此方案风险极大。</p>
+<p data-pid="IDhFe_kQ">我们思考另一种方案——<strong>Elasticsearch能力服务化拆分。</strong>将Elasticsearch底层方法抽离出来，作为独立的RPC服务（记作es-dubbo），使用Dubbo协议，面向订单前台服务（记作api-dubbo）和订单后台服务（记作admin-http）提供数据读写接口。在这种架构下，原数据查询和管理方法需要适配高版本Elasticsearch客户端API，同时做好数据模型转换。测试方面，因为原系统组件改动不多，仅需要在Dubbo consumer服务（包括api-dubbo和admin-http）中，挑选典型业务场景进行回归验证，保证覆盖es-dubbo服务的全部接口即可。</p>
+<p data-pid="6JMDGLEv">下面，将从业务层和技术层两个维度详细介绍改造细节。</p>
+<h2>3.2 业务层重构思路</h2>
+<p data-pid="y9ha0OAR">首先梳理现有Elasticsearch业务层设计，主要包括以下核心方法：</p>
+<ul>
+<li data-pid="PYW5QlLk">数据操作管理方法集：封装Elasticsearch TransportClient API，为上游方法提供搜索构造器，统一执行数据读写请求，具有通用性。</li>
+<li data-pid="6knr6i-6">数据保存/更新业务方法集：组装订单搜索结构、转换数据模型，与数据操作管理类交互来实现数据管理。</li>
+<li data-pid="5Dz6l-5L">搜索业务方法集：依赖数据操作管理的构造器，支持定制业务搜索模型。</li>
+</ul>
+<figure data-size="normal">
+<div class="RichText-ConditionalImagePortal"><img class="origin_image zh-lightbox-thumb lazy lazyload" height="736" width="1080" data-size="normal" data-rawwidth="1080" data-rawheight="736" data-original-token="v2-a8841ea701cef2db082e16470e26e7aa" data-original="https://pic3.zhimg.com/v2-a8841ea701cef2db082e16470e26e7aa_r.jpg" data-actualsrc="https://pic3.zhimg.com/v2-a8841ea701cef2db082e16470e26e7aa_1440w.jpg" data-lazy-status="ok" data-src="https://pic3.zhimg.com/80/v2-a8841ea701cef2db082e16470e26e7aa_720w.webp"></div>
+<figcaption>图5 Elasticsearch操作核心类调用关系（改造前）</figcaption>
+</figure>
+<p data-pid="IOJW4Uww">根据3.1节初步探索经验，我们选择将以上三个方法集进行服务化拆分，并重新定义边界：</p>
+<p data-pid="_e6X04KC"><strong>首先，</strong>将数据操作管理方法迁移至es-dubbo core层，适配Elasticsearch v6.8 RestHighLevelClient和各类API。</p>
+<p data-pid="n_vePzuH"><strong>其次，</strong>数据保存/更新业务方法集不依赖定制化构造器，更不关心底层是如何执行写命令，我们直接将其抽象成一个通用upsert Dubbo接口，迁移至es-dubbo api层。upsert接口对外提供同步和异步两种写入方式，方式由消费方指定参数来控制。</p>
+<p data-pid="BMrE72Uu"><strong>接着，</strong>针对搜索业务方法集，如果考虑实现通用搜索接口，需将SearchRequest（Elasticsearch v6.8客户端提供的类，用于构造搜索请求）作为接口参数。但该类的嵌套结构较复杂，序列化/反序列化可能出现参数丢失情况，带来的风险较高、维护成本大，因此改造为定制化的Dubbo接口，迁移至es-dubbo api层。此接口能力涵盖后台订单列表和售后列表查询、scroll方式数据查询与导出、统计聚合等。</p>
+<p data-pid="XKYWSdR1"><strong>此外，</strong>我们还补充设计了分索引管理和别名管理功能模块，提供分索引初始化与丢失恢复、别名创建与绑定等能力。针对未来没有创建的分索引，我们不是一次性手动生成的，而是通过分布式定时任务实现定期巡检，发现未来N年（N支持动态修改）缺失的分索引之后，自动构建分索引，合理控制资源。</p>
+<figure data-size="normal">
+<div class="RichText-ConditionalImagePortal"><img class="origin_image zh-lightbox-thumb lazy lazyload" height="685" width="1080" data-size="normal" data-rawwidth="1080" data-rawheight="685" data-original-token="v2-d429202d4881f32b87d556e460b80ce1" data-original="https://picx.zhimg.com/v2-d429202d4881f32b87d556e460b80ce1_r.jpg" data-actualsrc="https://picx.zhimg.com/v2-d429202d4881f32b87d556e460b80ce1_1440w.jpg" data-lazy-status="ok" data-src="https://picx.zhimg.com/80/v2-d429202d4881f32b87d556e460b80ce1_720w.webp"></div>
+<figcaption>图6 Elasticsearch架构改造</figcaption>
+</figure>
+<h2>3.3 技术层重构思路</h2>
+<p data-pid="0HwYZ0Uw"><strong>分索引命名。</strong></p>
+<p data-pid="D5vEqs9_">我们定义了枚举统一管理索引前缀和别名前缀，物理索引名由"前缀_年份_时间戳"组成，而别名仅使用"前缀_年份"，所有业务通过别名访问索引，物理索引对上层透明。</p>
+<p data-pid="qYrsN5xs"><strong>查询链路时间路由设计。</strong></p>
+<p data-pid="xVukJ5Kq">分索引按订单创建时间划分，查询时必须明确时间范围才能路由到对应分索引。然而，原系统ES查询不限制时间范围，全索引扫描即可返回结果。改造前我们全面排查了所有ES查询链路，确认入参是否能提供时间范围或可反推时间的信息。排查发现，除管理后台订单/售后列表页外，对外提供的Dubbo API非常少，且绝大部分场景可通过订单号和买家openId反查出订单创建时间，从而锁定分索引（跨索引查询方案在第4.3节）。</p>
+<p data-pid="NnaX_t4O"><strong>搜索范围动态控制。</strong></p>
+<p data-pid="xgpBoAng">限制全量搜索范围，支持配置中心动态调整，通过路由规则确定全量查询落点（分索引），减少冷数据扫描频次。另外，管理后台订单/售后列表页实际不需要频繁使用老订单，我们设置默认查询条件为最近三年。</p>
+<p data-pid="FGwpPZHA"><strong>分索引自动化维护与恢复。</strong></p>
+<p data-pid="NIHJEcHT">通过分布式定时任务实现，每次执行时，校验本年及未来N年分索引是否存在，并自动补全。另外，服务启动时通过InitializingBean回调自动创建缺失的分索引。索引创建时从classpath读取mapping映射文件，设置分片数、副本数和max_result_window等参数，配置支持动态调整。</p>
+<p data-pid="191iaWG_">另外，针对数据同步能力进行调整，支持从前端入口指定每次同步范围，es-dubbo服务内部根据时间路由至分索引；通过MQ保证消息的可靠性，不易出现数据丢失问题；es-dubbo服务还支持失败重试和并发控制，同步流程如图7所示。</p>
+<figure data-size="normal">
+<div class="RichText-ConditionalImagePortal"><img class="origin_image zh-lightbox-thumb lazy lazyload" height="306" width="1080" data-size="normal" data-rawwidth="1080" data-rawheight="306" data-original-token="v2-4ad0633c6b4b444ac7a2083ba3cccae0" data-original="https://pic1.zhimg.com/v2-4ad0633c6b4b444ac7a2083ba3cccae0_r.jpg" data-actualsrc="https://pic1.zhimg.com/v2-4ad0633c6b4b444ac7a2083ba3cccae0_1440w.jpg" data-lazy-status="ok" data-src="https://pic1.zhimg.com/80/v2-4ad0633c6b4b444ac7a2083ba3cccae0_720w.webp"></div>
+<figcaption>图7 分索引数据同步流程</figcaption>
+</figure>
+<h2>3.4 上线计划与实施</h2>
+<p data-pid="sMl3z6Dm">我们申请了新的Elasticsearch集群（版本v6.8），此集群正式投入使用之前，必须先全量刷入数据，但分索引数据迁移功能要等服务上线才能使用。为此设计了数据双写方案，由动态配置开关控制：开关打开，admin-http和api-dubbo执行原代码，流量打到原集群；此时，es-dubbo连接新集群，对新老集群执行双写。数据就绪后，关闭开关，admin-http和api-dubbo搜索流量切到es-dubbo服务。</p>
+<h2>3.5 上线过程出现的问题以及解决方案</h2>
+<p data-pid="6xLl5zRA">上线时间定在凌晨运营客服低频使用时间段，实际上线过程中，遇到了很多专项阶段未曾出现的问题。下面针对真实线上问题和对策展开描述。</p>
+<p data-pid="QUtQZsEU"><strong>分词器兼容性导致写入失败</strong></p>
+<p data-pid="s4Kf6eal">第一批订单数据（约六百万）批量写入Elasticsearch时，个别订单抛出字段异常illegal_argument_exception，如日志中心所示（图8）。</p>
+<figure data-size="normal">
+<div class="RichText-ConditionalImagePortal"><img class="origin_image zh-lightbox-thumb lazy lazyload" height="317" width="1080" data-size="normal" data-rawwidth="1080" data-rawheight="317" data-original-token="v2-e66fe86273b5358d0b3e9660b1eac08e" data-original="https://pic3.zhimg.com/v2-e66fe86273b5358d0b3e9660b1eac08e_r.jpg" data-actualsrc="https://pic3.zhimg.com/v2-e66fe86273b5358d0b3e9660b1eac08e_1440w.jpg" data-lazy-status="ok" data-src="https://pic3.zhimg.com/80/v2-e66fe86273b5358d0b3e9660b1eac08e_720w.webp"></div>
+<figcaption>图8 部分字段写入异常日志</figcaption>
+</figure>
+<p data-pid="uEX2xA0L">此字段类型定义并无问题，需要关注的是字段使用了ik_max_word分词器，我们初步推测数据中存在特殊字符，导致分词器处理异常。临时改用ik_smart分词器，重新启动失败订单同步任务，观察发现未出现illegal_argument_exception异常。</p>
+<div class="highlight">
+<pre class="highlighter-hljs"><code>{
+  "orderMain": {
+    "properties": {
+      "buyerName": {
+        "type": "text",
+        "analyzer": "ik_max_word",
+        "fields": {
+          "primitive": {
+            "type": "keyword"
+          }
+        }
+      }
+    }
+  }
+}</code></pre>
+</div>
+<p data-pid="8vsA-aiL">下面，详细分析原因，首先捞出具体订单数据：</p>
+<ul>
+<li data-pid="T7LIUssj">问题订单1：buyer_name = '宝剑锋从磨砺出梅花香自苦寒来'</li>
+<li data-pid="yqYTMIkq">问题订单2：buyer_name = '宝剑锋从磨砺出1'</li>
+<li data-pid="FxST5szN">问题订单3：buyer_name = '黎明前的黑暗'</li>
+<li data-pid="F84Wq0ly">问题订单4：receiverName = '黎明前的黑暗'</li>
+</ul>
+<p data-pid="o690YWzE">发现问题订单都存在“宝剑锋从磨砺出”和“黎明前的黑暗”相似的中文字符串。根据分词器设计者Medcl解答（<a class=" wrap external" href="https://link.zhihu.com/?target=https%3A//github.com/infinilabs/analysis-ik/issues/652%23issuecomment-477600224" target="_blank" rel="noopener nofollow" data-draft-type="text-link" data-za-detail-view-id="1043">analysis-ik#652</a>），ik_max_word分词器处理某些文本组合时产生位置的重叠，导致Lucene构建索引异常。这个兼容问题目前在Elasticsearch 6.x和7.x版本中发现。而ik_smart只进行粗粒度拆分，分词路径单一，不会触发偏移量计算缺陷。</p>
+<p data-pid="-FDzkCWH"><strong>Dubbo 接口 payload 受限</strong></p>
+<p data-pid="jVD2vXnC">运营在后台一次性导出万级订单数据Excel时，系统提示导出失败。我们排查日志发现，出现Data length too large的异常信息。这是由于搜索服务es-dubbo独立成RPC服务之后，文件导出功能通过Dubbo接口一次性将数据返回，若单次导出数据量较大就会超过Dubbo payload限制（默认8MB），进而导致导出失败。</p>
+<p data-pid="lJ5fj6Bf">payload支持动态配置修改，我们临时调大了配置，以支持导出需要。但这种方式增大内存压力、GC频繁甚至OOM（内存溢出），传输超大payload会长时间占用底层IO线程和网络带宽，导致其他正常的小请求被阻塞排队，整体系统的RT变长。在第4.3.2节讨论优化方案。</p>
+<p data-pid="uf76XVsA"><strong>Mapping字段类型自动推断导致同步失败</strong></p>
+<p data-pid="o5JRyekw">mapping文件中orderNo字段原始定义为纯keyword类型，数据同步过程中发现，Elasticsearch自动推断后orderNo类型变更为text+keyword复合类型，且部分场景使用orderNo进行排序和聚合，而text类型默认禁用Fielddata，不支持doc values聚合，导致写入失败。<strong>解决方案</strong>是在mapping中主动预定义为text+keyword复合类型并开启fielddata。此外，排查了其他因text类型导致聚合失败的字段，统一将需要聚合的标识类字段（如openId、paySerialNo等）调整为keyword类型。缺点是堆内存占用明显，尤其是text基数庞大时，另外，从倒排结构加载fielddata性能低，延迟高。</p>
+<div class="highlight">
+<pre class="highlighter-hljs"><code>{
+    "orderNo": {
+        "type": "text",
+        "fielddata": true,
+        "fields": {
+            "keyword": {
+                "type": "keyword"
+            }
+        }
+    }
+}</code></pre>
+</div>
+<p data-pid="BqX0HfG_"><strong>写拒绝问题</strong></p>
+<p data-pid="aR3O5Tjt">批量同步近三月订单数据过程中，出现es_rejected_execution_exception异常，此时数据同步MQ堆积数达峰值（如图9所示），说明大量写请求未及时消费。通过DAAS平台Elasticsearch集群监控数据（图10）发现，多个实例的活跃线程数指标达到峰值。</p>
+<figure data-size="normal">
+<div class="RichText-ConditionalImagePortal"><img class="origin_image zh-lightbox-thumb lazy lazyload" height="473" width="1080" data-size="normal" data-rawwidth="1080" data-rawheight="473" data-original-token="v2-8b3b0b032bdf13972641c03eeda789df" data-original="https://pic2.zhimg.com/v2-8b3b0b032bdf13972641c03eeda789df_r.jpg" data-actualsrc="https://pic2.zhimg.com/v2-8b3b0b032bdf13972641c03eeda789df_1440w.jpg" data-lazy-status="ok" data-src="https://pic2.zhimg.com/80/v2-8b3b0b032bdf13972641c03eeda789df_720w.webp"></div>
+<figcaption>图9 MQ消息堆积情况</figcaption>
+</figure>
+<figure data-size="normal">
+<div class="RichText-ConditionalImagePortal"><img class="origin_image zh-lightbox-thumb lazy lazyload" height="622" width="1080" data-size="normal" data-rawwidth="1080" data-rawheight="622" data-original-token="v2-7510b652e0fdb5b26514aba4b5051e03" data-original="https://picx.zhimg.com/v2-7510b652e0fdb5b26514aba4b5051e03_r.jpg" data-actualsrc="https://picx.zhimg.com/v2-7510b652e0fdb5b26514aba4b5051e03_1440w.jpg" data-lazy-status="ok" data-src="https://picx.zhimg.com/80/v2-7510b652e0fdb5b26514aba4b5051e03_720w.webp"></div>
+<figcaption>图10 Elasticsearch集群监控</figcaption>
+</figure>
+<p data-pid="-NVJ46j1">针对es_rejected_execution_exception异常日志，进行详细分析：</p>
+<div class="highlight">
+<pre class="highlighter-hljs"><code>EsThreadPoolExecutor[name = 10.192.23.132/write, queue capacity = 200, 
+org.elasticsearch.common.util.concurrent.EsThreadPoolExecutor@75f0f70b [Running, pool 
+size = 32, active threads = 32, queued tasks = 200, completed tasks = 155302]]</code></pre>
+</div>
+<p data-pid="azViXDzn">日志中queue capacity = 200表示此时Elasticsearch节点的等待队列容量200，pool size = 32代表线程池中最大线程数是32，active threads = 32说明当前32个线程全部处于忙碌状态，queued tasks = 200表示等待队列里已排200个任务。不难发现线程池和队列双双打满，Elasticsearch节点无法接受新的写入请求，抛出写拒绝异常。在这种情况下，应该合理控制写入速率，避免打垮集群。<strong>临时解决方案</strong>是直接丢弃清掉MQ堆积消息，降低MQ消费端单次消费线程数，从而减少Elasticsearch集群的并发写请求量，规避队列打满风险。</p>
+<p data-pid="bgvL1F8y">实施后线程池占满但队列未溢出（图11），未出现es_rejected_execution_exception异常。优化方案在第4.1节讨论。</p>
+<figure data-size="normal">
+<div class="RichText-ConditionalImagePortal"><img class="origin_image zh-lightbox-thumb lazy lazyload" height="613" width="1080" data-size="normal" data-rawwidth="1080" data-rawheight="613" data-original-token="v2-dee82a931c158bde9440f9e45fa7d50a" data-original="https://pic3.zhimg.com/v2-dee82a931c158bde9440f9e45fa7d50a_r.jpg" data-actualsrc="https://pic3.zhimg.com/v2-dee82a931c158bde9440f9e45fa7d50a_1440w.jpg" data-lazy-status="ok" data-src="https://pic3.zhimg.com/80/v2-dee82a931c158bde9440f9e45fa7d50a_720w.webp"></div>
+<figcaption>图11 等待队列任务数控制效果</figcaption>
+</figure>
+<h2>四、技术优化</h2>
+<h2>4.1 数据批量写入性能优化</h2>
+<p data-pid="L_ASOURR">前面我们讨论了批量写入可能引发的写拒绝异常问题，这里，我们从代码层面进行优化。</p>
+<p data-pid="XPd3jgQs"><strong>API 预研与改造</strong></p>
+<p data-pid="ooBa-sKm">Elasticsearch官方提供三种批量写入API：</p>
+<figure data-size="normal">
+<div class="RichText-ConditionalImagePortal"><img class="origin_image zh-lightbox-thumb lazy lazyload" height="250" width="1080" data-caption="" data-size="normal" data-rawwidth="1080" data-rawheight="250" data-original-token="v2-d40dcbbf0fffd001255414b025cfd9ef" data-original="https://pic4.zhimg.com/v2-d40dcbbf0fffd001255414b025cfd9ef_r.jpg" data-actualsrc="https://pic4.zhimg.com/v2-d40dcbbf0fffd001255414b025cfd9ef_1440w.jpg" data-lazy-status="ok" data-src="https://pic4.zhimg.com/80/v2-d40dcbbf0fffd001255414b025cfd9ef_720w.webp"></div>
+</figure>
+<p data-pid="xKFqFEjF">Bulk是同步方法，线程阻塞等待网络IO，需要频繁切换CPU，增大服务压力；BulkAsync虽异步但缺乏流量控制，反而加剧Elasticsearch写入压力。</p>
+<p data-pid="HfzuUCFV">BulkProcessor采用异步执行+回调的方式，部分失败场景也支持回调处理，同时内置重试策略，写入失败时自动重试。应用关闭时通过awaitClose优雅等待缓冲区剩余请求处理完毕，避免数据丢失。BulkProcessor内部维护一个处理器缓冲区，请求先放进缓冲区，需要满足以下任一条件才将缓冲区中请求push至集群：</p>
+<p data-pid="YNeMh6nG">(1) 缓冲区请求数达到阈值（默认1000个）</p>
+<p data-pid="5R9uo_4g">(2) 数据量达到阈值（默认5MB）</p>
+<p data-pid="yZNUJdhN">(3) 定时触发（默认1秒）</p>
+<p data-pid="0I825EK-">其核心优势在于<strong>背压机制</strong>，允许开发者自定义push并发线程数（如设置线程数为1，下一次将缓冲区push至集群必须等待上一次的push结果回调），很好地控制写入速率。图12简要梳理了BulkProcessor工作机制（以并发线程数=1为例）。</p>
+<figure data-size="normal">
+<div class="RichText-ConditionalImagePortal"><img class="origin_image zh-lightbox-thumb lazy lazyload" height="400" width="1080" data-size="normal" data-rawwidth="1080" data-rawheight="400" data-original-token="v2-875c781be20fb9c036b86d63fb5f8584" data-original="https://pica.zhimg.com/v2-875c781be20fb9c036b86d63fb5f8584_r.jpg" data-actualsrc="https://pica.zhimg.com/v2-875c781be20fb9c036b86d63fb5f8584_1440w.jpg" data-lazy-status="ok" data-src="https://pica.zhimg.com/80/v2-875c781be20fb9c036b86d63fb5f8584_720w.webp"></div>
+<figcaption>图12 BulkProcessor工作原理分析</figcaption>
+</figure>
+<p data-pid="zQMt_frH">BulkProcessor方案上线之后，相比bulk方式有显著效果（图13）。</p>
+<figure data-size="normal">
+<div class="RichText-ConditionalImagePortal"><img class="origin_image zh-lightbox-thumb lazy lazyload" height="613" width="1080" data-size="normal" data-rawwidth="1080" data-rawheight="613" data-original-token="v2-dea5bf3fdbe37c5e7d4a053a6ea974fc" data-original="https://pic3.zhimg.com/v2-dea5bf3fdbe37c5e7d4a053a6ea974fc_r.jpg" data-actualsrc="https://pic3.zhimg.com/v2-dea5bf3fdbe37c5e7d4a053a6ea974fc_1440w.jpg" data-lazy-status="ok" data-src="https://pic3.zhimg.com/80/v2-dea5bf3fdbe37c5e7d4a053a6ea974fc_720w.webp"></div>
+<figcaption>图13 批量写优化效果</figcaption>
+</figure>
+<p data-pid="W0TpNQvA"><strong>并发消费乱序问题</strong></p>
+<p data-pid="O3UPGQbs">BulkProcessor方案改造之后，发现一例后台问题：客服手动审核退款申请之后，订单后台列表展示订单状态不是"已退款"，跟订单实际状态不符。</p>
+<p data-pid="AqDe9q9v"><strong>问题分析：</strong>排查日志发现（图14），此售后单从审核通过到退款成功，连续经历多次变更（图2-16），相近两次变更请求仅相差十几ms，且多次变更请求都成功写入Elasticsearch，这种情况下，推测是数据更新请求执行顺序可能发生变化，出现前一次更新覆盖了最新请求。es-dubbo服务集群部署，每个节点都实例化一个BulkProcessor对象，每个BulkProcessor对象提交写操作时间不一样，那么同一订单多次变更请求落在不同节点的话，无法保证顺序消费。</p>
+<p data-pid="7zYAJkuZ"><strong>解决方法：</strong>Elasticsearch请求使用VersionType.EXTERNAL模式构建，将订单更新时间戳作为版本号。当写入请求的版本号小于等于当前文档版本号时，Elasticsearch拒绝写入并返回CONFLICT状态，保证旧数据不覆盖新数据。BulkProcessor回调中识别CONFLICT异常并降级为WARN日志，冲突意味着旧数据被成功拦截，符合预期。</p>
+<figure data-size="normal">
+<div class="RichText-ConditionalImagePortal"><img class="origin_image zh-lightbox-thumb lazy lazyload" height="252" width="1080" data-size="normal" data-rawwidth="1080" data-rawheight="252" data-original-token="v2-67a4ec48d0add602b49e322ef215e517" data-original="https://picx.zhimg.com/v2-67a4ec48d0add602b49e322ef215e517_r.jpg" data-actualsrc="https://picx.zhimg.com/v2-67a4ec48d0add602b49e322ef215e517_1440w.jpg" data-lazy-status="ok" data-src="https://picx.zhimg.com/80/v2-67a4ec48d0add602b49e322ef215e517_720w.webp"></div>
+<figcaption>图14 订单状态变更日志</figcaption>
+</figure>
+<h2>4.2 实时搜索优化</h2>
+<p data-pid="2wjw3ZIs">后台售后列表页重构过程中，发现偶现问题：客服在列表页提交备注后，前端自动刷新列表，但加载订单备注不展示。排查确认业务操作和Elasticsearch写入均无报错。第3.2节介绍过consumer侧能通过参数来控制是否使用同步方式写数据，这里，业务侧也设置了同步，但仍存在数据不能立刻展示问题。初步推测是Elasticsearch刷盘策略带来这种现象，具体分析之前，先了解下Elasticsearch的数据刷盘机制，如图15所示。</p>
+<figure data-size="normal">
+<div class="RichText-ConditionalImagePortal"><img class="origin_image zh-lightbox-thumb lazy lazyload" height="1084" width="1080" data-size="normal" data-rawwidth="1080" data-rawheight="1084" data-original-token="v2-b6182e5851dfd6c23d4a76b3bc94b0b8" data-original="https://pica.zhimg.com/v2-b6182e5851dfd6c23d4a76b3bc94b0b8_r.jpg" data-actualsrc="https://pica.zhimg.com/v2-b6182e5851dfd6c23d4a76b3bc94b0b8_1440w.jpg" data-lazy-status="ok" data-src="https://pica.zhimg.com/80/v2-b6182e5851dfd6c23d4a76b3bc94b0b8_720w.webp"></div>
+<figcaption>图15 Elasticsearch刷盘流程图</figcaption>
+</figure>
+<p data-pid="BpbQ6JTu">图15刷盘流程中，Refresh软刷会定时将Elasticsearch缓冲区数据转换成segment并写入OS缓存，数据只有到了OS缓存才能被搜索到。Elasticsearch默认Refresh策略周期是1秒，对于后台管理列表这类"操作后立即刷新"的场景，这1秒的“刷新延迟”就会表现为数据不一致。下面，我们需要针对Refresh策略进行调整，Elasticsearch 6.8支持的策略如下表所示：</p>
+<figure data-size="normal">
+<div class="RichText-ConditionalImagePortal"><img class="origin_image zh-lightbox-thumb lazy lazyload" height="309" width="1080" data-caption="" data-size="normal" data-rawwidth="1080" data-rawheight="309" data-original-token="v2-5541ea0c1af78def4b1a5cb5ebed7beb" data-original="https://picx.zhimg.com/v2-5541ea0c1af78def4b1a5cb5ebed7beb_r.jpg" data-actualsrc="https://picx.zhimg.com/v2-5541ea0c1af78def4b1a5cb5ebed7beb_1440w.jpg" data-lazy-status="ok" data-src="https://picx.zhimg.com/80/v2-5541ea0c1af78def4b1a5cb5ebed7beb_720w.webp"></div>
+</figure>
+<p data-pid="n1bMtf8z">IMMEDIATE强制Refresh，能保证实时性，但每次写入都触发Refresh，会频繁生成小segment，增加段合并压力，严重影响写入性能。我们选择了WAIT_UNTIL策略，针对后台功能这种性能要求不高的实时查询场景，数据写入请求提交之后，Elasticsearch不会立即触发Refresh，而是等待下一个Refresh周期（默认1秒），Refresh完成之后再返回接口响应，这样避免了额外刷新开销。</p>
+<h2>4.3 跨索引查询场景与方案</h2>
+<p data-pid="bkxYDYV4">改造成分索引存储结构之后，跨索引查询成为一个必须解决的问题。不同业务场景对数据量、实时性、排序方式的要求不同，不能采用统一方案。我们梳理了三类典型场景，分别设计对应方案。</p>
+<p data-pid="9shTIEeR"><strong>- TOP K场景（逐索引探测分页）</strong></p>
+<ul>
+<li data-pid="-xeizI5R"><strong>业务场景：</strong>外部服务想获取满足条件的最新K条订单数据，用于分析、统计指标。</li>
+<li data-pid="G57o2x4S"><strong>方案：</strong>传统方法是将所有分索引一次传入SearchRequest同时搜索，即使只需最新一年数据也要扫描全部分索引，延迟随分索引数量线性增长。我们设计了逐索引探测分页算法，先从今年的分索引开始，先探测满足条件的订单总数并批量读入；若数据不足则计算偏移量之后向上一年追溯，直至满足分页大小或遍历完所有分索引。大多数场景中，查询命中最近两年的索引即可返回，查询延迟不随分索引数量增长。</li>
+</ul>
+<p data-pid="zttmbL0q"><strong>- 文件导出场景（scroll游标分批读取）</strong></p>
+<ul>
+<li data-pid="q6Gqjo4J"><strong>业务场景：</strong>后台订单导出Excel功能，导出数据量可能达万级，远超Dubbo接口单次payload限制。这类场景不关心数据实时性。</li>
+<li data-pid="E55UR5lb"><strong>方案：</strong>使用scroll API，以游标方式分批获取数据。首次查询时Elasticsearch创建搜索上下文（Search Context）并快照结果集，返回scroll_id和首批数据；后续携带scroll_id逐批拉取。每次只返回一批（如100条），将单批数据量控制于Dubbo payload最大限制之内。数据拉取完毕后需及时调用clearScroll释放服务端资源，避免上下文堆积导致内存压力。</li>
+</ul>
+<p data-pid="HlLMVq82"><strong>- 订单列表页场景（多索引并行搜索+from/size）</strong></p>
+<ul>
+<li data-pid="1_emVQ_S"><strong>业务场景：</strong>订单列表页查询时，支持多字段排序和任意页码跳转。</li>
+<li data-pid="tNIG0nLL"><strong>方案：</strong>根据时间查询条件（我们设置默认查询条件为最近三年，足够覆盖大部分使用场景），计算分索引落点，将命中分索引一次性传入SearchRequest，由Elasticsearch内部完成跨索引归并排序，再通过from+size分页返回。</li>
+</ul>
+<p data-pid="KNh3NIsg">为什么不使用search_after或scroll？</p>
+<ol>
+<li data-pid="8eq29IA1">search_after基于排序值游标翻页，只能"下一页"，不支持任意页码跳转，而后台列表页核心交互就是页码跳转。</li>
+<li data-pid="qp3PjSR_">scroll在服务端维护Search Context占用内存，且同样不支持页码跳转，适合全量导出而非交互式列表。后台列表页单页仅20条、命中1~2个分索引，from的值通常小于1000，不存在深度分页性能问题，from/size是最合适的方案。</li>
+</ol>
+<figure data-size="normal">
+<div class="RichText-ConditionalImagePortal"><img class="origin_image zh-lightbox-thumb lazy lazyload" height="316" width="1080" data-caption="" data-size="normal" data-rawwidth="1080" data-rawheight="316" data-original-token="v2-990df2602261712a0a9e4da1573ab460" data-original="https://pica.zhimg.com/v2-990df2602261712a0a9e4da1573ab460_r.jpg" data-actualsrc="https://pica.zhimg.com/v2-990df2602261712a0a9e4da1573ab460_1440w.jpg" data-lazy-status="ok" data-src="https://pica.zhimg.com/80/v2-990df2602261712a0a9e4da1573ab460_720w.webp"></div>
+</figure>
+<h2>五、总结与展望</h2>
+<p data-pid="wfjICeFh">本文记录了vivo商城订单系统Elasticsearch集群从紧急避险到长期架构改造的完整实践。通过短期方案快速降低堆内存风险，为长期改造争取了时间窗口；长期方案通过Elasticsearch能力服务化拆分，完成v2.1到v6.8版本升级和分索引改造，从根本上解决了大索引带来的性能和稳定性问题。回顾整个改造过程，有几个关键经验：</p>
+<ol>
+<li data-pid="R3lO0RVU"><strong>服务拆分方案降低风险：</strong>Elasticsearch底层方法抽离为独立服务，其它业务仅从方法调用改成RPC调用，改造工作量和回归测试范围相对较小，但要关注RPC调用可能带来的网络传输问题（如负载超限、超时等）。</li>
+<li data-pid="46J0qivk"><strong>分索引机制：</strong>按时间拆分索引，将数据冷热分离，根据业务场景动态调配搜索范围，减少冷数据访问量，提升整体搜索性能。定时任务自动创建分索引，运维成本低。对外提供别名访问，降低定位物理索引的复杂度。</li>
+<li data-pid="yqdorf1S"><strong>BulkProcessor+乐观锁：</strong>异步批量写入配合乐观锁，既控制Elasticsearch集群写入压力，又解决并发消费乱序问题。</li>
+<li data-pid="yMdb1DQU"><strong>按场景调整刷新策略：</strong>实时操作用WAIT_UNTIL保证可见性，批量同步用NONE追求吞吐量，兼顾一致性与性能。</li>
+</ol>
+<p data-pid="CmjaJ1uC">未来，将继续探索Elasticsearch集群的内存优化、自动化索引生命周期等方向，进一步提升订单系统的数据搜索能力和运维效率。</p>
+
+</div>
+<div id="MySignature" role="contentinfo">
+    分享 vivo 互联网技术干货与沙龙活动，推荐最新行业动态与热门会议。
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-03 10:32">2026-12-03 10:31</span>&nbsp;
+<a href="https://www.cnblogs.com/vivotech">vivo互联网技术</a>&nbsp;
+阅读(<span id="post_view_count">209</span>)&nbsp;
+评论(<span id="post_comment_count">2</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23858373);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fvivotech%2Fp%2F23858373&amp;targetId=23858373&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
