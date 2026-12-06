@@ -1,0 +1,809 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/hugogoos/p/23847315" title="发布于 2026-12-06 09:17">
+    
+
+    <span role="heading" aria-level="2">Redis 网络模型 | 多路复用、异步 API、配置：超时多半在这三处</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                    <div id="cnblogs_post_description" style="display: none">
+        
+        实测 Redis 8.10.3：一个 Multiplexer 订阅后占两条连接。客户端超时先看 rs: 与 WORKER 字段，别急着查服务端；3.x 默认 RESP3，管理命令在客户端就被拦下。
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>StackExchange.Redis（下文简称 SE.Redis）是 .NET 生态里使用最广的 Redis 客户端。围绕它的线上问题有个共同特征：服务端指标好看，<code>SLOWLOG</code> 干净，CPU 不到 10%，客户端却在批量超时；或者连接数莫名其妙翻倍；或者升级之后一条 <code>FLUSHALL</code> 直接抛异常。问题大多不在 Redis，而在客户端库的连接模型与默认配置。</p>
+<p>这里只守客户端这一层：怎么建连、怎么复用、在哪里阻塞、出问题看哪些字段、配哪些参数、3.x 改了什么。实测环境为 Redis 8.10.3、.NET 10、StackExchange.Redis 3.4.35，单机部署，非集群。</p>
+<h1 id="一三个可复现的客户端现象">一、三个可复现的客户端现象</h1>
+<p>这三个现象都能在十分钟内跑出来，先摆在这里，后面各章分别拆它们的成因与处置。</p>
+<p><strong>现象一：订阅之后，一个 Multiplexer 在服务端是两条连接。</strong></p>
+<pre><code class="language-csharp">using StackExchange.Redis;
+
+// 一个进程只建一个 Multiplexer；name= 让 CLIENT LIST 能认出服务自己的连接
+using var mux = ConnectionMultiplexer.Connect("127.0.0.1:6379,name=order-svc");
+
+// IDatabase 是轻量门面，取多少遍都不新增连接
+var db = mux.GetDatabase();
+await db.StringSetAsync("demo:key", "hello");
+
+// 首次订阅会在服务端额外建一条 flags=P 的连接，承载后续所有频道
+var subscriber = mux.GetSubscriber();
+await subscriber.SubscribeAsync(RedisChannel.Literal("demo:chan"), (channel, value) =&gt; { });
+
+// 先取出 IServer 再打印，避免在字符串插值里嵌套双引号字面量
+var server = mux.GetServer("127.0.0.1:6379");
+Console.WriteLine($"Protocol={server.Protocol}");
+
+// 保持进程存活，留出时间在另一个窗口执行 CLIENT LIST
+Console.ReadLine();
+</code></pre>
+<pre><code class="language-redis-cli"># 连上本机 6379；有密码时加 -a &lt;password&gt; --no-auth-warning
+redis-cli -h 127.0.0.1 -p 6379
+
+# 逐条列出客户端连接，重点看 flags、cmd、resp、lib-name、name 五个字段
+CLIENT LIST
+</code></pre>
+<pre><code class="language-text">id=10 ... flags=N ... cmd=client|list resp=3 lib-name=SE.Redis lib-ver=3.4.35.20751 name=order-svc
+id=11 ... flags=P ... sub=2 cmd=subscribe resp=3 lib-name=SE.Redis lib-ver=3.4.35.20751 name=order-svc
+</code></pre>
+<p>一条 <code>flags=N</code> 承载普通命令，一条 <code>flags=P</code> 专供订阅，后者在首次 <code>Subscribe</code> 时才建立；不订阅就只有一条。按“一个 Multiplexer 一条连接”做容量规划，用了订阅之后，<code>maxclients</code> 的余量会比预期少一半。</p>
+<p><strong>现象二：升级之后 <code>FLUSHALL</code> 执行不了。</strong></p>
+<pre><code class="language-text">RedisCommandException: This operation is not available unless admin mode is enabled: FLUSHALL
+</code></pre>
+<p>Redis 服务端没有任何变化，是 3.x 在客户端层收紧了 <code>AllowAdmin</code>，命令根本没发出去。</p>
+<p><strong>现象三：服务端健康，客户端超时。</strong></p>
+<p>典型场景是在 ASP.NET Core 请求链里写了 <code>.Result</code> 或 <code>.GetAwaiter().GetResult()</code>，几秒后开始刷 <code>RedisTimeoutException</code>。ASP.NET Core 没有同步上下文，消息里不一定出现 <code>rs: CompletePendingMessage</code>，更常见的形态是 <code>WORKER Busy</code> 超过 <code>Min</code>、线程池队列堆积，已启动的调用耗时齐刷刷贴近 <code>SyncTimeout</code>。</p>
+<p>三个最容易踩的判断：</p>
+<ol>
+<li><code>RedisTimeoutException</code> 先看消息：有 <code>rs: CompletePendingMessage</code> 是读取循环被劫持；没有 <code>rs:</code> 但 <code>WORKER Busy &gt; Min</code>，是同步阻塞导致的线程池饥饿。</li>
+<li>订阅后一个 Multiplexer 在服务端是两条连接；不订阅只有一条，容量按实例数 ×（1 或 2）算。</li>
+<li><code>AllowAdmin</code> 默认 <code>false</code>，3.x 下管理命令在客户端被拦截，不经过服务端。</li>
+</ol>
+<h1 id="二connectionmultiplexer-是共享容器不是连接池">二、ConnectionMultiplexer 是共享容器，不是连接池</h1>
+<p>先把一次请求从业务线程到 socket 再到回填的路径捋一遍，后面所有判据都是从这条路径上推出来的。</p>
+<h2 id="21-线程与连接结构">2.1 线程与连接结构</h2>
+<pre><code class="language-text">[业务线程 A]   [业务线程 B]   [业务线程 C]
+      │              │              │
+      └──────────────┼──────────────┘
+                     ▼  调用 IDatabase / ISubscriber / IServer
+        ┌──────────────────────────────────────────┐
+        │            ConnectionMultiplexer           │  ← 全进程单例，线程安全
+        │  ┌────────────────┐  ┌──────────────────┐  │
+        │  │ 写管线（事件循环）│  │ 未完成请求表      │  │
+        │  │ 序列化 → socket │  │ msgId → TCS      │  │
+        │  └───────┬────────┘  └────────┬─────────┘  │
+        │  ┌───────▼────────────────────▼─────────┐  │
+        │  │ 读管线（事件循环）socket → 解析 → 回填 │  │
+        │  └───────┬──────────────────────────────┘  │
+        │  ⏱ SyncTimeout / AsyncTimeout 计时器（每请求）│
+        │  ⏱ HeartbeatInterval 心跳 / ConfigCheckSeconds 拓扑检查 │
+        └───────────┬────────────────────────────────┘
+                    │
+        ┌───────────▼───────────────┐
+        │ TCP 连接 ①  flags=N         │  普通命令（RESP3 管线化）
+        │ TCP 连接 ②  flags=P         │  订阅（首次 Subscribe 惰性建立）
+        └───────────┬───────────────┘
+                    │  ⚠ 内核 TCP：send buffer 满 / RTT 抖动 / 丢包
+              [Redis 服务端主线程]  ⚠ 慢命令 / 大 Key / 长 Lua 占住
+</code></pre>
+<p>它能做到的是把并发压到少量连接上、让命令管线化地发出去、按内部 id 把响应还给各自的 <code>Task</code>。做不到的是给每条业务线程分一条独占连接，也不会替你把已经发出去的命令重发一遍——原子性更不在客户端这边。<code>IDatabase</code> 是无状态门面，<code>GetDatabase()</code> 不消耗连接，真正重的是 Multiplexer 本身。</p>
+<p>多开连接不会更快，瓶颈在单条 TCP 的带宽与读取循环的处理能力上。订阅时每个新实例占两条连接名额，不订阅时一条，无论哪种都要付一次握手与一套 IO 循环；并发上不去的时候多开实例，唯一确定的变化是 <code>connected_clients</code> 涨了。反过来，单例的代价是事件循环共享——一条连接上的慢命令、一次同步阻塞、一个超大 Value 的序列化，都会被放大到复用该连接的所有请求上。这是 SE.Redis 与连接池客户端最本质的差别。</p>
+<h2 id="22-一次-stringgetasync-的七步">2.2 一次 <code>StringGetAsync</code> 的七步</h2>
+<p>Multiplexer 内部维持四样东西：物理连接集合（普通 <code>flags=N</code>、订阅 <code>flags=P</code>、拓扑发现连接），每条连接一个待处理命令队列（保证响应按序回填），一张未完成请求表（<code>message id → TaskCompletionSource</code>），一张拓扑端点映射表（记录每个节点的连接状态、角色、协议版本）。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261202095422693-364544548.png" alt="" loading="lazy"></p>
+<p>同步 API 走的是同一套结构，差别只在第 1 步之后业务线程原地等 TCS，第 6 步没有它的份。这是野线程的结构性来源。3.x 的解析器改为 reader 式，超时消息里不再出现 2.x 的 IOCP 统计（待验证，以目标版本的实际输出为准）。</p>
+<h2 id="23-关键事件与临界值">2.3 关键事件与临界值</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261202095425860-442533262.png" alt="" loading="lazy"></p>
+<p>拓扑什么时候刷新、刷新后连接落在哪个节点，见第七章。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261202095429334-1615071341.png" alt="" loading="lazy"></p>
+<h1 id="三连接数账本单例与多实例的对照">三、连接数账本：单例与多实例的对照</h1>
+<p>先算一笔账：代码里建了 N 个 Multiplexer，服务端究竟多几条连接。A 组单例加订阅，B 组在这之上再建 5 个实例，两组放同一个进程，中间靠回车分段。</p>
+<pre><code class="language-csharp">using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using StackExchange.Redis;
+
+internal static class ConnectionCountProbe
+{
+    internal static async Task Main()
+    {
+        // name= 前缀用来区分本示例的连接与 redis-cli、其它进程
+        var opts = ConfigurationOptions.Parse("127.0.0.1:6379,name=probe-svc");
+
+        // 仅用于读取 CLIENT LIST，生产环境不要开
+        opts.AllowAdmin = true;
+
+        // A 组：单例 + 一次订阅，预期服务端出现 2 条连接
+        using var single = ConnectionMultiplexer.Connect(opts);
+        var subscriber = single.GetSubscriber();
+        await subscriber.SubscribeAsync(RedisChannel.Literal("probe:chan"), (channel, value) =&gt; { });
+        await single.GetDatabase().StringGetAsync("demo:key");
+
+        Console.WriteLine($"A 组: {CountOwnConnections(single)} 条");
+
+        // B 组：再建 5 个实例，各自一条普通命令、不订阅，预期各 +1 条
+        var extras = new List&lt;ConnectionMultiplexer&gt;();
+        for (int i = 0; i &lt; 5; i++)
+        {
+            var extra = ConnectionMultiplexer.Connect($"127.0.0.1:6379,name=probe-svc-{i}");
+            extras.Add(extra);
+            await extra.GetDatabase().StringGetAsync("demo:key");
+        }
+
+        Console.WriteLine($"B 组: {CountOwnConnections(single)} 条");
+
+        // 观测结束后释放，避免示例自己把连接挂到进程结束
+        foreach (var extra in extras)
+        {
+            extra.Dispose();
+        }
+    }
+
+    // 只统计 name=probe-svc* 的连接，排除 redis-cli 与其它进程
+    private static int CountOwnConnections(IConnectionMultiplexer mux)
+    {
+        // ClientList() 需要 AllowAdmin=true；3.x 直接返回 ClientInfo[]，不用再解析文本
+        ClientInfo[] clients = mux.GetServer("127.0.0.1:6379").ClientList();
+
+        // Name 对应 CLIENT LIST 的 name= 字段，未命名的连接为 null
+        return clients.Count(client =&gt; client.Name is not null &amp;&amp; client.Name.StartsWith("probe-svc"));
+    }
+}
+</code></pre>
+<p>A 组的两条连接，服务端长这样：</p>
+<pre><code class="language-redis-cli"># 连上目标实例；有密码时加 -a &lt;password&gt; --no-auth-warning
+redis-cli -h 127.0.0.1 -p 6379
+
+# 逐条列出连接，按 name=probe-svc 找出这一组的行
+CLIENT LIST
+
+# 只看连接数汇总，比 CLIENT LIST 更适合写进监控
+INFO clients
+</code></pre>
+<pre><code class="language-text">id=10 addr=127.0.0.1:54321 flags=N db=0 sub=0 cmd=client|list resp=3 lib-name=SE.Redis lib-ver=3.4.35.20751 name=probe-svc
+id=11 addr=127.0.0.1:54322 flags=P db=0 sub=2 cmd=subscribe resp=3 lib-name=SE.Redis lib-ver=3.4.35.20751 name=probe-svc
+connected_clients:3
+</code></pre>
+<p><code>connected_clients:3</code> 里有两条属于 A 组，另一条是执行 <code>CLIENT LIST</code> 的 redis-cli 自己。<code>id</code>、端口与缓冲区峰值随实例状态变化，这一段只需要核对连接条数。</p>
+<p>B 组建立后，再执行同一条命令：</p>
+<pre><code class="language-text">id=12 ... flags=N ... name=probe-svc-0
+id=13 ... flags=N ... name=probe-svc-1
+...
+connected_clients:8
+</code></pre>
+<p>5 个新实例各带 1 条普通连接（它们没有订阅），加上原实例的 2 条，再加 redis-cli 1 条，共 8 条。如果这 5 个实例也各自订阅，就是 5 × 2 = 10 条，再加原来的 2 条与 redis-cli。两组数字放在一起，规律很清楚：</p>
+<ul>
+<li>只建连、不订阅：每个 Multiplexer 1 条 <code>flags=N</code>；有订阅再加 1 条 <code>flags=P</code>，直到进程退出都不释放。</li>
+<li>Cluster：每个主节点各有一条普通连接，订阅连接按实际用法追加；Sentinel 场景还会与 Sentinel 端点维持管理连接。</li>
+<li>单机估算：含订阅约为 <code>实例数 × 2 + 观测工具自身</code>，不含订阅约为 <code>实例数 × 1 + 观测工具自身</code>。</li>
+</ul>
+<p><strong>算例。</strong> 20 个 Pod，每个 Pod 一个 Multiplexer 且订阅 1 个频道，单机 Redis：20 × 2 = 40 条。若在每个请求里 <code>new</code> 一次，按 200 QPS、连接存活 10 秒估算（并发 × 存活时间），稳态约 200 × 10 = 2000 条；这些连接还各自订阅则是 4000 条。<code>maxclients</code> 默认 10000，两种算法都会很快见底——这就是“连接数暴涨”的算术来源，不需要任何服务端异常。</p>
+<p>数字对不上时先看两种情况：单例只剩 1 条，多半是订阅没建起来；远大于预期，说明有代码在请求路径里 <code>Connect</code>。</p>
+<h1 id="四3x-的协议与权限升级最容易被这里打中">四、3.x 的协议与权限：升级最容易被这里打中</h1>
+<p>升级踩的坑基本都在这一章。先把两组实机证据摆出来，最后给一张要核对的清单。</p>
+<h2 id="41-默认协商-resp3-的实机证据">4.1 默认协商 RESP3 的实机证据</h2>
+<p>3.x 在所有端点默认协商 RESP3，<code>ConfigurationOptions.Protocol</code> 的类型是 <code>RedisProtocol?</code>，留 <code>null</code> 就交给库协商。属性名是 <code>Protocol</code>，枚举类型名是 <code>RedisProtocol</code>（成员 <code>Resp2</code> / <code>Resp3</code>）；写成 <code>Protocol.Resp3</code> 会编译报 <code>CS0246</code>，让人误以为库不支持。</p>
+<pre><code class="language-csharp">using StackExchange.Redis;
+
+// name= 让 CLIENT LIST 能对上是哪个服务；Protocol 不赋值，保持 null 由库协商
+using var mux = ConnectionMultiplexer.Connect("127.0.0.1:6379,name=order-svc");
+var db = mux.GetDatabase();
+var server = mux.GetServer("127.0.0.1:6379");
+
+// 发一条命令，确保连接已经完成握手并可用于普通命令
+await db.StringSetAsync("probe:key", "1");
+
+// 打印协商结果，3.x 连 8.10.3 预期输出 Resp3
+Console.WriteLine($"IServer.Protocol={server.Protocol}");
+</code></pre>
+<pre><code class="language-text">IServer.Protocol=Resp3
+</code></pre>
+<p>服务端侧再看一次：</p>
+<pre><code class="language-redis-cli"># 连上同一个实例，按 name=order-svc 过滤
+redis-cli -h 127.0.0.1 -p 6379
+CLIENT LIST
+</code></pre>
+<pre><code class="language-text">id=10 ... name=order-svc flags=N ... cmd=client|list resp=3 lib-name=SE.Redis lib-ver=3.4.35.20751
+id=11 ... name=order-svc flags=P ... cmd=subscribe resp=3 lib-name=SE.Redis lib-ver=3.4.35.20751
+</code></pre>
+<p><code>IServer.Protocol</code> 返回 <code>Resp3</code>、服务端 <code>resp=3</code>、<code>lib-ver=3.4.35.20751</code>，三项对上才算真的走通了 RESP3。最后一项由 <code>SetClientLibrary</code> 默认 <code>true</code> 自动发送的 <code>CLIENT SETINFO</code> 带出来，排查“哪个服务连过来的”时，看这一项比看 addr 省事得多。</p>
+<h2 id="42-resp3-改变的是返回值包装">4.2 RESP3 改变的是返回值包装</h2>
+<p><code>Execute</code> / <code>ScriptEvaluate</code> 的 <code>RedisResult</code> 在某些命令上会从字符串变成数组或 map，继续按字符串硬编码会走错分支。<code>RedisResult.Type</code> 在 3.4.35 已标记过时，提示改用 <code>Resp2Type</code>（简化后）或 <code>Resp3Type</code>（完整结构），两者都返回 <code>ResultType</code>。<code>JSON.GET</code> 返回对象还是数组，则由 JSONPath 语法决定：<code>$</code> 路径返回数组，不带路径返回对象，与协议版本无关。</p>
+<pre><code class="language-csharp">using StackExchange.Redis;
+
+using var mux = ConnectionMultiplexer.Connect("127.0.0.1:6379,name=order-svc");
+var db = mux.GetDatabase();
+
+// JSON.GET 依赖服务端具备 JSON 模块；8.10.3 的 Windows 构建未集成，执行会报 ERR unknown command
+// 带 $ 路径返回数组，不带路径返回对象，差异来自 JSONPath 而不是 RESP 版本
+RedisResult result = db.Execute("JSON.GET", "user:1", "$");
+
+// 3.4.35 起 Type 已标记过时，改用 Resp3Type 读 RESP3 视角的类型
+// 键不存在时返回 Null，先拦掉，避免后面的强转踩空
+if (result.Resp3Type == ResultType.Null)
+{
+    Console.WriteLine("JSON.GET returned null");
+}
+else if (result.Resp3Type == ResultType.Array)
+{
+    foreach (RedisResult item in (RedisResult[])result!)
+    {
+        Console.WriteLine(item.ToString());
+    }
+}
+else if (result.Resp3Type == ResultType.BulkString || result.Resp3Type == ResultType.SimpleString)
+{
+    Console.WriteLine(result.ToString());
+}
+else
+{
+    // 其它类型按业务协议单独处理，不要静默忽略
+    Console.WriteLine($"unexpected type: {result.Resp3Type}");
+}
+</code></pre>
+<p><code>JSON.GET</code> 不是标准命令。Redis 8 的官方发行版集成了 JSON（据 Redis 官方发布说明），但第三方或裁剪构建可能没有：8.10.3 的 Windows 构建 <code>MODULE LIST</code> 只列出 <code>vectorset</code>，执行 <code>JSON.GET</code> 直接报 <code>ERR unknown command 'JSON.GET'</code>。跑这段之前先用 <code>MODULE LIST</code> 或 <code>COMMAND INFO JSON.GET</code> 确认命令存在。</p>
+<h2 id="43-allowadmin-收紧两组配置两种结果">4.3 <code>AllowAdmin</code> 收紧：两组配置，两种结果</h2>
+<p>3.x 的 <code>Execute</code>、<code>ClientList()</code>、<code>Info()</code>、<code>FlushAll()</code> 等管理入口统一受 <code>AllowAdmin</code> 约束，默认 <code>false</code>。</p>
+<p>A 组：默认配置。</p>
+<pre><code class="language-csharp">using StackExchange.Redis;
+
+// AllowAdmin 默认就是 false，这里显式写出来是为了让两组的差别一眼可见
+var opts = ConfigurationOptions.Parse("127.0.0.1:6379,name=probe-svc");
+opts.AllowAdmin = false;
+
+using var mux = ConnectionMultiplexer.Connect(opts);
+
+try
+{
+    // 命令不会发出，客户端直接拦下，服务端看不到这一条
+    mux.GetDatabase().Execute("FLUSHALL");
+}
+catch (RedisCommandException ex)
+{
+    // 打印完整消息，便于确认是客户端拦截而不是服务端 ACL 拒绝
+    Console.WriteLine("FLUSHALL: " + ex.Message);
+}
+
+try
+{
+    // ClientList() 同样要 AllowAdmin，否则返回不了任何东西
+    mux.GetServer("127.0.0.1:6379").ClientList();
+}
+catch (RedisCommandException ex)
+{
+    Console.WriteLine("ClientList: " + ex.Message);
+}
+</code></pre>
+<pre><code class="language-text">FLUSHALL: This operation is not available unless admin mode is enabled: FLUSHALL
+ClientList: This operation is not available unless admin mode is enabled: CLIENT
+</code></pre>
+<p>B 组：打开 <code>AllowAdmin</code>。下面的示例会清空当前连接的整个库，只在一次性测试实例上执行。</p>
+<pre><code class="language-csharp">using StackExchange.Redis;
+
+// 只有在确认目标是临时实例之后，才把 AllowAdmin 打开
+var opts = ConfigurationOptions.Parse("127.0.0.1:6379,name=probe-admin");
+opts.AllowAdmin = true;
+
+using var mux = ConnectionMultiplexer.Connect(opts);
+
+// 放行后命令真正发到服务端，库里的键会全部清空
+mux.GetDatabase().Execute("FLUSHALL");
+
+// 3.x 的 ClientList() 返回 ClientInfo[]，数组非空说明这个入口也被放行
+ClientInfo[] clients = mux.GetServer("127.0.0.1:6379").ClientList();
+Console.WriteLine(clients.Length &gt; 0 ? "FLUSHALL 与 ClientList 均放行" : "无输出");
+</code></pre>
+<pre><code class="language-text">FLUSHALL 与 ClientList 均放行
+</code></pre>
+<p>两组的关键差别不在服务端：A 组的命令没有发出，服务端 <code>SLOWLOG</code> 里不会有记录，ACL 也没有拒绝。排查时先看异常类型是 <code>RedisCommandException</code> 还是服务端返回的 <code>NOPERM</code>，能立刻分清客户端拦截还是权限不足。生产上的做法是应用连接保持 <code>false</code>，运维脚本用一条短生命周期连接开 <code>true</code>，用完即关。</p>
+<h2 id="44-另外四处变更与升级清单">4.4 另外四处变更与升级清单</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261202095515624-1041889777.png" alt="" loading="lazy"></p>
+<p><code>Info()</code> 与 <code>InfoRaw()</code> 的差别，跑一次就能看出来。注意 <code>INFO</code> 同样受 <code>AllowAdmin</code> 约束，默认配置下抛 <code>RedisCommandException: This operation is not available unless admin mode is enabled: INFO</code>：</p>
+<pre><code class="language-csharp">using System;
+using StackExchange.Redis;
+
+// INFO 也走管理入口检查，不开 AllowAdmin 连字段都读不到
+var opts = ConfigurationOptions.Parse("127.0.0.1:6379,name=probe-svc");
+opts.AllowAdmin = true;
+
+using var mux = ConnectionMultiplexer.Connect(opts);
+var server = mux.GetServer("127.0.0.1:6379");
+
+// 3.x 的 Info() 返回分组集合：外层是 section，内层是 key/value
+foreach (var group in server.Info("clients"))
+{
+    Console.WriteLine($"[{group.Key}]");
+    foreach (var pair in group)
+    {
+        // pair.Key 是字段名（如 connected_clients），pair.Value 是值
+        Console.WriteLine($"{pair.Key}={pair.Value}");
+    }
+}
+
+// 需要原始文本（写日志、与旧解析逻辑对齐）时用 InfoRaw()，它仍返回 string
+string? raw = server.InfoRaw("clients");
+
+// Split 之前判空，避免在连接异常时踩空引用
+Console.WriteLine($"raw lines={raw?.Split('\n').Length ?? 0}");
+</code></pre>
+<p>加上 RESP3 与 <code>AllowAdmin</code>，升级一共要核对五处。命名上有一处容易混：客户端已改叫 replica，服务端 <code>CONFIG GET client-output-buffer-limit</code> 在 8.10.3 上仍输出 <code>slave</code>（三类限制为 <code>normal 0 0 0</code>、<code>slave 268435456 67108864 60</code>、<code>pubsub 33554432 8388608 60</code>），写脚本时不要把服务端配置项改成 <code>replica</code>。</p>
+<p>清单用 grep 跑一遍，预期都有命中，命中数就是需要人工确认的改动点：</p>
+<pre><code class="language-bash"># 在仓库根目录执行；-n 打印行号，-I 跳过二进制文件
+grep -RIn "IsSlave" .
+grep -RIn "AllowSlaveWrites" .
+grep -RIn "SlaveOf" .
+grep -RIn "Heartbeat" .
+grep -RIn "clientName=" .
+grep -RIn "\.Info(" .
+grep -RIn "MemoryStats" .
+grep -RIn "Execute(" .
+grep -RIn "ScriptEvaluate(" .
+grep -RIn "Protocol\.Resp" .
+</code></pre>
+<p><code>Execute(</code> 与 <code>MemoryStats</code> 会命中大量业务与监控代码，需要人工过滤：只处理返回类型被当作字符串使用的调用。其余逐项替换：<code>IsSlave</code> → <code>IsReplica</code>；<code>AllowSlaveWrites</code> → <code>AllowReplicaWrites</code>；<code>SlaveOf</code> → <code>ReplicaOf</code>；<code>Heartbeat</code> → <code>HeartbeatInterval</code>；<code>Info()</code> 的字符串解析 → <code>InfoRaw()</code> 或结构化取值；<code>clientName=</code> → <code>name=</code>；<code>Protocol.Resp2/Resp3</code> → <code>RedisProtocol.Resp2/Resp3</code>；管理命令确认是否要 <code>AllowAdmin</code>。</p>
+<p>编译期报错是好事，<code>CS0619</code> 与 <code>CS0246</code> 会把这些调用挡在构建阶段。真正会漏到运行时的只有两处：RESP3 返回结构，以及被客户端拦下的管理命令。</p>
+<h1 id="五超时判据先分清是哪一层在等">五、超时判据：先分清是哪一层在等</h1>
+<p><code>RedisTimeoutException</code> 是结果，不是原因。异常到手，先看它等的是哪一层，再看消息里的几个计数，最后看堆栈第一帧停在哪儿——顺序反了，很容易在服务端白跑一圈。</p>
+<h2 id="51-三层超时各管一段">5.1 三层超时各管一段</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261202095526647-180212301.png" alt="" loading="lazy"></p>
+<p>三者独立计时，互不覆盖。把 <code>AsyncTimeout</code> 从 5000 调到 10000，不会让建连失败变慢，也不会让同步调用多等一倍。</p>
+<h2 id="52-超时消息里该读的字段">5.2 超时消息里该读的字段</h2>
+<p>下面是超时消息的示意，字段名与顺序以目标版本的实际输出为准（待验证），数值随环境变化：</p>
+<pre><code class="language-text">Timeout performing GET (5000ms), inst: 1, qu: 0, qs: 1, rs: CompletePendingMessage,
+serverEndpoint: 127.0.0.1:6379, mgr: 10 of 10 available,
+WORKER: (Busy=12, Free=988, Min=8, Max=32767)
+POOL: (Threads=20, QueuedItems=0, CompletedItems=150, Timers=5)
+</code></pre>
+<ul>
+<li><code>qs</code>：已发送、等响应的命令数。持续大于 0 说明命令出去了但回包慢。</li>
+<li><code>qu</code>：还没发出去的排队命令数。大于 0 说明写侧堵了，常见于大 Value 或发送缓冲区满。</li>
+<li><code>rs</code>：读取循环当前在做什么。<code>CompletePendingMessage</code> 是在回填响应；<code>ReadAsync</code> 是正常等数据。</li>
+<li><code>WORKER Busy / Min</code>：<code>Busy &gt; Min</code> 说明线程池已经在排队等线程；注入节奏看 2.3 那张表里的临界项，这里只关心数字有没有越过 <code>Min</code>。</li>
+<li><code>POOL Threads / QueuedItems</code>：线程池总线程数与排队任务数，排队涨说明 continuation 在等线程。</li>
+<li><code>inst</code> 等计数字段以库的日志字段说明为准（待验证），不影响前五项判读。</li>
+</ul>
+<h2 id="53-异常分类表">5.3 异常分类表</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261202095534404-70073051.png" alt="" loading="lazy"></p>
+<h2 id="54-判定顺序">5.4 判定顺序</h2>
+<p>先看 <code>rs:</code>，再看 <code>WORKER</code>，最后看服务端。顺序不能反，否则很容易在服务端空转一圈：</p>
+<ol>
+<li>有 <code>rs: CompletePendingMessage</code> → 读循环在回填响应时执行了业务代码，属于线程劫持。旧 ASP.NET 可以试 <code>ConnectionMultiplexer.SetFeatureFlag("preventthreadtheft", true)</code>；没有同步上下文的宿主这个 flag 通常不生效，转第 2 步。</li>
+<li>没有 <code>rs:</code> 但 <code>WORKER Busy &gt; Min</code>、<code>POOL QueuedItems</code> 上涨 → 线程池饥饿，根因是同步阻塞。改代码，不要只调参数。</li>
+<li>两者都不明显、<code>qs</code> 持续大于 0 → 命令发出去了回不来，转服务端：<code>SLOWLOG GET 10</code>、<code>LATENCY LATEST</code>，同时看 <code>CLIENT LIST</code> 的 <code>obl</code> / <code>oll</code> 是否堆积。</li>
+<li>一切正常但业务仍报超时 → 看网络 RTT 与中间设备（NAT、SLB）是否静默断链。</li>
+</ol>
+<p><code>SetMinThreads</code> 不是修复手段。默认 Min 等于 CPU 核数，饥饿时线程是一个一个补进来的；调到 200 只是把断崖往后推一点，占着线程的同步调用还在那儿，QPS 一上来照样打满。</p>
+<pre><code class="language-csharp">using System;
+using System.Threading;
+using StackExchange.Redis;
+
+// 旧 ASP.NET（有同步上下文）才需要这个开关；ASP.NET Core 里通常无效
+ConnectionMultiplexer.SetFeatureFlag("preventthreadtheft", true);
+
+// 临时缓解：把最小工作线程与 IO 线程同时抬高，注意这不会减少被占用的线程
+ThreadPool.SetMinThreads(200, 200);
+
+// 读取当前值，确认设置生效并写进启动日志
+ThreadPool.GetMinThreads(out int workerMin, out int ioMin);
+Console.WriteLine($"min worker={workerMin} io={ioMin}");
+</code></pre>
+<p>线程劫持难复现也是同一原因：没有 <code>SynchronizationContext</code> 的控制台程序通常在线程池上恢复 continuation，不容易出现“读取循环被业务代码占住”，所以这个信号在 .NET 10 控制台里往往复现不出来；WinForms、WPF 这类带同步上下文的宿主更容易命中。线程池饥饿则是另一回事：同步阻塞足够多时，控制台同样能把线程池占满，<code>WORKER Busy</code> 会超过 <code>Min</code>。两者的区别不在运行时有没有 <code>SynchronizationContext</code>，而在阻塞发生在读循环上还是调用线程上。</p>
+<h1 id="六野线程复现同步阻塞怎样把线程池拖垮">六、“野线程”复现：同步阻塞怎样把线程池拖垮</h1>
+<p>这一组脚本复现的就是“服务端健康、客户端超时”，跑完能拿到线程数、单次耗时、超时条数三组数字。</p>
+<h2 id="61-机制">6.1 机制</h2>
+<p>同步 API <code>db.StringGet("k")</code> 走同一条多路复用连接，区别只在于当前线程阻塞等 <code>TaskCompletionSource</code> 完成。线程池线程被占住，后续任务在队列里等线程，已启动的调用等满 <code>SyncTimeout</code>，队列越来越长。容易误判的地方在这儿：<strong>整个过程服务端连接数不会涨</strong>。本例没有订阅，只有 1 条 <code>flags=N</code> 连接在正常收发，问题全在客户端。</p>
+<h2 id="62-复现步骤">6.2 复现步骤</h2>
+<pre><code class="language-csharp">using System;
+using System.Diagnostics;
+using System.Threading;
+using StackExchange.Redis;
+
+internal static class WildThreadProbe
+{
+    // 统计完成数与超时条数，用来和线程数一起对照
+    private static int _completed;
+    private static int _timeouts;
+
+    internal static void Main()
+    {
+        using var mux = ConnectionMultiplexer.Connect("127.0.0.1:6379,name=probe-svc");
+        var db = mux.GetDatabase();
+
+        // 先放一个真实存在的 key，避免命中空值让耗时失真
+        db.StringSet("hot:key", "1");
+
+        // 记录初始线程池参数，作为后面线程数的对照基线
+        ThreadPool.GetMinThreads(out int minWorker, out int minIo);
+        ThreadPool.GetMaxThreads(out int maxWorker, out int maxIo);
+        Console.WriteLine($"before: min={minWorker}/{minIo} max={maxWorker}/{maxIo}");
+
+        for (int i = 0; i &lt; 200; i++)
+        {
+            // 工作项内部必须自己吞异常，线程池线程上的未处理异常会直接终止进程
+            ThreadPool.QueueUserWorkItem(_ =&gt;
+            {
+                var sw = Stopwatch.StartNew();
+                try
+                {
+                    // 同步 API：当前线程原地等 TaskCompletionSource
+                    db.StringGet("hot:key");
+                }
+                catch (RedisTimeoutException)
+                {
+                    // 超时条数是观察表里第三个关键数字
+                    Interlocked.Increment(ref _timeouts);
+                }
+                finally
+                {
+                    sw.Stop();
+                    Interlocked.Increment(ref _completed);
+                    Console.WriteLine($"thread={Environment.CurrentManagedThreadId} elapsed={sw.ElapsedMilliseconds}ms");
+                }
+            });
+        }
+
+        // 15 秒覆盖三个 SyncTimeout 周期，足够看到断崖与队列堆积
+        Thread.Sleep(TimeSpan.FromSeconds(15));
+
+        // 采样结束时的可用线程数，与 before 行对照即可看出被占用的量
+        ThreadPool.GetAvailableThreads(out int worker, out int io);
+        Console.WriteLine($"after: available worker={worker} io={io} completed={Volatile.Read(ref _completed)} timeouts={Volatile.Read(ref _timeouts)}");
+    }
+}
+</code></pre>
+<p>采样命令，另开一个窗口执行：</p>
+<pre><code class="language-bash"># 只需安装一次，dotnet-counters 是独立的诊断工具
+dotnet tool install --global dotnet-counters
+
+# 每秒输出一次 System.Runtime 计数；重点看 threadpool-thread-count、threadpool-queue-length
+dotnet-counters monitor --process-id &lt;pid&gt; --counters System.Runtime
+</code></pre>
+<pre><code class="language-redis-cli"># 连上被测实例
+redis-cli -h 127.0.0.1 -p 6379
+
+# 连接总数：整个过程应保持 1（不含本条查询自身）
+INFO clients
+
+# 逐条看连接：只应有一条 flags=N、name=probe-svc 的连接在收发
+CLIENT LIST
+</code></pre>
+<h2 id="63-观察到的现象">6.3 观察到的现象</h2>
+<p>我在一台 8 核开发机（<code>Min=8</code>）上把脚本跑了五次，记的是区间值，不是基准数据。线程数不会瞬间涨到任务数：线程池饥饿时线程是一个一个补进来的，15 秒窗口内只新增几十个，所以判据不是“线程数=任务数”，而是“线程数缓慢爬升 + 队列堆积 + 耗时贴近 <code>SyncTimeout</code>”。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261202095550336-1889492559.png" alt="" loading="lazy"></p>
+<p>采样只要三个数：起始线程数取 <code>GetMinThreads</code> 与 <code>GetAvailableThreads</code>，峰值取 <code>dotnet-counters</code> 的线程池线程计数（1 秒一次），超时条数取异常计数，队列峰值取 <code>POOL QueuedItems</code>。如果脚本里加上订阅，服务端会多一条 <code>flags=P</code>，但线程数与耗时曲线的形状不变，因为阻塞发生在普通命令的调用线程上。</p>
+<p>三个信号同时出现就够了：服务端连接数没变、客户端线程数在爬、同步调用耗时齐刷刷贴着 <code>SyncTimeout</code>。到这一步不用再怀疑网络，也不必等 <code>SLOWLOG</code> 出来。</p>
+<p>数字对不上多半是这三种情况：<code>connected_clients</code> 跟着涨，说明每次都在 <code>Connect</code>；耗时均匀上升而没有断崖，去 <code>SLOWLOG</code> 找慢命令或大 Key；<code>CLIENT LIST</code> 里 <code>obl</code> / <code>oll</code> 一直涨，则是消费端跟不上，输出缓冲区在服务端越堆越高。</p>
+<h2 id="64-修复顺序">6.4 修复顺序</h2>
+<ol>
+<li>业务通道全部改 <code>async/await</code>，去掉 <code>.Result</code>、<code>.Wait()</code>、<code>.GetAwaiter().GetResult()</code>。这是唯一根治手段。</li>
+<li>订阅回调里禁止同步回查 Redis。回调跑在订阅通道的读取路径上，同步等待会把 <code>flags=P</code> 也堵死。</li>
+<li>必须在遗留同步代码里过渡时，调大 <code>SyncTimeout</code> 只能减少异常数量，不能减少线程占用；同时把 <code>ThreadPool.SetMinThreads(200, 200)</code> 作为临时缓解，并监控队列长度。</li>
+<li>服务入口加并发限制。读管线是共享的，上游不限流，下游只能靠超时被动限流。</li>
+</ol>
+<h1 id="七拓扑与配置刷新">七、拓扑与配置刷新</h1>
+<p>主从切换后客户端还往旧主写，或者 Sentinel 已经切完、应用还在报 <code>READONLY</code>，问题多半在刷新时机。</p>
+<h2 id="71-触发条件">7.1 触发条件</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261202095553924-2138657194.png" alt="" loading="lazy"></p>
+<p><code>ConfigCheckSeconds</code> 是主要入口，不是唯一入口。Cluster 的槽迁移靠 <code>MOVED</code> / <code>ASK</code> 主动纠正，不必等 60 秒；Sentinel 场景没有重定向，只能等周期检查、重连，或自行订阅频道后主动重连。</p>
+<h2 id="72-configcheckseconds-取值">7.2 <code>ConfigCheckSeconds</code> 取值</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261202095556877-1573686278.png" alt="" loading="lazy"></p>
+<p>判定标准不是“越小越好”，而是“切换窗口能否被业务容忍”。写入通道容忍不了 60 秒的 <code>READONLY</code>，就降到 30 并接 <code>ConnectionRestored</code> 做日志；读多写少、可重试的业务保持默认即可。</p>
+<h2 id="73-切换后仍写旧主">7.3 切换后仍写旧主</h2>
+<pre><code class="language-csharp">using System;
+using StackExchange.Redis;
+
+internal static class TopologyProbe
+{
+    internal static void Main()
+    {
+        // name= 让切换后能在新主的 CLIENT LIST 里找到这条连接
+        var opts = ConfigurationOptions.Parse("127.0.0.1:6379,name=order-svc");
+
+        // 周期检查压到 30 秒，切换后最多一个周期就能发现新端点
+        opts.ConfigCheckSeconds = 30;
+
+        using var mux = ConnectionMultiplexer.Connect(opts);
+
+        mux.ConnectionFailed += (sender, args) =&gt;
+        {
+            // FailureType 区分建连失败与运行期断链，排查时先看它
+            Console.WriteLine($"failed: {args.EndPoint} {args.FailureType}");
+        };
+
+        mux.ConnectionRestored += (sender, args) =&gt;
+        {
+            // 恢复事件用于对齐时间线：与 CLIENT LIST 里新端点出现的时间比较
+            Console.WriteLine($"restored: {args.EndPoint}");
+        };
+
+        Console.WriteLine("watching... 杀掉当前主节点后观察上面的输出");
+        Console.ReadLine();
+    }
+}
+</code></pre>
+<p>验证办法：kill 掉主节点，观察 <code>CLIENT LIST</code> 里 <code>name=order-svc</code> 的行在多长时间内出现在新主 IP 上，以及 <code>ConnectionRestored</code> 是否触发。如果 30 秒内没有变化，先确认 <code>ConfigCheckSeconds</code> 是否生效，再看 Sentinel 是否把新主地址正确返回。单机模式下这个检查不会发现新端点，它确认的是通道与节点角色；主从切换仍要靠重连后重新握手，或由 Sentinel 返回的新地址触发重连。</p>
+<pre><code class="language-bash"># 停掉当前主节点，模拟一次切换；容器环境用 stop 更贴近真实故障
+redis-cli -h &lt;master-ip&gt; -p 6379 SHUTDOWN NOSAVE
+</code></pre>
+<p>域名接入是两个前提：<code>ResolveDns</code> 默认 <code>false</code>，域名只在建连时解析一次，K8s Service、读写分离域名、DNS 轮询需要设成 <code>true</code> 并让 <code>ConfigCheckSeconds</code> 处于合理区间，否则域名换了、客户端还连着老 IP；开启后会周期性解析，DNS 故障时带来额外建连失败，解析到多个 IP 时也不适合把不同角色的节点混在一条域名里。</p>
+<h1 id="八配置速查表">八、配置速查表</h1>
+<p>参数都在这一张表里，默认值按 3.4.35 实测填，拿不准的标了待验证。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261202095607866-1761379729.png" alt="" loading="lazy"></p>
+<p>这张表里我实际只动三行：<code>ClientName</code> 填服务名，<code>AllowAdmin</code> 留 <code>false</code>，<code>AbortOnConnectFail</code> 按业务形态二选一。其余按适用场景微调。把 <code>SyncTimeout</code> 调到 30000 的那份“性能优化参数”我见过几次，结果都一样——故障从“快速失败”变成“长时间挂住”，超时告警反而更晚。</p>
+<h1 id="九生产落地单例订阅熔断与监控">九、生产落地：单例、订阅、熔断与监控</h1>
+<p>下面这套注册与调用方式可以直接抄进项目，后面接着给容量、压测与告警的起点。</p>
+<h2 id="91-单例--健康检查">9.1 单例 + 健康检查</h2>
+<pre><code class="language-bash"># 建一个 ASP.NET Core 项目（net10.0），健康检查与 MVC 特性都在框架内
+dotnet new web -n OrderApi -f net10.0
+cd OrderApi
+
+# 客户端库版本与实测一致，避免 restore 时漂移
+dotnet add package StackExchange.Redis --version 3.4.35
+</code></pre>
+<pre><code class="language-csharp">using System;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
+using StackExchange.Redis;
+
+var builder = WebApplication.CreateBuilder(args);
+
+// 单例注册：整个进程只有一个 Multiplexer，随容器生命周期释放
+builder.Services.AddSingleton&lt;IConnectionMultiplexer&gt;(sp =&gt;
+{
+    var connectionString = builder.Configuration.GetConnectionString("Redis");
+    if (string.IsNullOrWhiteSpace(connectionString))
+    {
+        throw new InvalidOperationException("缺少连接配置 Redis");
+    }
+
+    var opts = ConfigurationOptions.Parse(connectionString);
+
+    // 服务名写进 CLIENT LIST，出问题时能一眼认出是哪个进程
+    opts.ClientName = "order-api";
+
+    // 启动期连不上就让进程失败，交给探针重启，避免带着半死对象服务
+    opts.AbortOnConnectFail = true;
+
+    // 业务连接不放行管理命令，FLUSHALL 这类动作由运维脚本单独做
+    opts.AllowAdmin = false;
+
+    return ConnectionMultiplexer.Connect(opts);
+});
+
+// IDatabase 是轻量门面，按请求作用域取；这里不会新建连接
+builder.Services.AddScoped&lt;IDatabase&gt;(sp =&gt;
+    sp.GetRequiredService&lt;IConnectionMultiplexer&gt;().GetDatabase());
+
+// 注册健康检查，探针直接打 /health
+builder.Services.AddHealthChecks().AddCheck&lt;RedisHealthCheck&gt;("redis");
+
+var app = builder.Build();
+app.MapHealthChecks("/health");
+
+// Minimal API 的复杂参数默认从请求体推断，注入服务必须显式标 FromServices
+app.MapGet("/cache/{key}", async ([FromServices] IDatabase db, string key) =&gt;
+{
+    var value = await db.StringGetAsync(key);
+
+    // 空值返回 204，避免把 Redis 的 null 序列化成 "null" 字符串
+    return value.IsNull ? Results.NoContent() : Results.Text(value.ToString());
+});
+
+app.Run();
+
+// 健康检查只判活，不做业务校验，避免探针本身把 Redis 打满
+public sealed class RedisHealthCheck : IHealthCheck
+{
+    private readonly IConnectionMultiplexer _mux;
+
+    public RedisHealthCheck(IConnectionMultiplexer mux) =&gt; _mux = mux;
+
+    public async Task&lt;HealthCheckResult&gt; CheckHealthAsync(
+        HealthCheckContext context,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            // IsConnected 只覆盖普通通道，订阅通道另看最后一条消息的时间
+            if (!_mux.IsConnected)
+            {
+                return HealthCheckResult.Unhealthy("Redis 未连接");
+            }
+
+            // PING 走普通命令，探针自身的超时由 WaitAsync 控制
+            await _mux.GetDatabase().PingAsync().WaitAsync(cancellationToken);
+            return HealthCheckResult.Healthy();
+        }
+        catch (Exception ex)
+        {
+            // 异常信息带进结果，探针日志里能直接看到原因
+            return HealthCheckResult.Unhealthy(ex.Message, ex);
+        }
+    }
+}
+</code></pre>
+<p><code>IsConnected</code> 只代表普通通道的连通状态，不代表订阅通道健康。业务强依赖订阅时，健康检查要额外看“最后一条消息距今多久”，否则会出现“健康检查全绿、订阅消息早就不来”的情况。<code>AbortOnConnectFail=true</code> 是刻意选择：启动时 Redis 不可用就让进程失败，交给 K8s 的就绪探针重启，比拿到半死对象继续服务要清楚；非关键通道可改成 <code>false</code>，同时订阅 <code>ConnectionFailed</code> / <code>ConnectionRestored</code> 做日志与降级。</p>
+<h2 id="92-订阅与普通命令共存">9.2 订阅与普通命令共存</h2>
+<pre><code class="language-csharp">using System;
+using System.Threading.Tasks;
+using StackExchange.Redis;
+
+using var mux = ConnectionMultiplexer.Connect("127.0.0.1:6379,name=order-svc");
+var db = mux.GetDatabase();
+var subscriber = mux.GetSubscriber();
+
+await subscriber.SubscribeAsync(RedisChannel.Literal("order:paid"), (channel, value) =&gt;
+{
+    // 回调跑在订阅通道的读取路径上，同步回查 Redis 会把 flags=P 这条连接一起堵死
+    // 需要额外 IO 就投递出去，回调本身立即返回
+    _ = Task.Run(async () =&gt;
+    {
+        try
+        {
+            var inner = mux.GetDatabase();
+            await inner.StringSetAsync($"paid:{value}", "1", TimeSpan.FromMinutes(10));
+        }
+        catch (Exception ex)
+        {
+            // 任务异常没人 await，必须在这里记日志，否则这条消息静默丢失
+            Console.Error.WriteLine($"paid 回写失败: {ex.Message}");
+        }
+    });
+});
+
+// 发一条普通命令，确认 flags=N 与 flags=P 两条连接同时在服务端
+await db.StringSetAsync("order:1", "init", TimeSpan.FromMinutes(5));
+
+Console.WriteLine("订阅已建立，按回车退出");
+Console.ReadLine();
+</code></pre>
+<p>回调轻量时，<code>GetDatabase()</code> 走 <code>flags=N</code>、<code>GetSubscriber()</code> 走 <code>flags=P</code> 就够了，不必为订阅再开第二个实例。回调里有三条底线：不同步调用 Redis、不做长耗时 CPU 计算、不 <code>.Result</code> / <code>.Wait()</code>。需要复杂处理就投递到自己的队列或 <code>Task.Run</code>，且必须有人观测任务异常；消息量大时改用 <code>Channel</code> 加单个消费循环，避免每条消息起一个任务。</p>
+<h2 id="93-熔断让上游尽早失败">9.3 熔断：让上游尽早失败</h2>
+<p>包里若已有熔断或连接组相关类型，可以直接用；不同版本导出的类型名与命名空间不一致（待验证，落地前用反射或查包内文档确认）。下面这个实现不依赖额外类型，目标只有一个：Redis 连续失败时，上游不要在等满 <code>AsyncTimeout</code> 之后才发现。</p>
+<pre><code class="language-csharp">using System;
+using System.Threading;
+using System.Threading.Tasks;
+using StackExchange.Redis;
+
+// 独立的异常类型，方便上游把“短路打开”和“Redis 真超时”区分开
+public sealed class RedisCircuitOpenException : Exception
+{
+    public RedisCircuitOpenException() : base("redis circuit is open") { }
+}
+
+public sealed class ShortCircuitRedis
+{
+    // 短路窗口长度：窗口内直接失败，过期后允许少量请求去探测
+    private static readonly long OpenWindowTicks = TimeSpan.FromSeconds(15).Ticks;
+
+    // 连续失败阈值，达到即打开窗口
+    private const int FailureThreshold = 10;
+
+    private readonly IDatabase _db;
+
+    // 连续失败计数，成功后清零
+    private int _consecutiveFailures;
+
+    // 窗口到期时间（DateTime.Ticks），0 表示从未打开
+    private long _openUntilTicks;
+
+    public ShortCircuitRedis(IDatabase db) =&gt; _db = db;
+
+    public async Task&lt;RedisValue&gt; GetAsync(string key)
+    {
+        // 打开期间直接失败，避免上游等满 AsyncTimeout
+        if (DateTime.UtcNow.Ticks &lt; Interlocked.Read(ref _openUntilTicks))
+        {
+            throw new RedisCircuitOpenException();
+        }
+
+        try
+        {
+            var value = await _db.StringGetAsync(key);
+
+            // 成功一次就清零，避免偶发失败累积到阈值
+            Interlocked.Exchange(ref _consecutiveFailures, 0);
+            return value;
+        }
+        catch (Exception ex) when (ex is RedisTimeoutException or RedisConnectionException)
+        {
+            // 超时与断连都算失败，只捕超时会漏掉网络中断这个主要形态
+            if (Interlocked.Increment(ref _consecutiveFailures) &lt; FailureThreshold)
+            {
+                throw;
+            }
+
+            // 只在当前窗口已过期时写入新窗口，避免多线程互相覆盖成更长的窗口
+            long now = DateTime.UtcNow.Ticks;
+            long until = now + OpenWindowTicks;
+            long current = Interlocked.Read(ref _openUntilTicks);
+            if (current &lt;= now)
+            {
+                Interlocked.CompareExchange(ref _openUntilTicks, until, current);
+            }
+
+            throw;
+        }
+    }
+}
+</code></pre>
+<p>短路打开后业务必须有降级路径：读本地缓存、回源数据库、返回默认值。没有降级，短路只是把 <code>RedisTimeoutException</code> 换成另一种异常，用户体感不变。</p>
+<h2 id="94-什么时候单例不够用">9.4 什么时候单例不够用</h2>
+<p>单例是默认答案，三种情况需要隔离：订阅回调本身很重，重逻辑会拖慢这个通道上的所有订阅者，把订阅流量放到独立 Multiplexer 或 3.x 的连接组能力；需要按用途做故障隔离，普通命令、订阅、管理操作混在一起时一条通道出问题会牵连全部（连接组的具体类型名与构造签名待验证）；管理操作与业务操作混用，运维要 <code>AllowAdmin=true</code>，业务必须 <code>false</code>，这两类连接不要共用。</p>
+<p>反过来的清单同样重要，以下场景不要用 SE.Redis 这一套：</p>
+<ul>
+<li><strong>每线程独占连接的遗留同步代码</strong>：某些 ORM 式封装假定“借一条连接用到完”，硬套多路复用会把线程池拖垮，这类系统更适合连接池模型的客户端。</li>
+<li><strong>极简的一次性工具</strong>：只发十条命令就退出，建 Multiplexer 的成本高于收益，直接用 redis-cli。</li>
+<li><strong>重度跨槽批量</strong>：Cluster 下跨槽要自己拆，批量 <code>MGET</code> 涉及多槽时先确认键的分布。</li>
+<li><strong>需要服务端事务的强原子语义</strong>：客户端重试补不了原子性，<code>MULTI</code> 的边界在服务端。</li>
+</ul>
+<h2 id="95-成本压测与告警">9.5 成本、压测与告警</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261202095625050-1284949307.png" alt="" loading="lazy"></p>
+<p>单例且没有重连抖动时，连接数与实例数成正比，与 QPS 关系不大；每请求新建实例、网络抖动引发的重连风暴会短时抬高连接数，排查时先看 <code>ConnectionRestored</code> 的频次。真正随并发线性增长的是未完成请求表与解析成本，把 QPS 翻倍而实例数不变，先涨的是内存与延迟。</p>
+<p>压测至少记录六项：.NET 版本、SE.Redis 版本、超时与 <code>AbortOnConnectFail</code> 设置、是否 <code>FireAndForget</code>、Value 大小、Redis 版本与部署方式。少任何一项，数字都不可比。3.0 重写 IO 内核与解析器后，官方发布说明给出的同机 <code>LRANGE_600</code> 参考数据是 2.13.17 约 7,579 req/s，3.0.0 约 16,408 req/s——这是官方数据，不是本机实测，只适合做版本演进参照。<code>FireAndForget</code> 会把命令写进发送队列后立刻返回，不等待响应也不报告失败，适合日志、计数、可重放的记录，订单、库存、扣款这类写入不要用：超时、断连、主从切换都可能让命令悄悄丢掉，而调用方拿到的仍是成功。</p>
+<p>自建压测的固定条件建议：Redis 8.10.3 同机或同机房、.NET 10、SE.Redis 3.4.35、Value 128B / 1KB / 100KB 三档、并发 50 / 200 / 800、每档 60 秒，分三组对照——单 Multiplexer 全异步、每请求新建 Multiplexer、同步 API。核心看 QPS、P99、超时数、线程池队列长度四个数。</p>
+<p>客户端这边我盯五个数：Multiplexer 是否单例、<code>RedisTimeoutException</code> 按建连 / 同步 / 异步分类计数、未完成请求数与线程池队列长度、<code>ConnectionFailed</code> / <code>ConnectionRestored</code> 次数、短路状态。服务端交叉看：</p>
+<pre><code class="language-redis-cli"># 连上目标实例；有密码时加 -a &lt;password&gt; --no-auth-warning
+redis-cli -h 127.0.0.1 -p 6379
+
+# 连接总数与输入输出缓冲区峰值，判断是否连接泄漏
+INFO clients
+
+# 逐条看 flags/name/resp/idle/obl/oll，定位具体是哪条连接在堆缓冲
+CLIENT LIST
+
+# 最近 10 条慢命令，确认客户端超时是否对应服务端慢命令
+SLOWLOG GET 10
+
+# 各事件的延迟尖峰，用于和客户端超时时间点对齐
+LATENCY LATEST
+</code></pre>
+<p>重点字段：<code>connected_clients</code>、<code>client_recent_max_input_buffer</code>（单位字节）、<code>client_recent_max_output_buffer</code>，以及 <code>CLIENT LIST</code> 里的 <code>flags</code>、<code>name</code>、<code>resp</code>、<code>idle</code>、<code>obl</code>、<code>oll</code>。8.10.3 上三类输出缓冲区限制是 <code>normal 0 0 0</code>、<code>slave 268435456 67108864 60</code>、<code>pubsub 33554432 8388608 60</code>，<code>oll</code> 持续非零意味着客户端消费跟不上，先看是不是回调里做了慢操作。</p>
+<p>经验告警起点（按业务压测再调）：<code>AsyncTimeout</code> 错误率超过 1% 持续 1 分钟；<code>connected_clients</code> 相对基线突增 30% 以上；某个 <code>name=</code> 的连接数超过“实例数 × 节点数 ×（未订阅 1、订阅 2）”的预期值；线程池队列持续堆积；<code>ConnectionRestored</code> 每分钟多次。两侧要交叉验证：客户端说超时、服务端 <code>SLOWLOG</code> 干净且连接数稳定，基本可以判定客户端侧阻塞；服务端 <code>qs</code> 对应的命令耗时高、<code>LATENCY</code> 有尖峰，则问题在服务端或网络。只看一侧，结论很容易跑偏。</p>
+<h1 id="十高频坑点与五道选择题">十、高频坑点与五道选择题</h1>
+<p>下面这张表是线上最常撞的八种情形，最后一列指向解释它们的那一章。</p>
+<h2 id="101-坑点速查">10.1 坑点速查</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261202095632064-1000599068.png" alt="" loading="lazy"></p>
+<p>两个升级相关的坑单独记一笔：RESP3 改变的是返回值包装，<code>JSON.GET</code> 返回对象还是数组由 JSONPath 决定，按 <code>RedisResult.Resp3Type</code> 分支处理，<code>Type</code> 已标记过时；<code>Info("clients").Split('\n')</code> 在 3.x 编译不过，<code>Info()</code> 已返回结构化分组，要文本用 <code>InfoRaw()</code>。</p>
+<h2 id="102-单例还是隔离成组">10.2 单例，还是隔离成组</h2>
+<p>默认就是单例：一个进程一个 Multiplexer，<code>IDatabase</code> 随手取。多一个实例就多一到两条连接、多一套事件循环，出问题时还得对着 <code>name=</code> 分清哪条是谁的。所以加实例之前先问一句，有没有证据说明某类流量真拖累了另一类——比如订阅回调耗时把普通命令的 P99 抬上去，或者管理操作和业务混在一条连接上。有证据就用连接组按用途隔离，多实例是最后手段；“提高并发”不是理由，瓶颈不在连接数上。</p>
+<h2 id="103-abortonconnectfail-用-true-还是-false">10.3 <code>AbortOnConnectFail</code> 用 true 还是 false</h2>
+<p>我倾向保持 <code>true</code>：启动时 Redis 不可用，就让进程起不来，交给探针重启，比拿到一个半死的对象继续对外服务干净。只有 Redis 只是加速项的后台任务才改 <code>false</code>，但那要配着 <code>ConnectionFailed</code> / <code>ConnectionRestored</code> 打日志，否则第一次业务调用会替你承担全部等待，异常点从启动期悄悄挪到请求期。catch 掉建连异常再继续用这个实例，是最不该出现的写法。</p>
+<h2 id="104-同步-api-还能不能用">10.4 同步 API 还能不能用</h2>
+<p>低并发、非请求路径、启动期探测、一次性脚本，同步 API 还能用，前提是 <code>SyncTimeout</code> 已按 P99 设过。Web 请求通道、线程池里的并行任务、订阅回调、任何 QPS 上来的地方都不要用：它并不比异步快，只是把等待从线程池搬到了调用线程。替代方案是 <code>async/await</code> 全通道，过渡期用 <code>SetMinThreads</code> 争取时间，同时给入口加并发限制。</p>
+<h2 id="105-resp3-还是回退-resp2">10.5 RESP3 还是回退 RESP2</h2>
+<p>默认留 RESP3。新代码、能回归 <code>Execute</code> / <code>ScriptEvaluate</code> / 模块命令返回结构的项目，没有理由回退。连接串加 <code>protocol=resp2</code> 只在三种情况下用：升级卡住、老服务端握手异常、Sentinel 兼容性问题。回退会丢掉新类型能力，等于把同一份改造留到下一次，属于争取时间的办法，不是长期方案。</p>
+<h2 id="106-现在就升-3x还是留在-2x">10.6 现在就升 3.x，还是留在 2.x</h2>
+<p>需要熔断与连接组能力、需要更好的 IO 吞吐、服务端已是 7.2+，就该升，成本是一次编译期集中改造加一次返回值回归。代码里大量 <code>Slave*</code> 与 <code>Heartbeat</code>、缺 RESP3 回归环境、关键通道的 <code>Execute</code> 返回值没人维护，可以先留在 2.x。判断依据在清单上：先把 grep 跑一遍，命中数量可控、又有测试环境能回归 <code>JSON.*</code> 与 <code>EVAL</code>，就升；命中面很大又没有回归环境，先补测试，不要赶在一个发版窗口里同时改这两件事。</p>
+<h1 id="十一结论把-multiplexer-用对比把它调快更重要">十一、结论：把 Multiplexer 用对，比把它调快更重要</h1>
+<p>上线前我只检查四样：一个进程一个 Multiplexer 且 <code>ClientName</code> 填了服务名；业务通道里搜不到 <code>.Result</code> / <code>.Wait()</code>；应用连接 <code>AllowAdmin=false</code>；升级清单跑过一轮，<code>Execute</code> 与 <code>JSON.*</code> 的返回值都回归过。容量按“实例数 × 节点数 ×（未订阅 1、订阅 2）”估，<code>FLUSHALL</code> 这类命令永远不在业务进程里出现，管理动作走一条短生命周期的连接。</p>
+<p>反过来，三条别做的事我一般写在 MR 模板里：请求路径里 <code>Connect</code>；把调大 <code>SyncTimeout</code> 或 <code>SetMinThreads</code> 当修复；对订单、库存、扣款用 <code>FireAndForget</code>。理由前面都给过，这里只提醒一句——这三件事的共同点是监控上看不出来。</p>
+<p>线上先看的地方也就两处。客户端看超时分类、<code>WORKER</code> / <code>POOL</code> 字段、pending 数与重连事件；服务端看 <code>INFO clients</code> 与 <code>CLIENT LIST</code> 的 <code>name</code> / <code>lib-name</code> / <code>resp</code> / <code>flags</code> / <code>idle</code> / <code>oll</code>。客户端说超时而服务端 <code>SLOWLOG</code> 干净、连接数稳定，问题就在客户端侧；服务端 <code>qs</code> 对应的命令耗时高、<code>LATENCY</code> 有尖峰，问题在服务端或网络。</p>
+<p>多路复用的收益是连接数、握手、fd 的大幅节省；代价是读管线与事件循环成为共享资源，任何同步阻塞、慢命令、大 Value 都会被全局放大。单例、异步、订阅回调不碰 Redis、升级后重新验证协议与权限，这四件事守住，剩下的参数调整才有意义。</p>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-06 09:18">2026-12-06 09:17</span>&nbsp;
+<a href="https://www.cnblogs.com/hugogoos">IT规划师</a>&nbsp;
+阅读(<span id="post_view_count">45</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23847315);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fhugogoos%2Fp%2F23847315&amp;targetId=23847315&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
