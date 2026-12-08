@@ -1,0 +1,392 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/east4ming/p/23899121" title="发布于 2026-12-07 19:46">
+    
+        <img src="/images/aigc-marker.svg" class="text-front-icon" title="本文内容由AI生成" alt="AIGC标识">
+
+    <span role="heading" aria-level="2">一套 k8s 覆盖多云的参考实现</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                    <div id="cnblogs_post_description" style="display: none">
+        
+        用约 $3.3/月的成本跑通云上控制面 + 多云 worker + Tailscale 全网 +
+  对外发布的可重复参考实现。重点不在买机器，而在设计取舍、两个必须先验证的致命前提，以及这套方案固有的缺陷。
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<h2 id="背景">背景</h2>
+<p>最近在学习了 Cloudflare 的<a href="https://blog.cloudflare.com/choosing-quepaxa/" target="_blank" rel="noopener nofollow">Choosing QuePaxa, an unusual consensus algorithm</a> 文章，另外近期海外黑五 VPS 促销力度挺大，就一直在想这样一个问题：</p>
+<p>我想自己搞个 k8s 发行版（为啥还要用k8s, 因为它是行业标准及声明式），就叫 <strong>kwans</strong> 吧，目标是：省钱（计算和存储资源去各个云上薅羊毛）+省心（Cloudflare 管理资源/网站对外发布）+ tailscale mesh（打通各个云上节点）+1套k8s管理(毕竟多套k8s管理复杂度就上去了，而且多一套k8s就多3台k8s master， 这都是钱啊。控制平面（etcd + apiserver + controller-manager）留在主局域网，worker 通过 tailscale Mesh 的  IP 访问 apiserver。)。</p>
+<p>具体技术栈如下：</p>
+<ul>
+<li>k8s and OS：<a href="https://www.siderolabs.com/talos-linux" target="_blank" rel="noopener nofollow">Talos Linux</a></li>
+<li>cni: cilium</li>
+<li>存储：<a href="https://openebs.io/docs/3.3.x/concepts/localpv" target="_blank" rel="noopener nofollow">openebs localpv</a> （数据留在本地，避免数据跨云导致流量费激增）</li>
+<li>ingress：<a href="https://github.com/STRRL/cloudflare-tunnel-ingress-controller" target="_blank" rel="noopener nofollow">Cloudflare tunnel ingress controller</a>
+<ul>
+<li>每站点一条 cloudflared tunnel，对应 LB 的一个 pool。就近访问。）。</li>
+</ul>
+</li>
+<li>VPN k8s node间互联：tailscale</li>
+</ul>
+<p>这套东西的月费目标是 $33，折人民币 240 左右（当然，如果黑五薅羊毛会更低，低至1/10）。用这点钱跑通一整条链路：云上控制面 + 多云 worker + Tailscale 全网 + 对外发布，并且做成可重复执行的参考实现，不能只当一次性 demo。</p>
+<blockquote>
+<p>📝<strong>声明</strong>: 本文基于 kwans 项目 MVP 方案 v0.1 评审稿，只保留 rev1 的设计历史。这套设计后来被自己推翻过多次，第八节交代。</p>
+</blockquote>
+<h2 id="一适用场景">一、适用场景</h2>
+<p>看看是否契合你的需求：</p>
+<ol>
+<li>K8s：行业标准及声明式，后面即使你或你的小公司发展规模变大了，也不需要折腾一遍如：docker-compose -&gt; k8s 这样更换技术栈。</li>
+<li>省钱：计算和存储资源去各个云上薅羊毛（如：vlutr，heztner，racknerd等）</li>
+<li>省心：Cloudflare 管理资源/网站对外发布，DNS/证书/域名/DDoS/安全/WAF/Bot防护/CDN加速通通它来搞定</li>
+<li>互联：tailscale mesh 打通并直连各个云上节点</li>
+<li>1套k8s管理：毕竟多套k8s管理复杂度就上去了，而且多一套k8s就多3台k8s master， 这都是钱啊。</li>
+</ol>
+<p>对应的用户群体：SRE、云原生架构师、Homelab 玩家。</p>
+<p>不适用的情况也明确：大规模的生产环境、需要跨站块存储复制、k8s worker 间存在大量的数据交互。</p>
+<h2 id="二架构">二、架构</h2>
+<p>架构如下：</p>
+<pre><code class="language-plaintxt">用户 / 浏览器 / API 客户端（公网）
+                              │ HTTPS 443
+                              ▼
+┌─────────────────────────── Cloudflare ───────────────────────────┐
+│  DNS + TLS + WAF                                                  │
+│  site-a.e-whisper.com ──► tunnel A（UUID-a.cfargotunnel.com）        │
+│  site-b.e-whisper.com ──► tunnel B（UUID-b.cfargotunnel.com）        │
+└───────────────┬───────────────────────────────┬──────────────────┘
+                │ outbound-only（无公网入站）    │
+┌───────────────▼─────────────────┐   ┌─────────▼───────────────────┐
+│ 云 A / site-a（100.64.a.x）     │   │ 云 B / site-b（100.64.b.x） │
+│ Talos worker                    │   │ Talos worker                │
+│ cloudflared → demo-a Service    │   │ cloudflared → demo-b Service │
+│ Cilium VXLAN / Pod MTU 1230     │   │ Cilium VXLAN / Pod MTU 1230  │
+│ LocalPV（本地盘 /var/local）    │   │ LocalPV（本地盘 /var/local） │
+└───────────────┬─────────────────┘   └──────────────┬──────────────┘
+                │        Tailscale（WireGuard，100.64/10）           │
+                └───────────────────┬───────────────────────────────┘
+                                    ▼
+                      ┌──────────────────────────────────────┐
+                      │ 云 C / cp-site（新加坡或你指定区域） │
+                      │ Talos CP（100.64.c.x，taint）        │
+                      │ etcd + apiserver + CM + sched        │
+                      │ 无公网入站端口                        │
+                      └──────────────────────────────────────┘
+</code></pre>
+<p>具体的 Node 规划如下：</p>
+<table>
+<thead>
+<tr>
+<th>角色</th>
+<th>数量</th>
+<th>位置要求</th>
+<th>跑业务</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>云上控制面</td>
+<td>1</td>
+<td>独立区域</td>
+<td>否，打 taint</td>
+</tr>
+<tr>
+<td>worker site-a</td>
+<td>1</td>
+<td>厂商 A / 地域 A</td>
+<td>是</td>
+</tr>
+<tr>
+<td>worker site-b</td>
+<td>1</td>
+<td>厂商 B / 地域 B</td>
+<td>是</td>
+</tr>
+</tbody>
+</table>
+<p>3 台机器全部加入同一 tailnet，所有 node 的 InternalIP 都是 tailnet 的 100.x 地址。这一套地址同时满足三件事：kubelet → apiserver、apiserver → kubelet、Cilium 隧道对端。</p>
+<h2 id="三网络cilium-vxlan-over-tailscale">三、网络：Cilium VXLAN over Tailscale</h2>
+<p>关键参数就这几个：</p>
+<pre><code class="language-yaml">cilium:
+  routingMode: tunnel
+  tunnelProtocol: vxlan
+  kubeProxyReplacement: "false"
+  bpf:
+    masquerade: "false"
+  mtu: 1230
+</code></pre>
+<p>MTU 固定 1230 不是随便定的。Tailscale 一层封装，VXLAN 再一层封装，能给的余量就这么点。固定成一个偏小的值，比让内核自己探测要安全，MTU 黑洞这类问题在跨云链路上排查起来非常费劲。</p>
+<blockquote>
+<p>📔<strong>Notes</strong>：</p>
+<p>保留 kube-proxy 是 MVP 阶段的取舍，kube-proxy replacement 放到 rev2 才开，先把链路跑通。</p>
+</blockquote>
+<p>跨 WAN 的容错部分更值得说，把 apiserver &lt;--&gt; kubelet 的心跳容忍调大：</p>
+<pre><code class="language-yaml">nodeStatusUpdateFrequency: 30s
+nodeLeaseDurationSeconds: 120
+node-monitor-grace-period: 2m
+</code></pre>
+<p>目标很明确：60s 的网络抖动不触发 NotReady，超过 3 分钟才判定故障。</p>
+<h2 id="四存储和发布都选最土的那条路">四、存储和发布：都选最土的那条路</h2>
+<p>存储用 OpenEBS LocalPV-HostPath，<code>basePath=/var/local/openebs-hostpath</code>，配 WaitForFirstConsumer，每站点一个 StorageClass，用 allowedTopologies 限定 zone。不做跨站块存储复制，节点挂了，Pod 只能等这个节点回来。</p>
+<p>发布侧：每站点 1 条 cloudflare tunnel + 1 个隧道客户端 Deployment，直连 K8s 的 Service DNS。不装 ingress controller，MVP 阶段多一层组件就多一层要排查的东西，我的取舍是先不装。有更多需求还可以付费上 Cloudflare 的 LB，以实现就近路由，高可用，按区域/延迟分流等高级功能。</p>
+<h2 id="五前提">五、前提</h2>
+<p>方案本身可行，成败取决于两个前提：</p>
+<p><strong>P1：三台云主机之间 Tailscale 能不能直连。</strong> 安全组要开通入站 UDP 41641 以保证 tailscale mesh 直连。DERP 只能做兜底，全程走 DERP 的话延迟和带宽都惨不忍睹啊。</p>
+<p><strong>P2：节点操作系统上 Tailscale 能不能跑内核态。</strong> 要存在 <code>tailscale0</code> 网卡，并且 kubelet 的 node IP 能钉到 <code>100.64.0.0/10</code>。</p>
+<p>两条任意一条不成立，都会导致更多的折腾。但预案即使成立，机器也不要一次性全买，MVP 的第一步不是下单，是 30 分钟预检。顺序也是定死的：先起控制面 → 验证 P1 / P2 → 再开 worker。P1 验证通过之前，worker 的长期资源不买。（省钱，省钱，省钱，一切的出发点都是省钱。）</p>
+<h2 id="六边界即交付">六、边界即交付</h2>
+<p>既然是MVP，是参考实现，最重要的当然是界定好边界，边界外的事情暂时不做：</p>
+<ol>
+<li>3 节点 HA 控制面</li>
+<li>ingress controller</li>
+<li>Cilium multi-pool</li>
+<li>TopoLVM</li>
+<li>GitOps 持续部署（ArgoCD / Flux）</li>
+<li>监控日志备份自动化</li>
+</ol>
+<p>配套 11 条验收标准，全部写进 <code>scripts/verify.sh</code>，做成标准化的可执行检查。另外加一条补充验收：<code>make destroy</code> 之后无残留计费。确保可以快速搭建，也可以快速销毁。</p>
+<p>阶段划分：P0 预检（0.5h）→ P1 骨架 → P2 控制面 → P3 worker + 跨站网络（gate）→ P4 存储 → P5 发布 → P6 交付。最终总计折腾了一整个周末。P3 是唯一的 gate，通不过的话其实这套方案基本就算失败了。</p>
+<p>风险表 R1 到 R10 覆盖了 UDP 被限、userspace fallback、VXLAN MTU 黑洞、边缘负载均衡行为不确定、控制面云账号单点、本地盘无 HA、新账号风控、版本兼容、单 connector 单点、范围膨胀等。</p>
+<h2 id="七方案固有的缺陷">七、方案固有的缺陷</h2>
+<p>👎 下面这些是设计里带的，不是实现没做好：</p>
+<ul>
+<li>云账号单点。控制面所在账号出问题，控制面直接失联。</li>
+<li>本地盘无 HA。节点挂了 Pod 只能等，前面说过。</li>
+<li>Cloudflare tunnel 单点。每个站点一个隧道客户端，它挂了那个站点就没了。</li>
+<li>Tailscale 成了全局依赖。tailnet 挂了，节点身份、apiserver endpoint、跨站 Pod 网络一起挂。</li>
+<li>跨 WAN 延迟真实存在。60s 抖动不触发 NotReady 是目标，不是保证。</li>
+</ul>
+<h2 id="八落地">八、落地</h2>
+<p>rev1 已落地，落地过程中完美符合预期：</p>
+<ol>
+<li>预检：P1/P2 两个前提；CF token 权限；云账号（这里使用vultr和heztner）可用性；三家云之间实测可以 tailnet 直连</li>
+<li>骨架：设计 repo 结构、编写 Terraform（2 家云）代码、Talos 配置模板、编写 <code>make</code> 脚本、密钥 gitignore</li>
+<li>worker + 跨站网络：2 台 worker 加入、打标签、Cilium 安装、MTU 校验通过</li>
+<li>存储：OpenEBS localPV + 每站点 SC + demo PVC验证通过</li>
+<li>应用发布：建 2 条 tunnel、部署cloudflared、DNS/hostname、demo 应用验证通过</li>
+<li>交付：<code>verify.sh</code>、runbook、etcd 快照、抖动/重启演练、销毁流程 补全细节</li>
+</ol>
+<h3 id="81-机器">8.1 机器</h3>
+<p>最终 3 台机器实际如下：</p>
+<table>
+<thead>
+<tr>
+<th>角色</th>
+<th>最低</th>
+<th>建议（默认组合）</th>
+<th>备注</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>云 C / CP</td>
+<td>2C/4G/40G SSD</td>
+<td>Hetzner CX22，Singapore</td>
+<td>独立区域；etcd 对磁盘延迟敏感，用本地 SSD；taint 不跑业务</td>
+</tr>
+<tr>
+<td>site-a worker</td>
+<td>2C/2G/40G</td>
+<td>Vultr Cloud Compute，Tokyo</td>
+<td>第二家云；亚洲入口；</td>
+</tr>
+<tr>
+<td>site-b worker</td>
+<td>2C/4G/40G</td>
+<td>Hetzner CX22，Nuremberg/Falkenstein</td>
+<td>欧洲入口；与 CP 不同区域</td>
+</tr>
+</tbody>
+</table>
+<h3 id="82-账号与凭据">8.2 账号与凭据</h3>
+<table>
+<thead>
+<tr>
+<th>资源</th>
+<th>需要什么</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Cloudflare</td>
+<td>API token：Zone Read、DNS Edit、Cloudflare Tunnel Edit、Load Balancing（Pools/Load Balancers）Edit；account ID</td>
+<td>建 tunnel、DNS、LB</td>
+</tr>
+<tr>
+<td>Tailscale</td>
+<td>3 个 <code>tag:kwans</code> auth key（预授权、90 天）</td>
+<td>3 台节点入网</td>
+</tr>
+<tr>
+<td>Hetzner</td>
+<td>Project API token（Read &amp; Write）</td>
+<td>云 C（CP）+ site-b</td>
+</tr>
+<tr>
+<td>Vultr</td>
+<td>Personal Access Token（开启 API）</td>
+<td>site-a</td>
+</tr>
+<tr>
+<td>本机工具</td>
+<td>已有 terraform/kubectl/helm/jq/yq/cf；需装 talosctl、cloudflared</td>
+<td>引导与验收</td>
+</tr>
+</tbody>
+</table>
+<h3 id="83-预算">8.3 预算</h3>
+<table>
+<thead>
+<tr>
+<th>项</th>
+<th>选择</th>
+<th>月费</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>云 C / CP</td>
+<td>Hetzner CX22 Singapore（含 IPv4）</td>
+<td>≈ €4.3（约 $5）</td>
+</tr>
+<tr>
+<td>site-a</td>
+<td>Vultr 2C/2G Tokyo</td>
+<td>≈ $18</td>
+</tr>
+<tr>
+<td>site-b</td>
+<td>Hetzner CX22 Nuremberg（含 IPv4）</td>
+<td>≈ €4.3（约 $5）</td>
+</tr>
+<tr>
+<td>Cloudflare LB</td>
+<td>基础 $5 + 超出 50 万请求后每 50 万 $0.50</td>
+<td>≈ $5</td>
+</tr>
+<tr>
+<td>Cloudflare / Tailscale</td>
+<td>Free / 已有</td>
+<td>$0</td>
+</tr>
+<tr>
+<td>域名</td>
+<td><code>e-whisper.com</code> 已有</td>
+<td>续费自理</td>
+</tr>
+<tr>
+<td><strong>合计</strong></td>
+<td></td>
+<td><strong>≈ $33/月（约 ¥240）</strong></td>
+</tr>
+</tbody>
+</table>
+<p>实际Cloudflare LB没用到（MVP没必要），所有云资源验证通过我就销毁了，没花多少钱。</p>
+<h3 id="84-组件">8.4 组件</h3>
+<p>用到了这些组件：</p>
+<ul>
+<li>Talos：v1.14.x（这里用 Talos 主要是想省去管理 OS Node 的成本 -- 用 k8s 完全可以不用再单独维护管理 OS Node 的）</li>
+<li>Kubernetes：Talos 1.14 捆绑版本（约 1.37）</li>
+<li>Cilium：1.20.x（Helm pin）</li>
+<li>OpenEBS：4.6.x（localpv-provisioner pin）</li>
+<li>cloudflared：最新 stable，pin digest</li>
+</ul>
+<h3 id="85-同-namespace-就近调度模板">8.5 同 namespace 就近调度模板</h3>
+<p>同 namespace 下的应用，通过 k8s 拓扑实现分布在同一个区域/站点，降低延迟。</p>
+<p>示例如下：</p>
+<pre><code class="language-yaml">spec:
+  template:
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app: my-app }
+      affinity:
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: { app.kubernetes.io/part-of: my-stack }
+</code></pre>
+<h3 id="86-k8s-node-talos-配置草图">8.6 k8s node Talos 配置草图</h3>
+<p>CP（省略无关字段）：</p>
+<pre><code class="language-yaml">apiVersion: v1alpha1
+kind: KubeNodeConfig
+nodeIP:
+  validSubnets: [100.64.0.0/10]
+labels:
+  topology.kubernetes.io/region: sg
+  topology.kubernetes.io/zone: cp
+  kwans.io/cloud: hetzner
+---
+apiVersion: v1alpha1
+kind: ExtensionServiceConfig
+name: tailscale
+environment:
+  - TS_AUTHKEY=&lt;...&gt;
+  - TS_HOSTNAME=kwans-cp
+  - TS_STATE_DIR=/var/lib/tailscale
+  - TS_USERSPACE=false          # 必须有 tailscale0（P2 的验证点）
+  - TS_EXTRA_ARGS=--accept-dns=false --advertise-tags=tag:kwans
+---
+cluster:
+  controlPlane:
+    endpoint: https://cp.e-whisper.com:6443
+  apiServer:
+    certSANs: [cp.e-whisper.com]
+machine:
+  install:
+    extensions:
+      - image: ghcr.io/siderolabs/tailscale:&lt;pin&gt;
+</code></pre>
+<p>worker 只有三处区别：<code>zone=site-a/b</code>、<code>TS_HOSTNAME=kwans-site-a/b</code>、<code>kwans.io/cloud</code>；</p>
+<h3 id="87-后续版本迭代">8.7 后续版本迭代</h3>
+<p>rev2 改了网络和 API 入口：Cilium native routing + kube-proxy replacement、k8s API 直接走控制面的 tailnet IP、隧道与 DNS 全交给 Terraform 管理。</p>
+<p>rev3 已部署，节点侧的操作系统与发行版也做了替换，多云链路端到端跑通。</p>
+<p>这里要特别强调下，为啥要换操作系统与发行版？</p>
+<p>我其实非常喜欢 Talos 的设计，但无奈😮‍💨在很多小云供应商压根不提供上传自定义 OS 镜像的选项...🤣</p>
+<p>MVP 前我压根没想到卡点会在这里。</p>
+<p>本文重点介绍 rev1 的架构设计，后续会再介绍 rev2, rev3, rev4... 重点介绍 rev3, 后续版本会彻底将 Talos 替换为： Ubuntu LTS OS + RKE2 k8s 发行版</p>
+<h2 id="总结">总结</h2>
+<p>上一章已经做了详细的总结了。这里再扯一些有的没的：</p>
+<ol>
+<li>目标 $33/月，3 台机器，1 个云上控制面 + 2 个站点 worker。</li>
+<li>节点身份全走 tailnet，一套 100.x 地址同时解决 kubelet、apiserver 和 Cilium 隧道对端。</li>
+<li>两个前提先验证，30 分钟预检优先于任何采购。</li>
+<li>定好做什么，不做什么，以及验证清单，紧盯核心需求。</li>
+<li>缺陷和价格是一体的，大规模/大公司就别真用它上生产啊。</li>
+</ol>
+<p>🎉🎉🎉</p>
+<p>以上。</p>
+<h2 id="️参考文档">📚️参考文档</h2>
+<ul>
+<li><a href="https://github.com/east4ming/kwans" target="_blank" rel="noopener nofollow">kwans: Multi-site Talos/Kubernetes MVP over Tailscale: Cilium, OpenEBS LocalPV, Cloudflare Tunnel per site</a></li>
+</ul>
+<blockquote>
+<p>⚠️注意：<br>
+repo 目前还是private, 感兴趣请回复，我移除机密信息后开源。</p>
+</blockquote>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-07 19:47">2026-12-07 19:46</span>&nbsp;
+<a href="https://www.cnblogs.com/east4ming">东风微鸣</a>&nbsp;
+阅读(<span id="post_view_count">61</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23899121);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Feast4ming%2Fp%2F23899121&amp;targetId=23899121&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
