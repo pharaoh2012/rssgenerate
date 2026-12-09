@@ -1,0 +1,189 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/fits/p/23917457" title="发布于 2026-12-09 13:52">
+    
+
+    <span role="heading" aria-level="2">.NET 10 插件热插拔踩坑实录：如何用 AssemblyLoadContext 做到不停机替换、不锁 DLL 且不内存泄漏</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                <div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>在 .NET 里写一个“能动态加载 DLL 的 Demo”只需要 20 行代码；但要把它做成<strong>生产可用、能在线上传/启停/不停机替换业务插件</strong>的运行时，你会连续撞上 5 堵硬墙：</p>
+<ol>
+<li><strong>Windows 锁文件</strong>：DLL 一加载，磁盘文件就被锁死，想覆盖升级新版本直接 <code>IOException</code>；</li>
+<li><strong>类型身份分裂</strong>：同一个 <code>IModule</code> / <code>BaseEntity</code> 接口被宿主和插件各加载一遍，运行时抛出最让人崩溃的 <code>InvalidCastException: Cannot cast PluginA to PluginA</code>；</li>
+<li><strong>热重载把线上打挂</strong>：新插件配置写错了或者缺依赖，直接把整个进程的 DI 容器和路由表搞崩；</li>
+<li><strong>在途请求被强杀</strong>：旧插件还没处理完正在跑的 HTTP 请求或后台任务，就被强行卸载导致 <code>ObjectDisposedException</code>；</li>
+<li><strong>ALC 死活卸载不掉（内存泄漏）</strong>：随便一个静态字典缓存了插件里的 <code>Type</code>，整个 <code>AssemblyLoadContext</code> 就永远滞留在内存里。</li>
+</ol>
+<p>我们在构建企业插件化底座（<code>.NET 10</code>）时，把这 5 个问题逐个按工程标准解了一遍。下面直接贴真实代码拆解核心实现。</p>
+<hr>
+<h3 id="坑-1--坑-2不锁磁盘文件--避免类型身份分裂">坑 1 &amp; 坑 2：不锁磁盘文件 + 避免类型身份分裂</h3>
+<p>核心是自定义一个可回收的 <code>CollectibleAssemblyLoadContext : AssemblyLoadContext(isCollectible: true)</code>：</p>
+<ul>
+<li><strong>解决类型分裂</strong>：契约与底座程序集在 <code>Load(AssemblyName)</code> 里显式返回 <code>null</code>，强制交回 <code>AssemblyLoadContext.Default</code> 加载，保证宿主和所有插件拿到的是同一份 <code>Type</code> 身份；</li>
+<li><strong>解决文件锁死</strong>：插件私有依赖全部通过 <code>File.OpenRead</code> + <code>LoadFromStream(stream)</code> 从内存流加载，磁盘上的 DLL 随时可以覆盖、备份或回滚。</li>
+</ul>
+<p>真实源码（<code>CollectibleAssemblyLoadContext.cs</code>）：</p>
+<pre><code class="language-csharp">public class CollectibleAssemblyLoadContext : AssemblyLoadContext
+{
+    private readonly AssemblyDependencyResolver _resolver;
+    private readonly string _pluginDirectory;
+
+    public CollectibleAssemblyLoadContext(string pluginPath) : base(isCollectible: true)
+    {
+        _resolver = new AssemblyDependencyResolver(pluginPath);
+        _pluginDirectory = Path.GetDirectoryName(Path.GetFullPath(pluginPath))!;
+    }
+
+    protected override Assembly? Load(AssemblyName assemblyName)
+    {
+        if (IsHostSharedAssembly(assemblyName.Name))
+        {
+            // 返回 null → 由 AssemblyLoadContext.Default 加载，保证跨插件类型身份一致
+            return null;
+        }
+
+        string? assemblyPath = _resolver.ResolveAssemblyToPath(assemblyName);
+        if (assemblyPath != null &amp;&amp; File.Exists(assemblyPath))
+        {
+            return LoadDependency(assemblyPath);
+        }
+
+        var localPath = Path.Combine(_pluginDirectory, assemblyName.Name + ".dll");
+        return File.Exists(localPath) ? LoadDependency(localPath) : null;
+    }
+
+    private Assembly LoadDependency(string path)
+    {
+        using var stream = File.OpenRead(path);
+        return LoadFromStream(stream);
+    }
+
+    internal static bool IsHostSharedAssembly(string? name)
+    {
+        if (string.IsNullOrEmpty(name)) return false;
+
+        return name == "ACLPlugins.Shared.Contracts" ||
+               name == "ACLPlugins.Core" ||
+               name == "ACLPlugins.Abstractions" ||
+               name == "ACLPlugins.Data" ||
+               name == "ACLPlugins.Content" ||
+               name == "ACLPlugins.UI.Web" ||
+               name == "ACLPlugins.Notifications.Abstractions" ||
+               name == "ACLPlugins.Workflows.Abstractions" ||
+               name == "ACLPlugins.Redis.Abstractions" ||
+               name == "StackExchange.Redis" ||
+               name.StartsWith("Microsoft.FluentUI.AspNetCore.Components", StringComparison.Ordinal);
+    }
+}
+</code></pre>
+<p><strong>工程避坑提醒</strong>：共享名单宁可小而明确，绝不能把业务插件自己的程序集放进去；并且插件之间零直接 <code>.csproj</code> 引用，跨模块协作统一走契约接口或数据/事件总线。</p>
+<hr>
+<h3 id="坑-3热重载失败不能把线上打挂不可变代际切换模型">坑 3：热重载失败不能把线上打挂——不可变“代际切换”模型</h3>
+<p>很多人做热加载喜欢往同一个 <code>IServiceCollection</code> 或路由表里“增删改”，一旦新插件在注册服务、校验数据源或建表阶段抛异常，整个应用就处于半损坏状态。</p>
+<p>我们的做法是把“当前运行的全部插件 + DI 容器 + 路由表 + 元数据视图”封装成一个<strong>不可变快照 <code>ShellContext</code></strong>，每次热重载走严格的四阶段流水线：</p>
+<pre><code class="language-text">Build（离线构建新代容器、建表、校验路由与数据源）
+  ↓ 全部成功才进入下一步；任何异常直接丢弃新代，线上无感知继续跑旧代
+Commit（原子替换 ActiveShell 指针 + 更新指纹）
+  ↓
+Warm（预热新代缓存、拉起新代后台服务）
+  ↓
+Retire（优雅排空旧代在途请求、停止旧代后台服务、释放旧 ALC）
+</code></pre>
+<p>真实切换骨架（<code>ShellHost.cs</code>）：</p>
+<pre><code class="language-csharp">public class ShellHost : IShellHost, IShellSwitchLog
+{
+    private ShellContext _activeShell = null!;
+    private readonly SemaphoreSlim _switchGate = new(1, 1);
+    private int _generation;
+    private string _activeFingerprint = string.Empty;
+
+    // 业务请求侧无锁读取当前活跃代
+    public ShellContext ActiveShell =&gt; Volatile.Read(ref _activeShell);
+
+    private async Task&lt;bool&gt; SwitchGenerationAsync(string trigger, bool onlyIfFilesChanged)
+    {
+        await _switchGate.WaitAsync();
+        try
+        {
+            var oldShell = ActiveShell;
+
+            // 防抖：磁盘 DLL 指纹未变时不白建一代
+            var fingerprint = _builder.ComputePluginFingerprint();
+            if (onlyIfFilesChanged &amp;&amp; oldShell != null &amp;&amp;
+                string.Equals(fingerprint, _activeFingerprint, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            var generation = ++_generation;
+            ShellContext newShell;
+            try
+            {
+                // 1. Build：在隔离容器中完整构建、建表、校验路由与数据源绑定
+                newShell = await _builder.BuildAsync(generation, isFirstShell: oldShell == null);
+            }
+            catch (Exception ex)
+            {
+                // 构建失败直接记录日志并保留 oldShell，线上零中断
+                _logger.LogError(ex, "[插件第 {Generation} 次加载] 失败，继续使用第 {Previous} 次加载的插件",
+                    generation, oldShell?.Generation);
+                return false;
+            }
+
+            // 2. Commit → 3. Warm → 4. Retire（原子发布新代并后台排空旧代）
+            ...
+        }
+        finally
+        {
+            _switchGate.Release();
+        }
+    }
+}
+</code></pre>
+<p>这个设计带来的最大好处是<strong>故障隔离 + 零停机</strong>：哪怕上传了一个有 Bug 的插件包，校验阶段直接拦住，线上依然稳稳跑在第 <code>N-1</code> 代；文件监听器触发的重载也会先比对磁盘 DLL 指纹，避免重复切代。</p>
+<hr>
+<h3 id="坑-4在途请求排空graceful-drain">坑 4：在途请求排空（Graceful Drain）</h3>
+<p>当 <code>ActiveShell</code> 指针切到第 <code>N</code> 代后，第 <code>N-1</code> 代上可能还有正在执行的导出接口或审批保存请求。</p>
+<p>做法很直接：</p>
+<ul>
+<li>每个请求进入 <code>PluginRoutingMiddleware</code> 时，从当前 <code>ActiveShell</code> 租借一个引用计数（进入前 <code>+1</code>，<code>finally</code> 中 <code>-1</code>）；</li>
+<li><code>Retire</code> 阶段不再接受新请求，等待旧代引用计数归零（带 <code>ShellDrainTimeoutSeconds</code> 超时上限，默认 30 秒），再停止旧代 <code>IHostedService</code> 并 <code>DisposeAsync()</code> 旧代 <code>IServiceProvider</code> + 卸载旧的 <code>CollectibleAssemblyLoadContext</code>。</li>
+</ul>
+<hr>
+<h3 id="坑-5防-alc-内存泄漏统一的缓存复位契约">坑 5：防 ALC 内存泄漏——统一的缓存复位契约</h3>
+<p><code>AssemblyLoadContext.Unload()</code> 只是“标记可回收”，只要宿主层有任意一个 <code>static ConcurrentDictionary&lt;Type, ...&gt;</code> 捏着旧插件里的 <code>Type</code>、<code>MethodInfo</code> 或委托引用，GC 就永远收不掉旧代。</p>
+<p>我们在底层抽象了一个极轻量的复位接口 <code>PluginTypeCaches.IResettable</code>：</p>
+<ul>
+<li>宿主中所有涉及插件反射缓存的注册表（如实体元数据、<code>.po</code> 多语言词库 <code>PoCatalogRegistry</code>、数据源注册表等）在构造时统一向 <code>PluginTypeCaches</code> 注册；</li>
+<li>切代时统一触发 <code>Reset()</code>，清空对旧插件程序集类型的强引用，再用 <code>WeakReference</code> 配合测试工程（<code>ACLPlugins.PluginLoad.Tests</code>）持续守住共享程序集与加载边界。</li>
+</ul>
+<hr>
+<h3 id="小结与完整源码">小结与完整源码</h3>
+<p>这套基于 <code>.NET 10</code> 的热插拔运行时已经完整沉淀并按 <strong>MIT 协议开源</strong> 在 <strong>ACLPlugins</strong> 中（除此之外，仓库里还包含 <code>partial</code> 实体 Source Generator、自动建库建表、零前端代码 CRUD、Blazor/Vue/React 混用以及 <code>.po</code> 多语言体系，默认 SQLite 两条命令即可跑起来）：</p>
+<ul>
+<li><strong>GitHub</strong>：<a href="https://github.com/ACLCore/ACL" target="_blank" rel="noopener nofollow">https://github.com/ACLCore/ACL</a></li>
+<li><strong>Gitee（国内镜像）</strong>：<a href="https://gitee.com/ACLCore/acl" target="_blank" rel="noopener nofollow">https://gitee.com/ACLCore/acl</a></li>
+</ul>
+<p>如果你也在 .NET 里做插件化或模块化架构，欢迎去翻翻 <code>src/Framework/ACLPlugins.Runtime</code> 的源码，有任何更好的 ALC 卸载或热更新思路欢迎在评论区或 GitHub Discussions 一起交流！</p>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-09 13:53">2026-12-09 13:52</span>&nbsp;
+<a href="https://www.cnblogs.com/fits">hyihao</a>&nbsp;
+阅读(<span id="post_view_count">305</span>)&nbsp;
+评论(<span id="post_comment_count">2</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23917457);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Ffits%2Fp%2F23917457&amp;targetId=23917457&amp;targetType=0" target="_blank">举报</a>
+</div>
+        

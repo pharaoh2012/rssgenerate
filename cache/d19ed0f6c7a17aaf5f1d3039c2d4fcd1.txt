@@ -1,0 +1,123 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/snidget/p/23913367" title="发布于 2026-12-09 09:41">
+    
+
+    <span role="heading" aria-level="2">135-缓存命中率99%，数据库为什么还会崩？</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                    <div id="cnblogs_post_description" style="display: none">
+        
+        135-缓存命中率99%，数据库为什么还会崩？
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<h1 id="01现场99的命中率1的请求压垮了库">01、现场：99%的命中率，1%的请求压垮了库</h1>
+<p>假设一个企业数字人平台：角色配置、知识库元数据、租户开关都是高频读、低频写。</p>
+<p>白天读QPS假设为20000，缓存命中率99%，回源约200QPS，数据库很轻松。</p>
+<p>问题出在“那1%”不是均匀分布的。Redis抖动、批量Key过期、热点角色被更新，都会让1%瞬间变成100%。</p>
+<p>命中率是平均值，崩溃看的是峰值。这是本文要回答的第一个问题。</p>
+<hr>
+<h1 id="02拆题三个问题一条主线">02、拆题：三个问题，一条主线</h1>
+<p>问题一：命中率高为什么不等于高可用？Redis故障时数据库能接多少请求？</p>
+<p>问题二：雪崩、击穿、不一致分别怎么发生，为什么不能只靠一个TTL？</p>
+<p>问题三：如何从数据库安全容量反推限流、合并、随机TTL、多级缓存与降级？</p>
+<p>主线是逆向思维：先问“最坏情况数据库会收到多少请求”，再决定缓存怎么用。</p>
+<p>芒格说的安全边际，在这里就是回源预算必须小于数据库安全容量。</p>
+<hr>
+<h1 id="03原理命中率是结果回源量才是输入">03、原理：命中率是结果，回源量才是输入</h1>
+<p>Cache Aside的读路径是：先读缓存，未命中再查库并回填；写路径是更新库后删除缓存。</p>
+<p>命中率只描述“多少请求没到库”，不描述“到库的请求有多集中、多重、多慢”。</p>
+<p>回源QPS约等于总QPS乘以未命中率，再乘以重试放大系数。</p>
+<p>数据库的真实压力还要乘上单次查询耗时：连接被占用的时间越长，连接池越先耗尽。</p>
+<p><img src="https://public.joysky.cloud/oss-upload/jssz/f31f0770-e622-4aa2-86d7-eed5c8a8e67a/diagram.png" alt="部署边界图" loading="lazy"></p>
+<p>上图是假设的部署边界：应用经Redis读缓存，未命中才落到MySQL；旁路要有回源限流。</p>
+<hr>
+<h1 id="04取舍三种失效一个ttl治不了">04、取舍：三种失效，一个TTL治不了</h1>
+<p>缓存雪崩：大量Key在同一时刻过期，或Redis整体不可用，回源从涓流变成洪峰。</p>
+<p>热点Key击穿：单个超热角色配置过期，成千请求同时查同一个Key，全部穿透。</p>
+<p>缓存不一致：更新库成功、删缓存失败，或删除后旧值被并发读回填，读到旧配置。</p>
+<p>一个统一TTL只能控制“什么时候过期”，控制不了“多少请求同时过期”。</p>
+<p>所以TTL要加随机抖动，热点Key要加逻辑过期或互斥重建，写路径要处理竞态。</p>
+<hr>
+<h1 id="05架构从数据库安全容量反推">05、架构：从数据库安全容量反推</h1>
+<p>先做容量预算。假设单条配置查询耗时5ms，连接池上限100，则理论上限约20000QPS。</p>
+<p>但这是满打满算，没有余量。按安全边际取30%，数据库安全容量约6000QPS。</p>
+<p>正常回源200QPS，余量充足；Redis全挂时若20000QPS直冲数据库，是安全容量的3倍多。</p>
+<p>结论：必须把回源限制在预算内，超出部分走降级，而不是让数据库硬扛。</p>
+<p>回源预算建议取安全容量的50%到70%，剩余留给写请求、定时任务和重试。</p>
+<hr>
+<h1 id="06实战五层保护与最小代码">06、实战：五层保护与最小代码</h1>
+<p>第一层，回源限流：用信号量或令牌桶限制并发回源数，超限直接返回降级值或稍后重试。</p>
+<p>第二层，请求合并：同一Key的并发未命中只放一个请求查库，其余等待结果。</p>
+<p>第三层，随机TTL：基础TTL加随机偏移，打散批量过期；热点Key用逻辑过期异步刷新。</p>
+<p>第四层，多级缓存：本地缓存挡一层，Redis再挡一层，减少跨网络回源。</p>
+<p>第五层，业务降级：角色配置允许短暂陈旧，权限数据必须回源严格校验。</p>
+<pre><code class="language-java">// 用途：回源限流 + 同Key请求合并的最小示意
+public RoleConfig get(String roleId) {
+    RoleConfig c = localCache.get(roleId);
+    if (c != null) return c;
+    c = redis.get(roleId);
+    if (c != null) { localCache.put(roleId, c); return c; }
+    if (!dbPermits.tryAcquire()) {
+        return RoleConfig.staleOrDefault(roleId); // 降级
+    }
+    try {
+        return loadLocks.computeIfAbsent(roleId, k -&gt; new Object())
+            .toString() == null ? null : loadFromDbOnce(roleId);
+    } finally {
+        dbPermits.release();
+    }
+}
+</code></pre>
+<p>上面只是示意，真实实现要用按Key加锁或单飞模式，避免锁对象泄漏。</p>
+<p>写路径的竞态：更新库后删缓存，若删除失败，旧值会留到TTL到期。</p>
+<p>可选补偿：删除失败进重试队列，或用binlog订阅异步失效，或延迟双删。</p>
+<p>权限类数据不建议只靠缓存，读时校验版本号或直接查库，宁可慢也不可错。</p>
+<p><img src="https://public.joysky.cloud/oss-upload/jssz/ec677d29-028b-41d6-b124-b96ea097dedd/diagram.png" alt="跨角色泳道图" loading="lazy"></p>
+<p>泳道图展示请求在本地缓存、Redis、限流器、数据库之间的流转与降级分支。</p>
+<hr>
+<h1 id="07复盘三类故障演练怎么验收">07、复盘：三类故障演练怎么验收</h1>
+<p>演练一，Redis不可用：直接摘掉Redis，观察回源QPS是否被限流器压住，数据库连接池是否稳定。</p>
+<p>验收标准：数据库QPS不超过安全容量，接口错误率可控，核心读接口返回降级值而非超时。</p>
+<p>演练二，批量Key过期：构造同一时刻大量Key过期，看随机TTL是否打散，请求合并是否生效。</p>
+<p>演练三，更新并发：一边高频更新角色配置，一边高频读，检查是否读到旧值及持续时间。</p>
+<p><img src="https://public.joysky.cloud/oss-upload/jssz/7711f38d-5e36-48ba-9e99-a44f75948039/diagram.png" alt="工具调用时序图" loading="lazy"></p>
+<p>时序图对比正常读、缓存失效回源与降级返回三条路径的请求响应顺序。</p>
+<hr>
+<h1 id="08洞见命中率是仪表盘不是安全带">08、洞见：命中率是仪表盘，不是安全带</h1>
+<p>缓存优化的收益是线性的，缓存失效的风险是非线性的：99%到0%可能只差一次重启。</p>
+<p>所以工程判断的顺序应是：先定数据库安全容量，再定回源预算，最后才谈命中率目标。</p>
+<p>Redis官方文档在客户端缓存与过期策略章节说明了失效与逐出的行为边界，值得对照阅读。</p>
+<p>MySQL官方手册的连接管理与优化章节，可用于核算连接池与查询耗时的实际上限。</p>
+<p>Spring Data Redis参考文档的连接与序列化章节，能帮助排查反序列化失败导致的批量回源。</p>
+<p>这些资料只提供机制说明，具体容量数字必须用自己环境的压测得出。</p>
+<hr>
+<h1 id="09小结三问三答">09、小结：三问三答</h1>
+<p>问一：命中率高不等于高可用，因为故障时回源量可能远超数据库安全容量。</p>
+<p>问二：雪崩、击穿、不一致成因不同，一个TTL管不住并发与竞态，需要组合手段。</p>
+<p>问三：从安全容量反推回源预算，用限流、合并、随机TTL、多级缓存和降级兜底，再用演练验收。</p>
+<p>不承诺绝对一致，也不承诺无限抗压；能说清“最坏情况谁先倒下”，才算设计完成。</p>
+
+
+</div>
+<div id="MySignature" role="contentinfo">
+    no pays,no gains!
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-09 09:41">2026-12-09 09:41</span>&nbsp;
+<a href="https://www.cnblogs.com/snidget">李福春</a>&nbsp;
+阅读(<span id="post_view_count">114</span>)&nbsp;
+评论(<span id="post_comment_count">1</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23913367);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fsnidget%2Fp%2F23913367&amp;targetId=23913367&amp;targetType=0" target="_blank">举报</a>
+</div>
+        

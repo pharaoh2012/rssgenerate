@@ -1,0 +1,630 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/ucfar/p/23916734" title="发布于 2026-12-09 12:36">
+    
+
+    <span role="heading" aria-level="2">UCalendar 截图工具的完整实现</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                <div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<h1 id="ucalendar-截图工具的完整实现">UCalendar 截图工具的完整实现</h1>
+<p>这个功能我砍过一次。</p>
+<p>2026 年 11 月 17 日，我在计划文档里写下「暂缓，不排期，默认不做」。理由很实际：Windows 自带截图，Snipaste、ShareX 已经够成熟，截图是通用能力，不是日历应用该背的维护成本。那时我给自己留的退路是：真要做，也只做三五个高频工具。</p>
+<p>十二天后，11 月 29 日，我又把文档翻出来，把状态改成「开发中」。不是市场变了，是我自己每天在用 UCalendar 的时候，总要为一件小事切出去：截一段日程发给别人，把待办钉在桌面上，把网页里的一段话变成便签。一次两次不算什么，一天十几次就是摩擦。截图不是产品的中心，但它卡在中心功能的路上。</p>
+<p>真正开始写，才发现「抓一张图，画几个框」只是表面。复用 overlay 会先闪出上一轮的选区；125% 缩放下坐标会偏；WebView2 的内容用 <code>PrintWindow</code> 抓出来是黑块；工具条在窄屏上会盖住选区；OCR 插件找不到时不能崩；钉图关掉窗口以后还得能恢复。这些问题没有一个能在设计稿里看出来。</p>
+<p><img src="https://img2024.cnblogs.com/blog/32765/202612/32765-20261209123217596-766106507.gif" alt="01-overlay" loading="lazy"></p>
+<p><em>演示环境使用 mock 数据，交互和渲染仍是 UCalendar 的真实前端。抓屏、UIA、长截图滚动这些系统行为按源码和实机验证记录描述。</em></p>
+<p>涉及的主要源码：</p>
+<pre><code class="language-text">src-tauri/src/screenshot/
+  mod.rs       全局状态、命令入口、启动/取消
+  capture.rs   屏幕与窗口捕获、物理像素坐标
+  overlay.rs   overlay 窗口与防闪显示握手
+  element.rs   UI Automation 元素命中
+  scroll.rs    滚动长截图、HUD、拼接
+  pins.rs      钉图数据、窗口、图层、拼贴
+  ocr/mod.rs   微信 OCR 接入
+  qr.rs        二维码识别
+  dib.rs       RGBA 与 CF_DIB
+
+UCalendar.Web/src/
+  screenshot/ShotOverlay.tsx  截图交互与导出
+  screenshot/PinWindow.tsx    钉图窗口
+  screenshot/PinsPage.tsx     钉图管理
+  screenshot/ScrollHud.tsx    长图 HUD
+  lib/shotGeometry.ts         坐标、裁剪、吸附
+  lib/shotRender.ts           标注渲染
+  lib/shotToolbar.ts          工具与样式限制
+</code></pre>
+<h2 id="一一次截图实际发生了什么">一、一次截图实际发生了什么</h2>
+<p>普通截图大致经过这些步骤：</p>
+<pre><code class="language-text">全局热键 / 面板按钮
+        |
+        v
+start_capture_from_ui
+  收起主面板，等待 160ms
+        |
+        v
+xcap 抓当前显示器（物理像素 RGBA）
+        |
+        v
+保存 FRAME + MONITOR，创建/复用 overlay
+        |
+        v
+窗口保持隐藏 -&gt; 前端 shot_frame -&gt; 画到底图 Canvas
+        |
+        v
+前端 shot_overlay_ready -&gt; 后端显示窗口
+        |
+        v
+拖选区 / 选窗口 / 选元素 / 标注
+        |
+        +--&gt; 复制：RGBA -&gt; CF_DIB -&gt; 剪贴板
+        +--&gt; 保存：Canvas -&gt; PNG -&gt; 原子写文件
+        +--&gt; 钉图：Canvas -&gt; PNG + 位置元数据 -&gt; pins.json
+        +--&gt; 长图：隐藏 overlay -&gt; 滚动抓帧 -&gt; 拼接 -&gt; 新钉图
+        +--&gt; 识别：选区 PNG -&gt; 微信 OCR / rxing QR
+</code></pre>
+<p>分工很明确：Rust 负责 Windows 原生能力、抓屏、文件、剪贴板、长图和钉图；React 负责选区、标注和交互。截图不经过 WebView 的 DOM 截图，因为桌面窗口、透明窗口、浏览器合成层都不是 DOM 能可靠覆盖的对象。</p>
+<p>这张图看起来是线性的，实际每一步都有边界。下面按调用顺序拆。</p>
+<h2 id="二启动先收起自己再抓屏">二、启动：先收起自己，再抓屏</h2>
+<p>入口有两个：默认热键 <code>Ctrl+Alt+S</code>，以及主面板上的截图按钮。两者最终都会走 <code>screenshot::start_capture_from_ui()</code>。</p>
+<pre><code class="language-rust">if overlay::is_visible(app) {
+    start_capture(app);
+    return;
+}
+if !begin_capture() {
+    return;
+}
+let panel = app.get_webview_window("main");
+let was_visible = panel.as_ref().is_some_and(|p| p.is_visible().unwrap_or(false));
+if let Some(panel) = panel.as_ref() {
+    crate::hide_window(panel);
+}
+std::thread::spawn(move || {
+    std::thread::sleep(Duration::from_millis(160));
+    capture_and_show(&amp;app, was_visible);
+});
+</code></pre>
+<p>这里有两个容易漏掉的决定。</p>
+<p>第一，如果 overlay 已经打开，再次触发热键等于取消当前截图，而不是叠加一层新窗口。</p>
+<p>第二，主面板如果原本可见，会先隐藏，再等 160ms。这个等待不是玄学：窗口隐藏到 DWM 真正更新屏幕之间有一个很短的窗口期，立刻抓屏可能把刚消失的面板残影带进去。截图结束后只在 <code>was_visible</code> 为真时恢复面板，避免用户原本没开面板，截完却弹出来。</p>
+<p>后端还有一层防重入状态：<code>CAPTURE_STARTED</code> 记录本次截图开始时间。正常结束由 <code>CaptureGuard</code> 清掉；如果前端崩溃、IPC 丢失，导致会话一直没有结束，30 秒后下一次启动会判定旧会话过期并自动重置。这样不会因为一次异常永久锁死截图功能。</p>
+<h2 id="三抓屏与坐标系统">三、抓屏与坐标系统</h2>
+<h3 id="31-抓的是鼠标所在显示器">3.1 抓的是鼠标所在显示器</h3>
+<p><code>capture::under_cursor()</code> 先用 <code>GetCursorPos()</code> 拿到鼠标位置，再用 <code>xcap::Monitor::from_point()</code> 找到对应显示器，最后 <code>monitor.capture_image()</code> 得到 RGBA 图像。</p>
+<p>抓取结果里除了像素，还有显示器原点和缩放比例：</p>
+<pre><code class="language-rust">pub struct Frame {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f32,
+    pub rgba: Vec&lt;u8&gt;,
+}
+</code></pre>
+<p><code>width/height</code> 是物理像素。<code>scale</code> 优先来自项目自己的 <code>screen::monitor_at()</code>，失败才回退 <code>xcap</code> 的 <code>scale_factor()</code>。这个细节直接决定 125%/150% 缩放下选区会不会偏。只截鼠标所在显示器，跨屏拼接从一开始就不在范围里。</p>
+<h3 id="32-overlay-也按物理像素摆">3.2 overlay 也按物理像素摆</h3>
+<p>创建 overlay 后，<code>overlay::show()</code> 没有用 Tauri/tao 的 <code>set_position</code> / <code>set_size</code> 直接摆窗口，而是调用 Win32 <code>SetWindowPos()</code>：</p>
+<pre><code class="language-rust">SetWindowPos(
+    hwnd,
+    None,
+    x,
+    y,
+    width as i32,
+    height as i32,
+    SWP_NOACTIVATE | SWP_NOZORDER,
+)
+</code></pre>
+<p>原因是 tao 的位置和尺寸 API 会再按窗口缩放系数换算。后端手里已经是物理像素，如果经过一次逻辑换算，125%/150% 下窗口就会偏移或缩水。截图 overlay 必须和屏幕像素一一对应，不能再引入第二次缩放。</p>
+<h3 id="33-三套坐标边界处只换算一次">3.3 三套坐标，边界处只换算一次</h3>
+<p>项目里实际同时存在三套坐标：</p>
+<table>
+<thead>
+<tr>
+<th>坐标</th>
+<th>使用者</th>
+<th>单位</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>物理屏幕/帧坐标</td>
+<td>Rust 抓屏、窗口枚举、UIA</td>
+<td>设备像素</td>
+</tr>
+<tr>
+<td>CSS/overlay 坐标</td>
+<td>React 选区、鼠标事件、标注</td>
+<td>CSS 像素</td>
+</tr>
+<tr>
+<td>钉图窗口坐标</td>
+<td><code>pins.json</code>、Tauri 窗口几何</td>
+<td>逻辑像素</td>
+</tr>
+</tbody>
+</table>
+<p>前端拿到帧后，底图 Canvas 使用物理尺寸；选区仍按 CSS 尺寸交互。两者只在必要时换算：</p>
+<ul>
+<li>选区裁剪：<code>cropRect()</code> 用 <code>Canvas 物理宽高 / overlay CSS 宽高</code> 换算。</li>
+<li>窗口列表：后端返回相对显示器的物理坐标，前端除以 <code>scale</code> 后用于绘制悬停框。</li>
+<li>UIA 元素：后端返回物理屏幕坐标，前端同样除以 <code>scale</code>，再夹在 overlay 可视区内。</li>
+<li>钉图位置：前端用 <code>window.screenX + selection.x</code> 得到逻辑坐标，后端负责工作区夹取和微调。</li>
+</ul>
+<p>这套边界规则比「所有东西都用 CSS 像素」麻烦，但能保证高 DPI、多显示器、负坐标副屏都不会在某一条路径上突然漂移。坐标系统一旦在中间层被多次乘除，最后就会变成「看起来只差几像素，但怎么调都对不上」的问题。</p>
+<h3 id="34-窗口列表为什么包含自己">3.4 窗口列表为什么包含自己</h3>
+<p><code>capture::list_windows()</code> 先用 xcap 枚举外部窗口，再补上本进程的可见窗口，最后按 Win32 Z 序合并，只排除截图 overlay。</p>
+<p>这不是多余。UCalendar 自己就有桌面组件、便签、贴图等独立窗口。如果按「排除当前进程」处理，用户永远无法用窗口模式截取自己的桌面组件；但如果不排除 overlay，overlay 自己又会挡住所有窗口。因此正确口径是：排除 overlay，保留本进程其他窗口。</p>
+<p>窗口矩形会先裁到当前显示器范围内，再做一次 Z 序排序，最多返回 80 个。前端负责悬停高亮和点击选窗。</p>
+<h3 id="35-窗口截图与回退">3.5 窗口截图与回退</h3>
+<p>用户选中窗口后，前端发 <code>shot_window_pick</code>。后端优先调用 <code>capture::capture_window()</code> 抓窗口自身，而不是永远从整屏里裁一块。这样被遮挡的窗口也可能拿到干净内容，窗口只有一部分在屏幕上时也能处理。</p>
+<p>窗口捕获会：</p>
+<ul>
+<li>找到对应 <code>xcap::Window</code>；</li>
+<li>拒绝最小化窗口；</li>
+<li>把窗口矩形裁到当前显示器；</li>
+<li>按窗口图像与窗口尺寸的比例裁出目标区域；</li>
+<li>把窗口图像限制在 1 亿像素以内；</li>
+<li>返回以显示器为基准的新 <code>Frame</code>。</li>
+</ul>
+<p>如果窗口捕获失败，或选区尺寸异常，前端会回退到最初那张整屏底图，直接用窗口矩形裁剪。失败不是死路，最差也能得到用户实际看到的屏幕内容。</p>
+<h2 id="四overlay-防闪窗口先隐藏画面先画好">四、Overlay 防闪：窗口先隐藏，画面先画好</h2>
+<p>截图工具最典型的坏体验是：热键按下后先闪一下上一次的选区或一张空窗口，然后才出现当前屏幕。</p>
+<p>UCalendar 的 overlay 是复用的，所以这个风险更明显。这个问题确实出现过，根因不是动画不够快，而是显示顺序错了：窗口已经显示，但前端还没把新帧画上去，DWM 先把上一轮内容呈现了出来。</p>
+<p>解决办法是把「摆窗口」「加载帧」「显示窗口」拆成三段。</p>
+<h3 id="41-show-只摆位不立即显示">4.1 show 只摆位，不立即显示</h3>
+<p><code>overlay::show()</code> 的顺序是：</p>
+<ol>
+<li>确保 overlay 窗口存在；</li>
+<li>用 <code>SetWindowPos()</code> 按物理像素摆到当前显示器；</li>
+<li>让 WebView2 controller 可见，但窗口本体仍然隐藏；</li>
+<li>设置 <code>REVEAL_PENDING</code>；</li>
+<li>给前端发 <code>shot_ready</code>；</li>
+<li>800ms 后如果前端还没 ack，兜底显示，避免永久不出窗。</li>
+</ol>
+<p>窗口隐藏期间，WebView2 仍可以加载和绘制。这样 DWM 不会先露出旧内容。</p>
+<h3 id="42-前端画完再-ack">4.2 前端画完再 ack</h3>
+<p>前端收到 <code>shot_ready</code> 才去调用 <code>shot_frame</code>。帧可能比事件稍晚准备好，所以遇到「未就绪」会重试，最多 20 次，每次间隔 50ms。</p>
+<p>拿到二进制帧后：</p>
+<pre><code class="language-ts">const frame = parseShotFrame(buffer);
+canvas.width = frame.width;
+canvas.height = frame.height;
+const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+ctx.putImageData(new ImageData(frame.rgba, frame.width, frame.height), 0, 0);
+</code></pre>
+<p>绘制完成后用双 <code>requestAnimationFrame</code> 再调用 <code>shot_overlay_ready</code>。双 rAF 是为了等新帧真正提交合成；同时再挂一个 150ms 定时器兜底，避免窗口隐藏或被节流时 rAF 不执行。<code>acked</code> 标志保证只 ack 一次。</p>
+<p>后端收到 ack 后才 <code>show()</code> 窗口、置顶并聚焦。</p>
+<h3 id="43-关闭时清理前端状态">4.3 关闭时清理前端状态</h3>
+<p><code>overlay::hide()</code> 除了隐藏窗口，还会给 overlay 自己发 <code>shot_reset</code>。前端收到后清掉选区、标注、工具状态、OCR 面板和底图引用。下一次截图是全新一帧，不会继承上一次残留。</p>
+<p>没有这层清理，复用窗口就会把上一次的选区、标注和识别结果一起带进下一轮。</p>
+<h2 id="五选区吸附与元素识别">五、选区、吸附与元素识别</h2>
+<h3 id="51-从拖拽到编辑">5.1 从拖拽到编辑</h3>
+<p>选区阶段由一层全屏 Canvas 画遮罩：整屏填 <code>rgba(0,0,0,0.45)</code>，再把选区区域 <code>clearRect</code> 出来。用户看到的是「选区外变暗，选区内保持原屏幕」。</p>
+<p>选区达到 2×2 CSS 像素后进入编辑态。进入编辑时会以物理帧为源，裁出选区对应的 Canvas，作为标注底图；编辑 Canvas 的尺寸是物理像素，绘制时按 <code>factor = canvas.width / selection.w</code> 缩放，这样标注仍可用 CSS 坐标描述。</p>
+<h3 id="52-吸附不是简单夹边">5.2 吸附不是简单夹边</h3>
+<p><code>shotGeometry.ts</code> 构造的吸附目标是：</p>
+<ul>
+<li>屏幕四边；</li>
+<li>所有当前可见窗口的四条边。</li>
+</ul>
+<p>阈值固定为 6 CSS 像素。吸附不是一个笼统的「靠近就吸」，而是分三种动作：</p>
+<ul>
+<li>初次拖选：<code>snapPoint()</code> 对起点和当前点分别吸附；</li>
+<li>移动整个选区：<code>snapMove()</code> 检查左右边和上下边，任意一边靠近目标就整体平移，尺寸不变；</li>
+<li>缩放选区：<code>snapResize()</code> 只吸附正在拖动的那条边，避免拖动右边时左边也跟着跳。</li>
+</ul>
+<p>这个区分很重要。统一用「矩形四边一起吸」会导致移动选区时尺寸被悄悄改掉，用户很难发现截图已经不再是原来的像素尺寸。</p>
+<h3 id="53-精确尺寸">5.3 精确尺寸</h3>
+<p>点选区上的尺寸标签可以输入宽高。输入的是物理像素，应用时先按当前缩放系数换算回 CSS 选区，再通过 <code>fitRect()</code> 保持目标尺寸并夹回屏幕。输入值限制在 1–20000 像素，最终仍保证选区至少 8 CSS 像素。</p>
+<p>如果在编辑态改尺寸，前端会按新旧选区比例调用 <code>scaleAnnotation()</code> 变换已有标注。这样用户放大选区时，标注不会留在原位置、也不会保持错误的相对大小。</p>
+<h3 id="54-元素识别">5.4 元素识别</h3>
+<p>自动元素识别走 <code>shot_element_at</code>：</p>
+<ol>
+<li><code>element.rs</code> 先用 <code>EnumWindows</code> 找到鼠标下最上层可见窗口；</li>
+<li>用 <code>CUIAutomation.ElementFromHandle()</code> 取窗口根元素；</li>
+<li>在 <code>TreeScope_Subtree</code> 中遍历最多 4000 个元素；</li>
+<li>选择包含鼠标点、面积至少为 16 的最小普通控件；</li>
+<li>普通控件找不到时，文本控件作为回退；</li>
+<li>取 <code>CurrentBoundingRectangle()</code> 作为结果；</li>
+<li>UIA 完全没有结果时回退整个窗口矩形。</li>
+</ol>
+<p>结果按物理屏幕坐标返回，前端除以 <code>scale</code>，再夹到 overlay 内。小于 4×4 CSS 像素的结果会被前端忽略，避免命中不可见的分隔线或空元素。</p>
+<p>元素识别有两种用法：</p>
+<ul>
+<li>拖选阶段右键：直接选中鼠标下元素并进入编辑；</li>
+<li>编辑阶段使用矩形、椭圆、高亮、橡皮擦、马赛克、模糊或荧光工具时右键：把元素区域直接变成对应标注。</li>
+</ul>
+<p>这比「先截图再手动框按钮」省一步，尤其适合截设置页、工具栏和网页控件。</p>
+<h2 id="六13-种标注工具与一次工具条返工">六、13 种标注工具与一次工具条返工</h2>
+<p>计划里最早写的是 10 项核心工具。真做起来，后来又补了橡皮擦和荧光，加上选择工具，最终变成 13 种：</p>
+<table>
+<thead>
+<tr>
+<th>工具</th>
+<th>快捷键</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>选择</td>
+<td>V</td>
+<td>选中、移动、缩放已有标注</td>
+</tr>
+<tr>
+<td>矩形</td>
+<td>R</td>
+<td>可圆角、描边、阴影</td>
+</tr>
+<tr>
+<td>椭圆</td>
+<td>E</td>
+<td>矩形工具的另一形状</td>
+</tr>
+<tr>
+<td>箭头</td>
+<td>A</td>
+<td>可开关箭头头部</td>
+</tr>
+<tr>
+<td>画笔</td>
+<td>P</td>
+<td>可平滑</td>
+</tr>
+<tr>
+<td>文字</td>
+<td>T</td>
+<td>字号、字体、颜色、粗体、斜体、描边</td>
+</tr>
+<tr>
+<td>序号</td>
+<td>N</td>
+<td>自动编号，样式跟随形状设置</td>
+</tr>
+<tr>
+<td>高亮</td>
+<td>H</td>
+<td>半透明带</td>
+</tr>
+<tr>
+<td>橡皮擦</td>
+<td>X</td>
+<td>擦除已提交标注</td>
+</tr>
+<tr>
+<td>马赛克</td>
+<td>M</td>
+<td>像素化区域</td>
+</tr>
+<tr>
+<td>模糊</td>
+<td>B</td>
+<td>Canvas 滤镜模糊</td>
+</tr>
+<tr>
+<td>荧光</td>
+<td>G</td>
+<td>选区内发光边框/光晕</td>
+</tr>
+<tr>
+<td>放大镜</td>
+<td>L</td>
+<td>圆形放大，倍率 1.5/2/3/4</td>
+</tr>
+</tbody>
+</table>
+<p>工具条是第二个返工点。最初的版本把所有东西平铺在一起：11 个工具用纯文字按钮，13 个动作按钮同排，高度按 104px 写死。窗口一窄，换行后的工具条会盖住选区；文字工具展开字号、字体以后，实际高度又超过 104px，定位跟着失效。</p>
+<p>后来改成两行：</p>
+<ul>
+<li>工具行：图标按钮、颜色、最近颜色、线宽、撤销/重做、取色；</li>
+<li>动作行：当前工具自己的属性（字号、字体、马赛克强度、荧光参数等），右侧放取消、重选、长截图、钉图、保存、复制。</li>
+</ul>
+<p>工具条尺寸不再写死，改为 DOM 实测。内容变化、窗口缩放、文字选项展开时重新定位；宽度限制为 <code>calc(100vw - 16px)</code>，窄屏允许换行，但必须留在视口内。</p>
+<p><img src="https://img2024.cnblogs.com/blog/32765/202612/32765-20261209123244317-1996124692.png" alt="02-overlay-result" loading="lazy"></p>
+<p>样式也不是散的。<code>shotToolbar.ts</code> 定义默认值和上下限：</p>
+<pre><code class="language-text">线宽       1..12
+字号       12..72
+效果强度   1..100
+荧光透明度 10..90
+荧光模糊   0..60
+标注透明度 10..100
+描边       0..12
+</code></pre>
+<p>样式保存在 <code>localStorage['ucalendar_shot_style']</code>，最近颜色最多 6 个。换工具时颜色、线宽等保持在同一个样式面板里，不需要每次重设。选中已有标注时，修改样式会回写到选中对象。</p>
+<h3 id="61-渲染层">6.1 渲染层</h3>
+<p><code>shotRender.ts</code> 的 <code>renderAnnotations()</code> 接收标注数组、源 Canvas 和缩放系数，按顺序绘制到编辑 Canvas。几个实现细节：</p>
+<ul>
+<li>普通形状应用颜色、线宽、虚线、透明度、阴影和描边。</li>
+<li>高亮的实际 alpha 是 <code>0.35 * opacity</code>，不是直接拿颜色透明度当最终值。</li>
+<li>马赛克先把区域缩到临时小画布，再放大回目标尺寸，得到块状像素感；不是逐像素随机噪声。</li>
+<li>模糊使用 <code>ctx.filter = blur(...)</code>，半径来自样式。</li>
+<li>橡皮擦使用 <code>destination-out</code> 合成，擦除已提交到编辑 Canvas 的内容。</li>
+<li>荧光区域单独绘制边框和光晕，避免影响内部截图内容。</li>
+<li>序号按现有标注顺序编号，箭头/矩形等形状设置可以复用到序号外框。</li>
+</ul>
+<p>编辑 Canvas 在每次标注变化时重绘，而不是在原 Canvas 上持续叠加。这样撤销、移动、改颜色和选中高亮都能得到一致结果。</p>
+<h3 id="62-选区与标注的状态">6.2 选区与标注的状态</h3>
+<p>标注历史用 <code>past</code> / <code>future</code> 两组数组保存，撤销/重做本质是快照切换。选中标注后可以移动、缩放、删除，也可以进入文字编辑。选中状态会绘制额外控制点，但不会写入最终导出图。</p>
+<p>这部分没有把每个标注做成独立 DOM。全部在 Canvas 上完成，避免几十个绝对定位节点在大屏幕上拖慢 pointermove。</p>
+<h2 id="七导出复制保存钉图">七、导出：复制、保存、钉图</h2>
+<p>所有导出都从 <code>composeSelection()</code> 开始：先裁出底图，再新建一层同尺寸 Canvas，按缩放系数渲染标注，最后把标注层画回底图。</p>
+<h3 id="71-复制">7.1 复制</h3>
+<p>前端取合成结果的 <code>ImageData</code>，自己拼一个 8 字节头：</p>
+<pre><code class="language-text">uint32 width | uint32 height | RGBA 数据
+</code></pre>
+<p>通过原始二进制 IPC 发给 <code>shot_copy</code>。后端校验长度严格等于 <code>8 + width * height * 4</code>，再转成 Windows <code>CF_DIB</code>：</p>
+<ul>
+<li>40 字节 <code>BITMAPINFOHEADER</code>；</li>
+<li>32bpp；</li>
+<li><code>BI_RGB</code>；</li>
+<li>自底向上写入；</li>
+<li>拒绝超过 256MB 的 DIB、128MB 的 PNG、32767 单边和 1 亿像素。</li>
+</ul>
+<p>复制成功后关闭 overlay，不经过临时文件，也不依赖浏览器剪贴板 API。</p>
+<h3 id="72-保存">7.2 保存</h3>
+<p>前端 <code>canvas.toBlob('image/png')</code> 生成 PNG，原始字节发给 <code>shot_save</code>。后端先用 PNG IHDR 校验文件头和宽高，再打开原生保存对话框。</p>
+<p>原生保存框是阻塞调用，不能放在主线程，否则整个窗口会无响应。实现里把对话框和写文件都放进 <code>spawn_blocking</code>，默认文件名是：</p>
+<pre><code class="language-text">截图-YYYYMMDD-HHMMSS.png
+</code></pre>
+<p>文件走 <code>write_atomic_bytes()</code>。用户取消保存时返回 <code>None</code>，前端只提示「已取消保存」，不关闭窗口；成功才关闭。</p>
+<h3 id="73-钉图">7.3 钉图</h3>
+<p>钉图同样发送 PNG，但多一个 <code>x-shot-meta</code> 请求头，内容是 JSON：</p>
+<pre><code class="language-json">{
+  "x": 1200,
+  "y": 640,
+  "w": 420,
+  "h": 280,
+  "scale": 1.25,
+  "title": "窗口标题"
+}
+</code></pre>
+<p><code>shot_pin_create</code> 校验 PNG 后交给 <code>pins::create_from_png()</code>，由后端决定文件路径、显示尺寸和落点，再把新 Pin 写入 <code>pins.json</code>。前端拿到结果后关闭 overlay。</p>
+<p>钉图位置有特意处理：默认不会和原选区完全重合，而是向右下偏移 20 逻辑像素；靠近工作区边缘时反向回退；连续创建时按 24 像素级联，并检测重叠，避免多张贴图精确叠在一起。</p>
+<h2 id="八滚动长截图">八、滚动长截图</h2>
+<p>长截图是截图模块里最接近系统工具的一段。它不是简单重复抓屏，而是要在真实窗口里滚轮、抓帧、判断拼接结果，并处理焦点和硬件合成。</p>
+<p>最初还想过另一条路：用 <code>SetWindowRgn</code> 在 overlay 上挖一个洞，让用户自己滚动，再从洞里抓帧。这个方案听起来轻，实际会把交互、帧同步和边界处理全压到用户身上，遇到弹窗、失焦、窗口移动就不可控。最后改成自动滚动：工具负责滚、抓、拼，用户只负责确认区域。</p>
+<h3 id="81-启动">8.1 启动</h3>
+<p><code>ShotOverlay</code> 只把选区（CSS 坐标）发给 <code>shot_scroll_start</code>。后端：</p>
+<ol>
+<li>检查是否已有长图任务；</li>
+<li>把 CSS 选区换算成物理坐标，夹到当前显示器；</li>
+<li>选区宽或高小于 16 物理像素直接报「长截图选区太小」；</li>
+<li>隐藏 overlay，等 80ms；</li>
+<li>把光标移到选区中心；</li>
+<li>用 <code>WindowFromPoint()</code> 找光标下目标窗口；</li>
+<li>拒绝 UCalendar 自己的窗口；</li>
+<li>把选区裁剪到实际目标窗口内；</li>
+<li>启动 HUD 和后台线程。</li>
+</ol>
+<p><code>window_under()</code> 会取 <code>GetAncestor(hit, GA_ROOT)</code>，因为 <code>WindowFromPoint</code> 经常返回子控件；滚动需要的是顶层窗口矩形，而实际接收滚轮的是 <code>hit</code> 子窗。</p>
+<h3 id="82-hud-不抢焦点不入镜">8.2 HUD 不抢焦点、不入镜</h3>
+<p>长图 HUD 是独立的 <code>shot-scroll-hud</code> 透明窗：</p>
+<ul>
+<li>320×110 DIP，按显示器缩放；</li>
+<li>无边框、透明、不可缩放、始终置顶；</li>
+<li><code>WS_EX_NOACTIVATE</code> + <code>WS_EX_TOOLWINDOW</code>，不抢焦点；</li>
+<li>默认在显示器右上角，如果挡住选区就翻到左下角；</li>
+<li>设置 <code>WDA_EXCLUDEFROMCAPTURE</code>，避免 HUD 自己被拼接进长图；该 API 在 Win10 2004+ 才有效，失败静默。</li>
+</ul>
+<p>HUD 前端显示帧数、进度条、已记录高度和「停止并完成」。<code>shot_scroll_started</code> 先给出 60 帧上限，之后每次 <code>shot_scroll_progress</code> 更新。点击停止发 <code>shot_scroll_cancel</code>，后台只是把 <code>STOP</code> 置真，循环在下一次检查点退出并正常 finalize 已抓到的帧。</p>
+<p><img src="https://img2024.cnblogs.com/blog/32765/202612/32765-20261209123304728-875011381.png" alt="05-longshot" loading="lazy"></p>
+<h3 id="83-激活目标与处理焦点">8.3 激活目标与处理焦点</h3>
+<p>普通窗口：</p>
+<pre><code class="language-text">SetForegroundWindow(target)
+等待 120ms
+确认目标在前台
+移动光标到选区中心
+如果是 WebView2/Chromium 子窗：
+  AttachThreadInput + SetFocus 到实际 hit 子窗
+Ctrl+Home 回到顶部
+等待 320ms
+</code></pre>
+<p>确认前台失败会直接报：</p>
+<pre><code class="language-text">无法激活目标窗口，请先点击目标窗口再重试
+</code></pre>
+<p>这不是多余的防御。后台抓屏 + <code>SendInput</code> 滚轮如果发给了错误窗口，后面的帧就是错的。流程里还会在每一轮检查目标窗口是否仍在前台、窗口矩形是否变化；窗口被移动、缩放或失焦，长图直接结束并返回已有结果。</p>
+<p><code>focus_child()</code> 解决的是 WebView2 的一个典型问题：顶层窗口已经激活，但实际滚动区域在一个独立进程的子窗里，焦点留在浏览器壳层，<code>Ctrl+Home</code> 和滚轮都滚不动页面。它用 <code>AttachThreadInput</code> 临时附加输入线程，再 <code>SetFocus(hwnd)</code>。</p>
+<h3 id="84-抓帧为什么不用-printwindow">8.4 抓帧为什么不用 PrintWindow</h3>
+<p>长截图抓帧走：</p>
+<pre><code class="language-rust">monitor.capture_region(relative_x, relative_y, crop.w, crop.h)
+</code></pre>
+<p>而不是 <code>PrintWindow</code>。原因是 WebView2/Chromium 的内容经常是 DirectComposition 表面，<code>PrintWindow</code> 只能得到空壳或黑块。按屏幕区域抓帧虽然要求目标窗口可见，但至少能稳定拿到用户实际看到的像素。</p>
+<p>每帧抓取前会把绝对坐标换算成当前显示器内的相对坐标。目标窗口跨屏时，选区会被裁到窗口内，避免把另一块屏幕的桌面内容拼进去。</p>
+<h3 id="85-滚动稳定与拼接">8.5 滚动、稳定与拼接</h3>
+<p>循环顺序是：</p>
+<pre><code class="language-text">检查停止/上限
+检查前台和窗口矩形
+滚动
+等 240ms
+抓帧
+送入 Stitcher
+发出进度
+根据拼接分支判断是否到底
+</code></pre>
+<p>普通窗口发送 3 个滚轮单位；隐私速览自己的浏览器窗不做跨进程输入，而是调用页面脚本 <code>browser::scroll_by(crop.h * 0.5)</code>。滚动距离必须小于拼接库的 <code>max_motion_ratio</code>，否则会被判为「没有移动」，整张长图可能只剩首屏。</p>
+<p>拼接使用仓库内 vendored 的 <code>snow-stitch-images</code>，开启 <code>record_decisions</code>。判断结果不是只看「图像一样」：</p>
+<ul>
+<li><code>Append</code> / <code>Prepend</code> 认为有新内容，清零 stale 计数；</li>
+<li><code>NoMovement</code> / <code>Skip</code> / <code>Contained</code> 累加 stale；</li>
+<li>连续 3 次没有新内容，判定到页面底部；</li>
+<li>每次成功追加后 stale 计数归零。</li>
+</ul>
+<p>停止条件：</p>
+<pre><code class="language-text">60 帧
+30 秒
+高度 &gt;= 20000px
+总像素 &gt;= 6000 万
+连续 3 次无新内容
+</code></pre>
+<p>任何一条到达都会结束循环。0 帧时返回 <code>shot_scroll_cancelled</code>；已经抓到至少 2 帧但后续抓帧/拼接失败，会先保留已有结果再报错，不会把用户滚了几十屏的内容全丢掉。</p>
+<h3 id="86-完成">8.6 完成</h3>
+<p><code>finalize()</code> 调 <code>Stitcher::finish()</code>，校验尺寸，把结果编码成 PNG，然后：</p>
+<ol>
+<li><code>pins::create_from_png(..., {"scroll": true, "source": "scroll"})</code> 创建一张 <code>scroll</code> 类型钉图；</li>
+<li>把 RGBA 转成 DIB 复制到剪贴板；</li>
+<li>发 <code>shot_scroll_done</code>，带 <code>frames</code>、<code>height</code> 和新钉图对象。</li>
+</ol>
+<p>长图结束 900ms 后隐藏 HUD，释放 <code>RUNNING</code> 并结束本次 capture。</p>
+<h3 id="87-隐私速览的网页长图">8.7 隐私速览的网页长图</h3>
+<p>浏览器页不是从 overlay 选区启动，而是右键菜单直接调用 <code>scroll::start_browser()</code>。它用浏览器窗句柄和前端上报的 <code>content_bounds()</code>（物理像素）+ <code>ClientToScreen()</code> 构造选区，再把目标设成浏览器窗口。</p>
+<p>网页滚动走 <code>browser::scroll_top</code> / <code>browser::scroll_by</code>，避免对 WebView2 子窗做跨进程焦点操作。之后仍复用同一套 HUD、抓屏、拼接和钉图逻辑。</p>
+<h2 id="九ocr-与二维码">九、OCR 与二维码</h2>
+<h3 id="91-ocr-用本机微信能力不捆绑二进制">9.1 OCR 用本机微信能力，不捆绑二进制</h3>
+<p>OCR 后端在 <code>screenshot/ocr/mod.rs</code>，走 <code>wechat-ocr-core</code>，实际调用本机微信 4.x 的 <code>wxocr.dll</code>。</p>
+<p>启动时会寻找可用运行时：</p>
+<ul>
+<li>微信目录下 <code>mmmojo_64.dll</code>；</li>
+<li>同目录存在 <code>Weixin.exe</code> / <code>WeChat.exe</code>；</li>
+<li>支持多个版本目录，按数字版本排序取最高。</li>
+</ul>
+<p>找不到时不会崩溃，而是返回可操作的中文错误。用户可以通过 <code>shot_ocr_pick_dir</code> 选择微信目录，配置写到 <code>&lt;数据目录&gt;/wechat-ocr.json</code>。这里刻意不下载、不分发二进制；插件缺失时提示用户去微信图片右键「提取文字」。</p>
+<p>识别请求的限制：</p>
+<pre><code class="language-text">PNG 最大 32MB
+连接超时 15 秒
+识别超时 30 秒
+引擎空闲 5 分钟后释放
+</code></pre>
+<p>前端把选区 PNG 通过原始 IPC 发来，后端先校验 PNG，再写到临时文件，交给 OCR 引擎。临时文件用 <code>Drop</code> 删除。识别在 <code>spawn_blocking</code> 中执行，不占用异步 runtime。</p>
+<p>OCR 结果包含纯文本、逐行文本和每行矩形、置信度，以及识别尺寸和耗时。前端只接受最后一次请求的结果：每次识别递增 <code>ocrSeqRef</code>，旧请求即使晚返回也会被丢弃。否则用户先点 OCR，又改选区再点一次，第一个慢请求可能覆盖第二个结果。</p>
+<p><img src="https://img2024.cnblogs.com/blog/32765/202612/32765-20261209123354086-728480988.png" alt="03-ocr" loading="lazy"></p>
+<h3 id="92-二维码">9.2 二维码</h3>
+<pre><code class="language-rust">DecodeHints {
+    TryHarder: Some(true),
+    PossibleFormats: Some(HashSet::from([BarcodeFormat::QR_CODE])),
+    ..Default::default()
+}
+</code></pre>
+<p>支持一张图里多个二维码，按顺序取文本并用换行拼接，返回 <code>count</code>。输入上限 32MB。当前只识别 QR Code，不处理一维条码；<code>TryHarder</code> 对点阵、带 logo、屏幕拍摄的二维码更宽容。</p>
+<p><img src="https://img2024.cnblogs.com/blog/32765/202612/32765-20261209123322838-854694157.png" alt="04-qr" loading="lazy"></p>
+<p>OCR 和二维码共用同一个结果面板，前端用 <code>ocrKind</code> 切换标题、空态和重试逻辑。二维码场景显示个数，OCR 场景显示逐行文本。演示图里的二维码指向一个示例地址，不是客服码。</p>
+<h2 id="十钉图数据模型">十、钉图数据模型</h2>
+<p>钉图不是把图片窗口指针存在内存里，而是一个可恢复的数据对象。</p>
+<h3 id="101-pin-与-pinlayer">10.1 Pin 与 PinLayer</h3>
+<p>一个 Pin 至少包含：</p>
+<pre><code class="language-text">id
+kind        image / text / files / scroll
+groupId
+image       相对 pins/ 的 PNG 路径
+text        文本型贴图内容
+title       用户标题
+layers      拼贴图层
+files       文件型贴图路径
+width/height  原图像素尺寸
+x/y/w/h/scale 窗口几何
+opacity
+topmost
+clickThrough
+hidden
+source       screenshot / scroll / clipboard 等
+</code></pre>
+<p>PinLayer 的 <code>x/y/w/h</code> 是相对底图的比例，不是绝对像素。这样缩放贴图窗口时，图层不需要重新计算每个像素，只需要按比例重绘。</p>
+<h3 id="102-存储与恢复">10.2 存储与恢复</h3>
+<p>数据存在 <code>&lt;数据目录&gt;/pins/pins.json</code>，图片存在 <code>&lt;数据目录&gt;/pins/&lt;id&gt;.png</code>。<code>save()</code> 走 <code>write_atomic()</code>。</p>
+<p>加载时会做一次完整清洗：</p>
+<ul>
+<li>最多 50 个 Pin、32 个分组；</li>
+<li>标题裁剪到 80 字符；</li>
+<li>文本型内容限制 1MB；</li>
+<li>每张最多 12 个图层；</li>
+<li>图片单边不超过 32767，总像素不超过 1 亿；</li>
+<li>补齐缺失的图层 id，过滤空图层；</li>
+<li>opacity 夹到 0.2..1；</li>
+<li>找不到分组时回退 <code>default</code>；</li>
+<li><code>topmost</code> 默认 true，<code>hidden</code> 默认 false。</li>
+</ul>
+<p><code>pins.json</code> 解析失败时，旧文件会被重命名为 <code>pins.json.bad-&lt;时间&gt;</code>，然后回落到默认数据。此时不会清理图片文件，避免一次坏配置连带删掉用户所有原图。</p>
+<p>正常启动只恢复 <code>!hidden</code> 的 Pin，最多 50 个。关闭贴图窗不是删除：<code>CloseRequested</code> 先持久化几何，再 <code>prevent_close()</code> 并设为 hidden。这样用户下次启动还能从管理页重新显示。</p>
+<h3 id="103-图片落盘与默认位置">10.3 图片落盘与默认位置</h3>
+<p>截图钉图调用 <code>create_from_png()</code>：</p>
+<ol>
+<li>校验 PNG 头、尺寸和 64MB 上限；</li>
+<li>生成 <code>p&lt;id&gt;</code>；</li>
+<li>原子写入 <code>pins/&lt;id&gt;.png</code>；</li>
+<li>计算显示尺寸：最大 720×540，最小 80×60；</li>
+<li>有 meta 宽高则使用选区逻辑尺寸，并夹到 80..10000；</li>
+<li>有 meta 坐标则按 <code>PIN_NUDGE=20</code> 逻辑像素做微调；</li>
+<li>没有坐标则使用光标所在显示器工作区的中心；</li>
+<li>落库失败时删除刚写入的图片，避免留下孤立文件。</li>
+</ol>
+<p>显示尺寸和原始像素尺寸是分开的：原图可能 4K，但窗口不应默认占满整个桌面。Pin 的 <code>width/height</code> 保存原图，<code>w/h</code> 保存窗口显示尺寸，缩放窗口不会重新编码原图。</p>
+<h3 id="104-图层合成与拼贴">10.4 图层合成与拼贴</h3>
+<p><code>compose_pin_rgba()</code> 以底图为画布，按 PinLayer 的相对矩形用 Lanczos3 缩放，再按图层顺序逐像素混合，应用图层 opacity。复制、另存为和合并图层都使用这份合成结果。</p>
+<p>拼贴至少需要两张 <code>image</code> / <code>scroll</code> 类型的 Pin，最多 12 层。后端先合成每个源 Pin，再按布局生成新画布、写入新 PNG 和图层，最后作为新 Pin 插入。这样拼贴结果仍是普通钉图，可以继续移动、缩放、合并、删除。</p>
+<h3 id="105-点击穿透">10.5 点击穿透</h3>
+<p>贴图可以开启 <code>clickThrough</code>。开启时窗口设置 <code>set_ignore_cursor_events(true)</code>，鼠标事件穿过贴图落到下面的桌面或应用。</p>
+<p>这个状态不能只在贴图自己的工具栏里关。一旦完全穿透，用户点不到贴图，也就点不到关闭按钮。因此全局还有「解除穿透」入口，走 <code>pins::release_clickthrough_msg()</code>，可以按 id 解除，也可以全部解除；解除后保存状态并恢复 <code>set_ignore_cursor_events(false)</code>。</p>
+<p>任务栏、托盘和控制中心的全局解除穿透也会一起释放贴图。这是穿透功能必须有的逃生口。</p>
+<h2 id="十一钉图窗口与管理页">十一、钉图窗口与管理页</h2>
+<h3 id="111-钉图窗口">11.1 钉图窗口</h3>
+<p><code>PinWindow.tsx</code> 对应 <code>?shot=pin&amp;id=...</code>，Rust 创建 <code>pin-&lt;id&gt;</code>：</p>
+<ul>
+<li>透明、无边框、无阴影；</li>
+<li>可缩放；</li>
+<li>默认置顶；</li>
+<li>初始尺寸用 Pin 的 <code>w/h</code>，位置用 <code>x/y</code>；</li>
+<li>关闭时持久化几何并隐藏，而不是销毁数据。</li>
+</ul>
+<p>窗口工具栏包含缩放、透明度、置顶、点击穿透和隐藏。图片贴图可用 Ctrl+滚轮缩放，缩放锚点保持在鼠标位置；透明度直接写回 Pin；置顶状态会立即影响窗口层级。</p>
+<p>拼贴图层只在非 GIF 图片上启用：</p>
+<ul>
+<li>图层可拖动；</li>
+<li>八个手柄可缩放；</li>
+<li>可上移、下移、删除；</li>
+<li>可合并图层，生成一张新底图并清空 layers。</li>
+</ul>
+<p>GIF 保留原文件，由 <code>&lt;img&gt;</code> 直接播放动画，因此不参与图层合成。把动画帧拆开再合并会失去动画，这不是当前目标。</p>
+<h3 id="112-管理页">11.2 管理页</h3>
+<p><code>PinsPage.tsx</code> 对应 <code>?page=pins</code>，入口包括菜单、热键 <code>Ctrl+Alt+P</code>，以及贴图相关按钮。</p>
+<p><img src="https://img2024.cnblogs.com/blog/32765/202612/32765-20261209123337586-470996105.png" alt="06-pins" loading="lazy"></p>
+<p>页面支持：</p>
+<ul>
+<li>搜索；</li>
+<li>分组筛选、分组创建/重命名/删除；</li>
+<li>显示/隐藏筛选；</li>
+<li>卡片复制、另存为、删除；</li>
+<li>多选批量删除；</li>
+<li>两张以上图片/长图时拼贴；</li>
+<li>卡片内联修改标题和分组。</li>
+</ul>
+<p>列表数据来自 <code>shot_pin_list</code>，页面监听 <code>shot_pin_list_result</code>、<code>shot_pins_changed</code>、<code>shot_pin_groups_changed</code>、<code>shot_pin_created</code> 和 <code>shot_pin_error</code>。批量操作不是静默改本地数组，而是逐条发后端命令，再由广播刷新，避免界面状态和 <code>pins.json</code> 分叉。</p>
+<h2 id="十二失败路径与测试">十二、失败路径与测试</h2>
+<p>截图是强系统交互功能，失败路径比成功路径更值得写清楚。</p>
+<ul>
+<li><strong>抓屏失败</strong>：重置帧和会话，如果启动前主面板可见则恢复，并弹错误通知。</li>
+<li><strong>overlay 加载失败</strong>：前端显示「加载失败」并仍然 ack，避免窗口永远不出现。</li>
+<li><strong>窗口捕获失败</strong>：回退到整屏裁剪。</li>
+<li><strong>保存取消</strong>：不关闭截图窗，用户可以继续复制或钉图。</li>
+<li><strong>长截图失焦/移动/缩放</strong>：结束并保留已有帧。</li>
+<li><strong>长截图 0 帧</strong>：返回取消，不生成空钉图。</li>
+<li><strong>OCR 插件缺失</strong>：返回中文原因和手动选目录入口，不 panic。</li>
+<li><strong>二维码无结果</strong>：返回空态，用户可重试。</li>
+<li><strong>钉图文件写入失败</strong>：回滚刚写入的图片文件。</li>
+<li><strong><code>pins.json</code> 损坏</strong>：留 <code>.bad</code> 备份并回落默认数据。</li>
+<li><strong>截图会话卡死</strong>：30 秒后下一次启动自动重置。</li>
+</ul>
+<h2 id="十三下载与交流">十三、下载与交流</h2>
+<p>下载：​https://github.com/tobaba/UCalendar/releases/latest （单文件 exe，双击即用）<br>
+项目主页：​https://tobaba.github.io/ucalendar-site/<br>
+反馈：​https://github.com/tobaba/UCalendar/issues<br>
+蓝奏云：<a href="https://wwawo.lanzoub.com/b00ctihkwf" target="_blank" rel="noopener nofollow">https://wwawo.lanzoub.com/b00ctihkwf</a> 密码:19t5</p>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-09 12:36">2026-12-09 12:36</span>&nbsp;
+<a href="https://www.cnblogs.com/ucfar">ucfar</a>&nbsp;
+阅读(<span id="post_view_count">164</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23916734);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fucfar%2Fp%2F23916734&amp;targetId=23916734&amp;targetType=0" target="_blank">举报</a>
+</div>
+        

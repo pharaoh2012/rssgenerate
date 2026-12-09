@@ -1,0 +1,800 @@
+
+		<h2>
+			<a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/liuziyi1/p/23914221" title="发布于 2026-12-09 10:07">
+    
+
+    <span role="heading" aria-level="2">Oracle数据库文件损坏类故障：分析框架与处置手册</span>
+    
+
+</a>
+
+		</h2>
+		<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<blockquote>
+<p>适用场景：<code>ORA-01092 / ORA-00704 / ORA-01578 + ORA-01110 / ORA-00600 [16703]</code> 一类"库起不来"或"文件打不开"的故障。<br>
+兼容基线：Oracle 11g / 12c / 19c 单实例（Windows、Linux 通用，命令按平台替换路径）。<br>
+核心原则：<strong>先留证 → 再定性 → 再定范围 → 再定路径 → 最后验证</strong>。定性错了，越修越坏。</p>
+</blockquote>
+<hr>
+<h2 id="第一部分-启动链条报错出现在哪一步决定了你面对的是什么文件">第一部分 启动链条：报错出现在哪一步，决定了你面对的是什么文件</h2>
+<p>Oracle 实例启动分三段，每一段只读特定文件。<strong>报错停在哪一步，基本就锁定了问题文件的类别</strong>——这是比背报错码更有效的分析入口。</p>
+<table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>命令</th>
+<th>必须能读到的文件</th>
+<th>失败典型报错</th>
+<th>是否还有救</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>NOMOUNT</td>
+<td><code>startup nomount</code></td>
+<td>参数文件 spfile/pfile、密码文件（远程登录用）</td>
+<td>ORA-01078、LRM-00109、ORA-01565、ORA-01017</td>
+<td>有救，绝大多数靠重建文件解决</td>
+</tr>
+<tr>
+<td>MOUNT</td>
+<td><code>startup mount</code></td>
+<td>控制文件（全部副本）</td>
+<td>ORA-00205、ORA-00202、ORA-00214</td>
+<td>有救，靠多路复用副本或重建控制文件</td>
+</tr>
+<tr>
+<td>OPEN</td>
+<td><code>alter database open</code></td>
+<td>SYSTEM、UNDO、SYSAUX 数据文件 + 在线 redo</td>
+<td>ORA-01157、ORA-01110、ORA-01578、ORA-00704、ORA-01092、ORA-00600</td>
+<td>视情况，需定性后决定</td>
+</tr>
+</tbody>
+</table>
+<p><strong>读法要点</strong>：Oracle 报错栈是<strong>自底向上传播</strong>的。栈底是最初的根因，越往上越是"被牵连的症状"。</p>
+<pre><code>ORA-01092: ORACLE instance terminated. Disconnection forced      ← 症状：实例被终止
+ORA-00704: bootstrap process failure                             ← 症状：引导失败
+ORA-00600: internal error code, arguments: [16703], [1403], [20] ← 症状：内核校验失败
+ORA-01578: ORACLE data block corrupted (file # 1, block # 520)   ← 根因：块坏
+ORA-01110: data file 1: '...\SYSTEM01.DBF'                       ← 根因定位：哪个文件
+</code></pre>
+<p><strong>所以分析顺序永远是：从栈底往上读，先看最低层的 <code>ORA-01578/01110/01157/00376</code>，再往上看它被谁包装成了 <code>00600/00704/01092</code>。</strong><br>
+只有 <code>00600 [16703],[1403],[20]</code> 而没有 <code>01578</code> 时，说明<strong>没有物理坏块</strong>，是逻辑层面的字典不一致（缺行），这是完全不同的处置路径。</p>
+<hr>
+<h2 id="第二部分-文件全景里面装什么丢了会怎样">第二部分 文件全景：里面装什么、丢了会怎样</h2>
+<h3 id="20-一个数据文件内部到底有什么理解坏块的前提">2.0 一个数据文件内部到底有什么（理解坏块的前提）</h3>
+<p>一个 <code>.dbf</code> 文件按 8KB 块（<code>DB_BLOCK_SIZE</code>）切分，从文件起始算起：</p>
+<table>
+<thead>
+<tr>
+<th>位置（相对块号）</th>
+<th>内容</th>
+<th>坏了会怎样</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>块 1</td>
+<td><strong>文件头块（kcvfh）</strong>：文件号、所属表空间、checkpoint SCN、resetlogs 计数、fuzzy 标志</td>
+<td>文件头坏 → ORA-01113/ORA-01110，说"文件需要介质恢复"，即使数据块是好的也无法 online</td>
+</tr>
+<tr>
+<td>段头所在块</td>
+<td><strong>段头块</strong>：段类型、extent 列表、HWM、ASSM 的 L1/L2 位图块指针</td>
+<td>段头坏 → 整段不可访问，报 ORA-01578 指向该块，严重于普通数据块</td>
+</tr>
+<tr>
+<td>数据块</td>
+<td>块头（SCN、ITL 事务槽）+ 行目录 + 行数据</td>
+<td>普通行数据坏 → 只影响落在该块的行</td>
+</tr>
+</tbody>
+</table>
+<p><strong>块级损坏分两种，本质完全不同：</strong></p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>物理坏块（Physical）</th>
+<th>逻辑损坏（Logical / 缺行）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>含义</td>
+<td>磁盘上的字节内容坏了（校验和不符、全 0、乱码）</td>
+<td>块结构完好、校验和正确，但<strong>语义错了</strong>（比如 <code>TAB$</code> 里该有的行被人 DELETE 了）</td>
+</tr>
+<tr>
+<td>检测手段</td>
+<td><code>dbv</code>、<code>BACKUP VALIDATE CHECK LOGICAL</code>、<code>V$DATABASE_BLOCK_CORRUPTION</code></td>
+<td><code>dbv</code> 全通过；只能靠 <code>hcheck.sql</code>、字典基表一致性比对发现</td>
+</tr>
+<tr>
+<td>报错</td>
+<td>必有 <code>ORA-01578</code>（带 file#/block#）+ <code>ORA-01110</code></td>
+<td>通常只有 <code>ORA-00600 [16703]</code>、<code>ORA-01403</code>，<strong>没有 01578</strong></td>
+</tr>
+<tr>
+<td>处置</td>
+<td>恢复文件/块（RMAN、BBED、DBMS_REPAIR）</td>
+<td>补数据/回插字典行、清恶意触发器，<strong>恢复文件无效</strong></td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p>这就是为什么第一步必须跑 <code>dbv</code>：它把"文件坏了"和"字典缺行"这两条完全不同的路分开。用恢复坏块的手段去修缺行，只会把好的块覆盖成旧数据，问题扩大。</p>
+</blockquote>
+<h3 id="21-各类文件的内容影响处置总表">2.1 各类文件的"内容—影响—处置"总表</h3>
+<table>
+<thead>
+<tr>
+<th>文件</th>
+<th>里面装什么</th>
+<th>丢失/损坏的影响</th>
+<th>能否 offline</th>
+<th>典型报错</th>
+<th>处置主线</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>参数文件</strong> spfile<code>ORCL.ORA</code> / pfile<code>initORCL.ora</code></td>
+<td>全部初始化参数（SGA、路径、<code>control_files</code>、<code>db_recovery_file_dest</code>、隐含参数）</td>
+<td>实例根本起不来，NOMOUNT 就失败</td>
+<td>—</td>
+<td>ORA-01078、LRM-00109、ORA-32004</td>
+<td>手写 pfile 应急启动；<code>create spfile from pfile</code>；从 alert log 里的 "Parameters in effect" 或备份重建</td>
+</tr>
+<tr>
+<td><strong>密码文件</strong> <code>orapwORCL</code></td>
+<td>SYSDBA/SYSOPER 等特权用户的密码哈希（<code>password_versions</code>）</td>
+<td><strong>不影响数据库 open</strong>，只影响远程 <code>sysdba</code> 登录</td>
+<td>—</td>
+<td>ORA-01017、ORA-01031、ORA-01034 伪装</td>
+<td><code>orapwd file=... password=... entries=10 force=y</code> 重建</td>
+</tr>
+<tr>
+<td><strong>控制文件</strong> <code>control01.ctl</code>（多路复用 2~3 份）</td>
+<td>库的"总目录"：数据文件/redo 清单与路径、SCN 与检查点、RMAN 备份记录、归档日志记录、表空间与数据文件状态、incarnation 与 resetlogs 历史</td>
+<td>MOUNT 失败，整个库无法推进；<strong>这是最不能丢的文件之一</strong></td>
+<td>不能</td>
+<td>ORA-00205、ORA-00202、ORA-00214、ORA-01110</td>
+<td>优先换用其它副本（改 <code>control_files</code> 参数）；全丢则 <code>CREATE CONTROLFILE</code>（需 <code>BACKUP CONTROLFILE TO TRACE</code> 生成的脚本）或 RMAN <code>RESTORE CONTROLFILE FROM AUTOBACKUP</code></td>
+</tr>
+<tr>
+<td><strong>SYSTEM 数据文件</strong> <code>system01.dbf</code></td>
+<td>① <strong>BOOTSTRAP$</strong>：引导对象表，记录 <code>TAB$/OBJ$/COL$/IND$/USER$/SEG$</code> 等核心字典表的段头位置；② 数据字典基表（<code>TAB$、COL$、OBJ$、SEG$、EXT$、UET$、FET$、CON$、IND$、ICOL$、TS$、USERS$、FILE$</code> 等）；③ <code>SOURCE$</code>（视图/触发器/包源码）；④ 视图与同义词定义；⑤ 序列；⑥ 回收站、审计表 <code>AUD$</code>（若未迁移）</td>
+<td><strong>库无法 OPEN</strong>；所有对象的元数据无法解析，等于"整个库失忆"。若坏在 BOOTSTRAP$ 区（前几百个块），连字典都无法定位，属最严重</td>
+<td><strong>绝对不能</strong></td>
+<td>ORA-00704、ORA-01578 file#1、ORA-01110、ORA-00600 [16703]</td>
+<td><strong>closed recovery</strong>（关库→mount→restore/recover datafile 1→open），或在能 open 时立即 expdp 抢救</td>
+</tr>
+<tr>
+<td><strong>SYSAUX 数据文件</strong> <code>sysaux01.dbf</code></td>
+<td>AWR/ASH 仓库（<code>WRH$</code>、<code>WRM$</code>）、<code>DBA_*</code> 动态性能视图底表、OEM 资料库、<code>SYS.SQLPROF</code>、<code>LOGMNR</code> 表、部分组件</td>
+<td><strong>库仍能 open</strong>（多数情况），但 AWR 报告、性能诊断、部分组件失效</td>
+<td>可以（有条件）</td>
+<td>ORA-01578 file#2、ORA-01110、ORA-12012（<code>dbms_workload_repository</code> 作业失败）</td>
+<td>可先 <code>offline</code> 恢复；紧急情况可重建 SYSAUX（有代价：丢失 AWR 历史）</td>
+</tr>
+<tr>
+<td><strong>UNDO 数据文件</strong> <code>undotbs01.dbf</code></td>
+<td>回滚段/undo 段：未提交事务的前镜像、一致性读所需旧版本</td>
+<td>无法 open（<code>ORA-01113/01172</code>）；不能回滚未提交事务、无法一致性读、<code>ORA-01555</code> 频发</td>
+<td><strong>不可以</strong>（UNDO 不能 offline）</td>
+<td>ORA-01113、ORA-01172、ORA-01555、ORA-30012</td>
+<td>closed recovery；或新建 undo 表空间 + <code>undo_tablespace</code> 切换（仅当旧 undo 可 drop 时）</td>
+</tr>
+<tr>
+<td><strong>TEMP 数据文件</strong> <code>temp01.dbf</code></td>
+<td>临时段：排序、哈希连接、全局临时表、索引重建的中间数据</td>
+<td><strong>不影响 open</strong>，只让大查询/排序报错；库仍可运行</td>
+<td>可以 <code>offline drop</code>，重建</td>
+<td>ORA-01157、ORA-01119、ORA-01652</td>
+<td><code>alter database tempfile '...' drop</code> + <code>add tempfile</code> 重建，最"便宜"的一类故障</td>
+</tr>
+<tr>
+<td><strong>业务数据文件</strong> <code>users01.dbf</code> 等</td>
+<td>用户表、索引、LOB、分区</td>
+<td>只影响该表空间的对象；库可 open，但访问该表空间报错</td>
+<td>可以</td>
+<td>ORA-01578 file#N、ORA-01110、ORA-01157</td>
+<td><code>offline</code> 单文件/表空间 → restore/recover → online（需归档完整）</td>
+</tr>
+<tr>
+<td><strong>在线 redo 日志</strong> <code>redo01.log</code>（每组多成员）</td>
+<td>循环写入的重做记录：已提交但未写数据文件的事务、SCN 推进依据</td>
+<td><strong>CURRENT 组丢失</strong> → 数据丢失，只能不完全恢复 + <code>resetlogs</code>；<strong>非 CURRENT 组丢失且已归档</strong> → <code>drop logfile group</code> 重建即可</td>
+<td>当前组不能</td>
+<td>ORA-00312、ORA-00313、ORA-01624、ORA-01547</td>
+<td>非当前组：<code>alter database drop logfile group N</code> + <code>add logfile group</code>；当前组：从多成员副本/备份恢复，否则不完全恢复</td>
+</tr>
+<tr>
+<td><strong>归档日志</strong> <code>archivelog/</code></td>
+<td>已切换 redo 的持久副本，是"备份点 → 现在"之间的唯一桥梁</td>
+<td>无法恢复到最新，只能恢复到缺失归档之前（数据回退）；<code>ORA-01194</code> 恢复中断</td>
+<td>—</td>
+<td>ORA-00308、ORA-01194、ORA-01112</td>
+<td>找回归档（从备份/备库/磁带）；实在没有则做<strong>不完全恢复</strong>（<code>recover database until cancel</code> + <code>open resetlogs</code>），并接受数据回退</td>
+</tr>
+<tr>
+<td><strong>告警日志</strong> <code>alert_ORCL.log</code> + trace</td>
+<td>启动全过程、参数生效值、检查点、ORA- 错误首次出现时间、trace 文件名</td>
+<td><strong>不影响运行</strong>，但丢失唯一的时间线证据（"什么时候开始坏的"）</td>
+<td>—</td>
+<td>—</td>
+<td>从 ADR 备份/V$DIAG_INFO 目录另存；故障时<strong>第一时间打包 ADR</strong></td>
+</tr>
+<tr>
+<td><strong>ADR / trace</strong> <code>diag/rdbms/orcl/ORCL/trace</code></td>
+<td>每个 <code>ORA-00600</code> 的详细参数、调用栈、内存 dump、死锁图</td>
+<td>不影响运行，但 00600 的根因只能从 trace 里读</td>
+<td>—</td>
+<td>—</td>
+<td><code>adrci</code> 打包：<code>adrci&gt; ips pack incident 1 in /tmp</code>；<strong>别删</strong></td>
+</tr>
+<tr>
+<td><strong>RMAN 备份 / 镜像副本 / 快照</strong></td>
+<td>备份集（压缩块级）、image copy（原样文件副本）、控制文件自动备份、虚拟机快照</td>
+<td>—— 这是你唯一的"后悔药"</td>
+<td>—</td>
+<td>—</td>
+<td><code>list backup</code>、<code>report schema</code>、<code>restore ... preview</code> 先确认"有什么能用"</td>
+</tr>
+<tr>
+<td><strong>网络配置</strong> <code>listener.ora / tnsnames.ora</code></td>
+<td>监听与连接描述符（<strong>不是数据库文件</strong>）</td>
+<td>库可能好好的，只是连不上</td>
+<td>—</td>
+<td>ORA-12541、ORA-12154、ORA-12514</td>
+<td><code>lsnrctl status</code>，与"文件损坏"区分开，别误判成库坏了</td>
+</tr>
+</tbody>
+</table>
+<p><strong>记忆锚点</strong>：能不能丢，看它是不是"启动必经"。<br>
+<code>参数 → 控制文件 → SYSTEM/UNDO → 在线 redo</code> 是 open 的四道关，任一处不可用就起不来；<code>SYSAUX/TEMP/业务文件/归档/alert</code> 属于"部分功能或恢复能力"。</p>
+<hr>
+<h2 id="第三部分-报错分析方法论五步法可直接照做">第三部分 报错分析方法论（五步法，可直接照做）</h2>
+<h3 id="第-0-步留证在动任何东西之前">第 0 步：留证（在动任何东西之前）</h3>
+<p>物理损坏的现场<strong>只能保留一次</strong>。先复制文件、先打包日志：</p>
+<pre><code class="language-bash"># Windows（cmd，以管理员运行）
+copy /Y E:\APP\ADMINISTRATOR\ORADATA\ORCL\SYSTEM01.DBF  E:\bak_fault\SYSTEM01.DBF.fault
+# Linux
+cp -p /u01/app/oracle/oradata/ORCL/system01.dbf /backup/fault/system01.dbf.fault
+</code></pre>
+<pre><code class="language-sql">-- 库若还能连（mount 或 open 状态）
+select name, value from v$diag_info;                 -- 找到 Diag Trace / Alert Log 路径
+alter system set event='trace name controlf level 12' scope=memory;  -- 必要时（重启前）
+</code></pre>
+<pre><code class="language-bash"># 打包 ADR（含 alert log、所有 trace、incident）
+adrci
+adrci&gt; show homes
+adrci&gt; set home diag/rdbms/orcl/ORCL
+adrci&gt; ips pack incident 1 in /backup/fault
+</code></pre>
+<blockquote>
+<p>顺序纪律：<strong>留证 → dbv → 动手</strong>。反了就是"现场已被破坏，谁也说不清是哪种损坏"。</p>
+</blockquote>
+<h3 id="第-1-步定现象--收集报错组合不要只看第一条">第 1 步：定现象 —— 收集"报错组合"，不要只看第一条</h3>
+<p>要问清四件事（缺一项就无法定性）：</p>
+<ol>
+<li><code>startup</code> 停在哪一步（nomount 成功？mount 成功？open 失败？）</li>
+<li>报错栈<strong>最底层</strong>是哪条（有没有 <code>ORA-01578</code>，有没有 <code>ORA-01110</code> 带 file#/block#）</li>
+<li><code>alert_ORCL.log</code> 里错误<strong>首次出现的时间</strong>，之前 5 分钟在做什么（升级、打补丁、杀进程、重启机器、跑过什么脚本）</li>
+<li>库的归档模式（<code>archive log list</code>）、是否有可用备份、<code>flashback_on</code> 状态</li>
+</ol>
+<pre><code class="language-sql">-- 若库能 open（哪怕短暂）
+select log_mode, flashback_on, open_mode, database_role, current_scn from v$database;
+select * from v$database_block_corruption;             -- 已知坏块清单（file#/block#/corruption_type）
+select file#, status, checkpoint_change#, name from v$datafile_header;
+select file#, checkpoint_change#, to_char(last_time,'YYYY-MM-DD HH24:MI:SS') from v$datafile;
+</code></pre>
+<p><code>V$DATABASE_BLOCK_CORRUPTION</code> 是<strong>最高价值的视图</strong>：如果里面已经有行，说明 RMAN 或后台进程已经确认了物理坏块，<code>corruption_type</code> 会告诉你 <code>CORRUPT / LOGICAL / ALL ZERO / FRACTURED</code>。</p>
+<h3 id="第-2-步定性质--物理坏块还是逻辑缺行最容易跳过也最容易误判">第 2 步：定性质 —— 物理坏块还是逻辑缺行（最容易跳过、也最容易误判）</h3>
+<pre><code class="language-cmd">:: Windows，必须指定 blocksize，否则会按错误块大小解析、结果不可信
+dbv file=E:\APP\ADMINISTRATOR\ORADATA\ORCL\SYSTEM01.DBF blocksize=8192 logfile=E:\bak_fault\dbv_system.log feedback=100
+</code></pre>
+<pre><code class="language-bash"># Linux
+dbv file=/u01/app/oracle/oradata/ORCL/system01.dbf blocksize=8192 logfile=/backup/fault/dbv_system.log feedback=100
+</code></pre>
+<p>读 dbv 输出，只看末尾这几个数：</p>
+<table>
+<thead>
+<tr>
+<th>输出项</th>
+<th>含义</th>
+<th>结论</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Total Pages Examined</code></td>
+<td>检查的块总数</td>
+<td>应等于 文件大小/块大小</td>
+</tr>
+<tr>
+<td><code>Total Pages Processed</code></td>
+<td>成功解析的块数</td>
+<td>与 Examined 相等才正常</td>
+</tr>
+<tr>
+<td><code>Total Pages Failing</code></td>
+<td><strong>解析失败块数</strong></td>
+<td><strong>&gt; 0 → 物理损坏</strong></td>
+</tr>
+<tr>
+<td><code>Total Pages Marked Corrupt</code></td>
+<td>被标记为坏块（头部校验失败）</td>
+<td>&gt; 0 → 物理损坏</td>
+</tr>
+<tr>
+<td><code>Total Pages Influx</code></td>
+<td>读取期间被并发修改、无法取得一致镜像</td>
+<td>&gt; 0 但 Failing=0 → <strong>只是"正在被写"，不是坏块</strong>，需在 mount 或停库时重跑</td>
+</tr>
+<tr>
+<td><code>Highest block SCN</code></td>
+<td>文件头 SCN</td>
+<td>与 <code>v$datafile</code> 对比，可看出文件是否"落后"（fuzzy）</td>
+</tr>
+</tbody>
+</table>
+<p><strong>判据固化：</strong></p>
+<ul>
+<li><code>Total Pages Failing = 0</code> 且 <code>Marked Corrupt = 0</code>，且没有 <code>ORA-01578</code> → <strong>不是文件损坏</strong>，走"逻辑缺行"路径（第四部分 4.5）。</li>
+<li><code>Failing &gt; 0</code> 或有 <code>ORA-01578 file#1 block#N</code> → <strong>物理损坏</strong>，走恢复路径（4.1~4.4）。</li>
+<li><code>Influx &gt; 0</code> 而 <code>Failing = 0</code> → 重跑：<code>startup mount</code> 状态下再执行一次 dbv，或直接看 <code>V$DATABASE_BLOCK_CORRUPTION</code>。</li>
+</ul>
+<p><strong>补充取证（比 dbv 更权威，且这是唯一能检测"逻辑损坏"的手段）：</strong></p>
+<pre><code class="language-sql">-- RMAN 只读校验，不产生备份，可用于 open 状态
+RMAN&gt; BACKUP VALIDATE CHECK LOGICAL DATABASE;
+RMAN&gt; VALIDATE DATAFILE 1;
+RMAN&gt; LIST FAILURE;                 -- 11g+：RMAN 汇总的健康检查结论
+</code></pre>
+<blockquote>
+<p><code>CHECK LOGICAL</code> 会额外校验块内行结构的语义一致性（行目录、ITL 事务槽、索引与表是否匹配）。这是 dbv <strong>做不到</strong>的，所以两者都要跑。</p>
+</blockquote>
+<h3 id="第-3-步定范围--坏的是引导区还是普通数据区">第 3 步：定范围 —— 坏的是"引导区"还是"普通数据区"</h3>
+<p>这一步决定"能不能只恢复一个文件"，还是"必须整库冷恢复"。</p>
+<pre><code class="language-sql">-- 关键：BOOTSTRAP$ 落在哪些块
+select file_id, block_id, blocks, owner, segment_name
+from   dba_extents
+where  segment_name in ('BOOTSTRAP$','TAB$','COL$','OBJ$','SEG$','FILE$','TS$')
+order  by file_id, block_id;
+
+-- 文件 1 的块范围
+select file#, block_size, bytes/1024/1024 mb from v$datafile where file#=1;
+</code></pre>
+<p>判读规则：</p>
+<ul>
+<li><code>ORA-01578</code> 给出的 block# 若落在 <code>BOOTSTRAP$</code> 的 extent 区间内（通常是文件 1 的前几百个块，如 520~523 一类）→ <strong>bootstrap 区损坏</strong>，库在 mount 阶段就试图读它，必须整库 closed recovery，且不能用"跳过坏块"草率处理。</li>
+<li>block# 落在普通字典表（如 <code>TAB$</code>、<code>COL$</code>）的数据区 → 范围可控，但仍属 SYSTEM，只能冷恢复（或临时跳过抢救数据）。</li>
+<li>有 <code>dba_extents</code> 前提是库能 open；<strong>不能 open 时</strong>，用 BBED/正常库对照定位，或直接从报错的 block# 反推（报错里已经给了）。</li>
+</ul>
+<p>另外确认"脏"的范围：</p>
+<pre><code class="language-sql">select file#, fuzzy, status, error, checkpoint_change#, name
+from   v$datafile_header
+order  by file#;     -- fuzzy=YES 表示文件头不一致，需要介质恢复
+</code></pre>
+<h3 id="第-4-步定路径--先问我有什么再决定怎么修">第 4 步：定路径 —— 先问"我有什么"，再决定"怎么修"</h3>
+<p>按优先级问四个问题（顺序不能颠倒）：</p>
+<ol>
+<li><strong>有没有 <code>flashback database</code> 开启？</strong> 有 → 这是最快、最干净的方案（闪回到损坏前的 SCN/时间，代价是这段时间的数据）。</li>
+<li><strong>有没有 SYSTEM 的可用备份（全备/0 级 + 完整归档）？</strong> 有 → RMAN restore/recover datafile 1。</li>
+<li><strong>有没有同版本同平台的"健康库"或虚拟机快照？</strong> 有 → 块级复制（BBED/dd）救 bootstrap 区。</li>
+<li><strong>什么都没有？</strong> → 只能 <code>DBMS_REPAIR</code> 跳块先打开 + 立刻 <code>expdp</code> 抢救数据，然后重建库。</li>
+</ol>
+<pre><code class="language-sql">-- 1) 闪回能力
+select flashback_on from v$database;
+select oldest_flashback_scn, oldest_flashback_time from v$flashback_database_log;
+
+-- 2) 备份可用性（三条必跑）
+RMAN&gt; LIST BACKUP OF DATAFILE 1 SUMMARY;
+RMAN&gt; LIST BACKUP OF ARCHIVELOG ALL;      -- 归档是否连续、有无断档
+RMAN&gt; RESTORE DATAFILE 1 PREVIEW;         -- 最关键：让 RMAN 自己告诉你"能不能恢复、缺什么"
+
+-- 3) 化身（resetlogs 历史）——多次 resetlogs 后最容易踩的坑
+RMAN&gt; LIST INCARNATION OF DATABASE;
+</code></pre>
+<blockquote>
+<p><code>RESTORE ... PREVIEW</code> 是"零风险预演"：它不改任何东西，只列出会用到哪些备份片。<strong>先预览，再动手</strong>，能提前发现 <code>ORA-01180</code>（缺 0 级备份）、归档断档这类致命问题。</p>
+</blockquote>
+<h3 id="第-5-步定验证--修完必须自证">第 5 步：定验证 —— 修完必须自证</h3>
+<pre><code>startup mount → restore → recover → open → 复检 → 立刻全备
+</code></pre>
+<p>复检清单（缺一项都算没收尾）：</p>
+<pre><code class="language-sql">-- a) 坏块清零
+select * from v$database_block_corruption;
+
+-- b) 文件头与数据文件 SCN 一致、无 fuzzy
+select file#, fuzzy, status, checkpoint_change# from v$datafile_header;
+
+-- c) 字典一致性（11g/12c/19c 均有该脚本）
+@?/rdbms/admin/hcheck.sql
+
+-- d) 失效对象全部重编译
+@?/rdbms/admin/utlrp.sql
+select count(*) from dba_objects where status='INVALID';
+
+-- e) 库级结构校验
+ANALYZE TABLE SYS.TAB$ VALIDATE STRUCTURE CASCADE;
+</code></pre>
+<pre><code class="language-bash"># f) 文件级复检
+dbv file=...\SYSTEM01.DBF blocksize=8192
+</code></pre>
+<pre><code class="language-sql">-- g) 收尾必做：全新全备 + 控制文件自动备份
+RMAN&gt; CONFIGURE CONTROLFILE AUTOBACKUP ON;
+RMAN&gt; BACKUP INCREMENTAL LEVEL 0 DATABASE PLUS ARCHIVELOG DELETE INPUT TAG 'post_recovery';
+RMAN&gt; BACKUP VALIDATE CHECK LOGICAL DATABASE;   -- 再一次自证干净
+</code></pre>
+<hr>
+<h2 id="第四部分-处置路径按文件类别--损坏性质分支">第四部分 处置路径（按"文件类别 × 损坏性质"分支）</h2>
+<h3 id="41-非-system-文件物理损坏可以在线半在线修最舒服">4.1 非 SYSTEM 文件物理损坏：可以在线/半在线修（最舒服）</h3>
+<p>前提：归档模式开、有该文件备份（或该文件的 image copy）。</p>
+<pre><code class="language-sql">-- 1) 只把坏文件摘出去（不要动整个库）
+alter database datafile 7 offline;          -- 或 alter tablespace USERS offline
+
+-- 2) 恢复这一个文件
+</code></pre>
+<pre><code class="language-bash">rman target /
+</code></pre>
+<pre><code class="language-sql">RMAN&gt; RESTORE DATAFILE 7;
+RMAN&gt; RECOVER DATAFILE 7;
+RMAN&gt; ALTER DATABASE DATAFILE 7 ONLINE;     -- 回装
+</code></pre>
+<p>若只有 image copy（<code>BACKUP AS COPY</code>），要 <code>SWITCH DATAFILE 7 TO COPY;</code> 再 recover。<br>
+若无归档（NOARCHIVELOG）→ 无法单文件恢复，只能整库 restore 到一致点。</p>
+<h3 id="42-system--undo-物理损坏只能-closed-recovery铁律">4.2 SYSTEM / UNDO 物理损坏：只能 closed recovery（铁律）</h3>
+<p><strong>SYSTEM 和 UNDO 表空间不能 OFFLINE，不能 open 状态下 restore。</strong> 具体步骤见第五部分脚本。</p>
+<h3 id="43-bootstrap-区损坏且无备份块级移植最后手段高风险">4.3 bootstrap 区损坏且无备份：块级移植（最后手段，高风险）</h3>
+<pre><code class="language-sql">-- 在"同版本同平台"的健康库上取块位置
+select file_id, block_id, blocks from dba_extents where segment_name='BOOTSTRAP$';
+</code></pre>
+<p>思路：把健康库 <code>system01.dbf</code> 中 bootstrap 区对应的<strong>块区间</strong>按字节复制到故障文件。因为 Oracle 块校验和只与块内容相关、与物理位置无关，同版本同平台的块可以直接搬运。</p>
+<pre><code class="language-bash"># 示意：块 520 起 4 个块，块大小 8192
+dd if=good_system01.dbf of=bad_system01.dbf bs=8192 skip=520 count=4 seek=520 conv=notrunc
+</code></pre>
+<p>BBED 方式（示意，<strong>不受 Oracle 支持、版本/平台敏感、必须先在测试库演练并备份原文件</strong>）：</p>
+<pre><code>BBED&gt; set filename 'E:\...\SYSTEM01.DBF'
+BBED&gt; set blocksize 8192
+BBED&gt; set block 520
+BBED&gt; sum                 -- 看 checksum 状态：current 与 required 是否一致
+BBED&gt; copy file 1 block 520 to file 1 block 520
+BBED&gt; sum apply           -- 重算校验和后回写
+</code></pre>
+<blockquote>
+<p>纪律：<strong>改动前必须有原文件副本 + 虚拟机快照</strong>；<code>sum apply</code> 后立刻 <code>startup mount</code> 验证，不要连续改多块再验证。</p>
+</blockquote>
+<h3 id="44-无备份只想先打开抢救数据dbms_repair-跳块">4.4 无备份、只想先打开抢救数据：DBMS_REPAIR 跳块</h3>
+<pre><code class="language-sql">-- 1) 建 repair 表
+BEGIN
+  dbms_repair.admin_tables(
+    table_name     =&gt; 'REPAIR_TABLE',
+    table_type     =&gt; dbms_repair.repair_table,
+    action         =&gt; dbms_repair.create_action,
+    schema_name    =&gt; 'SYS');
+  dbms_repair.admin_tables(
+    table_name     =&gt; 'ORPHAN_TABLE',
+    table_type     =&gt; dbms_repair.orphan_table,
+    action         =&gt; dbms_repair.create_action,
+    schema_name    =&gt; 'SYS');
+END;
+/
+
+-- 2) 检查对象，定位坏块
+SET SERVEROUTPUT ON
+DECLARE n NUMBER;
+BEGIN
+  n := dbms_repair.check_object(schema_name=&gt;'SYS', object_name=&gt;'TAB$',
+                                repair_table_name=&gt;'REPAIR_TABLE');
+  dbms_output.put_line('bad blocks: '||n);
+END;
+/
+
+-- 3) 标记（不改数据）+ 4) 打开时跳过
+DECLARE n NUMBER;
+BEGIN
+  n := dbms_repair.fix_corrupt_blocks(schema_name=&gt;'SYS', object_name=&gt;'TAB$',
+                                      repair_table_name=&gt;'REPAIR_TABLE');
+  n := dbms_repair.skip_corrupt_blocks(schema_name=&gt;'SYS', object_name=&gt;'TAB$');
+END;
+/
+
+select * from repair_table;
+alter database open;     -- 能开 → 立刻 expdp 全库导出
+</code></pre>
+<blockquote>
+<p><strong>强烈警告</strong>：对 SYSTEM 字典对象跳块会让字典"看起来能用、实际不一致"，后续 DDL、优化器、<code>analyze</code> 都可能因缺失行而报 <code>ORA-00600</code>。它只是"导出数据的临时通道"，<strong>导出完成后必须重建库</strong>，不能当长期方案。</p>
+</blockquote>
+<h3 id="45-逻辑缺行tab-被删不是文件坏了别去恢复文件">4.5 逻辑缺行（<code>TAB$</code> 被删）：不是"文件坏了"，别去恢复文件</h3>
+<p>典型特征：<code>dbv</code> 全通过、<code>V$DATABASE_BLOCK_CORRUPTION</code> 为空、只有 <code>ORA-00600 [16703]</code> / <code>ORA-01403</code>；常见于被注入的启动触发器（如 <code>DBMS_SUPPORT_DBMONITOR</code>）在 open 时删除字典行。</p>
+<pre><code class="language-sql">-- 1) 用关掉"系统触发器"的 pfile 启动，防止一 open 又被删一次
+--    init_fix.ora 内容：
+--    *.control_files='...'
+--    *._system_trig_enabled=FALSE
+--    *.job_queue_processes=0
+--    *.aq_tm_processes=0
+
+SQL&gt; startup pfile='E:\...\init_fix.ora'
+</code></pre>
+<pre><code class="language-sql">-- 2) 排查看得见的恶意对象
+select owner, trigger_name, table_name, status from dba_triggers where trigger_name like '%DBMS_SUPPORT%';
+select owner, object_name, object_type, status from dba_objects where object_name like 'DBMS_SUPPORT%';
+</code></pre>
+<pre><code class="language-bash"># 3) 检查是否被注入（19c/12c 路径按版本）
+grep -i -n "DBMS_SUPPORT_DBMONITOR" $ORACLE_HOME/rdbms/admin/prvtsupp.plb
+</code></pre>
+<pre><code class="language-sql">-- 4) 核对缺行规模：TAB$ 与 OBJ$ 的对象数应该基本对得上（TABLE/VIEW 类）
+select (select count(*) from obj$ where type# in (2,4,6)) as obj_cnt,
+       (select count(*) from tab$ where tab# &gt; 0)            as tab_cnt
+from dual;
+</code></pre>
+<pre><code class="language-sql">-- 5) 补数据（必须在 STARTUP UPGRADE 模式下，普通 open 下改 SYS 基表会被拒绝/破坏一致性）
+SQL&gt; shutdown immediate
+SQL&gt; startup upgrade
+SQL&gt; alter session set "_ORACLE_SCRIPT"=true;                -- 19c 起改 SYS 对象的会话开关
+
+-- 从干净备份表回插（示例：仅补缺失的 obj#/tab#，列清单必须与目标版本完全一致）
+insert into tab$ (obj#, bobj#, tab#, colcount, ...)
+select ... from t_bak_tab t
+where not exists (select 1 from tab$ x where x.obj# = t.obj#);
+commit;
+</code></pre>
+<pre><code class="language-sql">-- 6) 恢复约束、索引、依赖对象
+SQL&gt; startup
+SQL&gt; analyze table sys.tab$ validate structure cascade;
+SQL&gt; @?/rdbms/admin/utlrp.sql
+</code></pre>
+<pre><code class="language-sql">-- 7) 拆掉后门，防止复发
+drop trigger DBMS_SUPPORT_DBMONITOR;
+drop procedure DBMS_SUPPORT_DBMONITORP;
+-- 再核对一遍 prvtsupp.plb 是否干净，然后正常重启
+</code></pre>
+<blockquote>
+<p>说明：方案 5 的替代项是<strong>用干净 SYSTEM 文件/快照替换</strong>（若库是刚克隆/刚升级的，往往比回插更稳）。两条路都要先留证、先在测试库验证。<br>
+若无法回插、又必须尽快恢复业务 → 走"4.4 跳块打开 + expdp 导出 + 重建库"，别在缺行的字典上跑生产。</p>
+</blockquote>
+<h3 id="46-别忘了几条代价更小的路径">4.6 别忘了几条"代价更小"的路径</h3>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th>更优解</th>
+<th>代价</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>开了 <code>flashback database</code></td>
+<td><code>flashback database to timestamp/scn</code></td>
+<td>丢失"目标时间点之后"的数据，仅此</td>
+</tr>
+<tr>
+<td>有 Data Guard 备库</td>
+<td><code>switchover</code> 到备库（先确认备库无坏块）</td>
+<td>主机角色切换，需回切规划</td>
+</tr>
+<tr>
+<td>只是 TEMP 坏</td>
+<td><code>drop tempfile</code> + <code>add tempfile</code></td>
+<td>几乎无代价</td>
+</tr>
+<tr>
+<td>只是 SYSAUX 坏</td>
+<td>单文件恢复；实在不行重建 SYSAUX</td>
+<td>丢失 AWR 历史与部分组件数据</td>
+</tr>
+<tr>
+<td>只是非当前 redo 组坏</td>
+<td><code>drop logfile group</code> + <code>add logfile group</code></td>
+<td>无数据丢失</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2 id="第五部分-标准脚本system-数据文件-closed-recovery">第五部分 标准脚本：SYSTEM 数据文件 closed recovery</h2>
+<pre><code class="language-sql">-- ① 强制关闭：字典坏时 shutdown immediate 可能长时间卡住甚至 hang
+shutdown abort;
+</code></pre>
+<pre><code class="language-sql">-- ② 挂载：不 open，允许对 SYSTEM 做介质恢复
+startup mount;
+</code></pre>
+<pre><code class="language-sql">-- ③ 先预览，确认"能恢复、缺什么"（不改任何东西）
+</code></pre>
+<pre><code class="language-bash">rman target /
+</code></pre>
+<pre><code class="language-sql">RMAN&gt; RESTORE DATAFILE 1 PREVIEW;
+</code></pre>
+<pre><code class="language-sql">-- ④ 若预览报 ORA-01180（cannot create datafile 1）/ 缺 0 级备份，
+--    说明备份属于另一个"化身"，先切回有全备的 incarnation
+RMAN&gt; LIST INCARNATION OF DATABASE;
+RMAN&gt; RESET DATABASE TO INCARNATION 3;
+</code></pre>
+<pre><code class="language-sql">-- ⑤ 恢复 + 应用归档
+RMAN&gt; RESTORE DATAFILE 1;
+RMAN&gt; RECOVER DATAFILE 1;
+-- 若同时报告其它文件 fuzzy，一并 RECOVER DATABASE;
+
+-- ⑥ 打开
+RMAN&gt; ALTER DATABASE OPEN;
+-- 只有发生"不完全恢复"时才用： ALTER DATABASE OPEN RESETLOGS;
+</code></pre>
+<pre><code class="language-sql">-- ⑦ 立刻复检 + 全备（见第 5 步清单）
+</code></pre>
+<p><strong>如果恢复前发现归档断档、无备份、且必须尽快交付业务</strong>，唯一的"强行打开"手段是隐含参数（<strong>不受支持、只用于导出数据</strong>）：</p>
+<pre><code class="language-sql">-- 不推荐、仅作为"最后一招"记录在此，用于理解原理
+-- pfile 中：*._allow_resetlogs_corruption=TRUE
+-- startup mount; recover database until cancel; alter database open resetlogs;
+-- 打开后必然存在逻辑不一致 → 立即 expdp 全库导出 → 新建库导入 → 废弃本库
+</code></pre>
+<hr>
+<h2 id="第六部分-操作纪律把这些当成不可谈判的规则">第六部分 操作纪律（把这些当成不可谈判的规则）</h2>
+<p><strong>禁止</strong></p>
+<ol>
+<li>在 open 状态下 <code>offline</code> SYSTEM / UNDO，或对 SYSTEM 做"在线 restore"。</li>
+<li>未跑 <code>dbv</code> / <code>BACKUP VALIDATE</code> 就先 <code>restore</code>（可能用旧数据覆盖掉还能读的块）。</li>
+<li>用 <code>dbv</code> 默认 block size 去验（块大小不符时结论完全失真，必须显式 <code>blocksize=8192</code>）。</li>
+<li>直接 <code>rm</code> / <code>del</code> 掉 <code>alert log</code>、trace、或"看起来没用"的归档日志。</li>
+<li>在缺行的字典上跑生产业务、做 DDL、做升级。</li>
+<li>在 SYSTEM 上草率使用 <code>DBMS_REPAIR.SKIP_CORRUPT_BLOCKS</code> 后当长期方案。</li>
+<li>不备份就用 BBED，改多块再验证。</li>
+</ol>
+<p><strong>必须</strong></p>
+<ol>
+<li>动手前：<code>cp</code> 故障文件 + 打 ADR 包 + 记录 <code>v$database</code>/<code>v$datafile_header</code> 快照。</li>
+<li>动手前：<code>RESTORE ... PREVIEW</code> 确认恢复可行性。</li>
+<li>每次修复后：<code>dbv</code> + <code>V$DATABASE_BLOCK_CORRUPTION</code> + <code>hcheck.sql</code> + <code>utlrp.sql</code> 四连。</li>
+<li>修复后 24h 内：全新 0 级全备 + <code>BACKUP VALIDATE CHECK LOGICAL</code>。</li>
+<li>所有变更命令先给出"影响对象 / 回滚方式"，经确认再执行。</li>
+</ol>
+<hr>
+<h2 id="第七部分-预防让下一次不用这么修">第七部分 预防：让下一次不用这么修</h2>
+<table>
+<thead>
+<tr>
+<th>层面</th>
+<th>措施</th>
+<th>命令/参数</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>块校验</td>
+<td>开启块校验和与全块检查（写入即发现，而不是读到时才发现）</td>
+<td><code>db_block_checksum=TRUE</code>（默认）、<code>db_block_checking=FULL</code>（有 1~5% 性能开销，换来提前告警）</td>
+</tr>
+<tr>
+<td>丢写保护</td>
+<td>检测"写完静默丢失"的块</td>
+<td><code>db_lost_write_protect=TYPICAL</code>（需 Data Guard/ADG 场景）</td>
+</tr>
+<tr>
+<td>备份</td>
+<td>3-2-1 策略 + 控制文件自动备份 + 定期校验备份可恢复性</td>
+<td><code>CONFIGURE CONTROLFILE AUTOBACKUP ON;</code>、<code>RESTORE DATABASE VALIDATE</code>、<code>REPORT NEED BACKUP DAYS 7</code></td>
+</tr>
+<tr>
+<td>归档</td>
+<td>归档目录独立磁盘/FRA 容量告警，防 <code>ORA-00257</code></td>
+<td><code>db_recovery_file_dest_size</code>、<code>v$recovery_file_dest</code> 监控</td>
+</tr>
+<tr>
+<td>定期体检</td>
+<td>每周/每月跑坏块扫描</td>
+<td><code>BACKUP VALIDATE CHECK LOGICAL DATABASE;</code> + <code>select * from v$database_block_corruption;</code></td>
+</tr>
+<tr>
+<td>字典健康</td>
+<td>升级/打补丁/异常重启后校验字典</td>
+<td><code>@?/rdbms/admin/hcheck.sql</code>、<code>utlrp.sql</code>、<code>dba_objects status='INVALID'</code></td>
+</tr>
+<tr>
+<td>闪回兜底</td>
+<td>关键库开启闪回，留一条"时间倒带"通道</td>
+<td><code>db_flashback_retention_target</code>、确认 FRA 足够</td>
+</tr>
+<tr>
+<td>快照</td>
+<td>变更（升级/迁移/大补丁）前必打虚拟机快照</td>
+<td>—</td>
+</tr>
+<tr>
+<td>安全</td>
+<td>禁止非授权账号对 SYS 对象建触发器、定期核查 <code>dba_triggers</code> 中 SYS 拥有的非标准触发器</td>
+<td><code>select * from dba_triggers where owner='SYS';</code></td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2 id="第八部分-速查卡报错--文件--动作">第八部分 速查卡：报错 → 文件 → 动作</h2>
+<table>
+<thead>
+<tr>
+<th>报错</th>
+<th>指向</th>
+<th>第一动作</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ORA-01078 / LRM-00109</code></td>
+<td>参数文件</td>
+<td>手写最小 pfile（<code>control_files</code> + <code>sga_target</code>）先 nomount</td>
+</tr>
+<tr>
+<td><code>ORA-00205 / ORA-00202 / ORA-00214</code></td>
+<td>控制文件</td>
+<td>换用另副本（改 <code>control_files</code>）；全丢则 <code>CREATE CONTROLFILE</code> / RMAN 自动备份恢复</td>
+</tr>
+<tr>
+<td><code>ORA-01157 / ORA-01119</code></td>
+<td>某数据文件无法锁定/创建</td>
+<td><code>alter database create datafile N as '...'</code> 或 <code>offline drop</code></td>
+</tr>
+<tr>
+<td><code>ORA-01113 + ORA-01110</code></td>
+<td>文件头落后，需介质恢复</td>
+<td><code>recover datafile N</code>（SYSTEM/UNDO → mount 状态冷恢复）</td>
+</tr>
+<tr>
+<td><code>ORA-01194</code></td>
+<td>归档不足，恢复中断</td>
+<td>找回归档；否则 <code>recover until cancel</code> + <code>open resetlogs</code>（接受数据回退）</td>
+</tr>
+<tr>
+<td><code>ORA-01578 + ORA-01110</code></td>
+<td><strong>物理坏块</strong>（给了 file#/block#）</td>
+<td><code>dbv</code> 复核 → 定范围 → restore 该文件；SYSTEM 走冷恢复</td>
+</tr>
+<tr>
+<td><code>ORA-00600 [16703],[1403]</code> 无 01578</td>
+<td><strong>逻辑缺行</strong>（字典不一致）</td>
+<td><code>dbv</code> 确认无坏块 → 关系统触发器启动 → 查缺行/后门 → 补行或换 SYSTEM</td>
+</tr>
+<tr>
+<td><code>ORA-00704 + ORA-01092</code></td>
+<td>bootstrap 引导失败</td>
+<td>看栈底：01578 → 冷恢复/块移植；否则查字典缺行</td>
+</tr>
+<tr>
+<td><code>ORA-00312 / ORA-00313 / ORA-01624</code></td>
+<td>在线 redo 组</td>
+<td>非当前组：drop+add；当前组：找成员副本，否则不完全恢复</td>
+</tr>
+<tr>
+<td><code>ORA-00257</code></td>
+<td>归档区满</td>
+<td>备份后 <code>DELETE OBSOLETE</code>，或扩 <code>db_recovery_file_dest_size</code>（<strong>不要手删归档</strong>）</td>
+</tr>
+<tr>
+<td><code>ORA-01652 / ORA-01119</code> on temp</td>
+<td>TEMP</td>
+<td><code>drop tempfile</code> + <code>add tempfile</code></td>
+</tr>
+<tr>
+<td><code>ORA-01555</code></td>
+<td>UNDO 不足</td>
+<td>扩 undo 表空间 / 调 <code>undo_retention</code> / 优化长查询</td>
+</tr>
+</tbody>
+</table>
+<hr>
+
+
+</div>
+<div class="clear"></div>
+
+		<p class="postfoot">
+			posted on 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-09 10:07">2026-12-09 10:07</span>&nbsp;
+<a href="https://www.cnblogs.com/liuziyi1">刘子毅</a>&nbsp;
+阅读(<span id="post_view_count">49</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23914221);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fliuziyi1%2Fp%2F23914221&amp;targetId=23914221&amp;targetType=0" target="_blank">举报</a>
+
+		</p>
+	
