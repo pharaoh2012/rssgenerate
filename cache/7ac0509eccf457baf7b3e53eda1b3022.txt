@@ -1,0 +1,577 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/hugogoos/p/23885800" title="发布于 2026-12-12 16:09">
+    
+
+    <span role="heading" aria-level="2">MQTT 协议原理 | 订阅不是发完报文就完：4 个选项决定你收到什么</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                    <div id="cnblogs_post_description" style="display: none">
+        
+        SUBSCRIBE 的选项字节是必填字段，没有协议默认值：写 0x00 等于只接受 QoS 0。SUBACK 只回原因码不回主题名，一次订阅 N 个过滤器就有 N 个码，失败与成功的对应全靠位置。四个选项生效时刻不同，配错只会表现为收不到消息。
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>订阅常被当成一行代码。<code>SubscribeAsync("sensor/+/temp")</code> 没抛异常，多数人就认为订上了。但 SUBSCRIBE 报文除了 Topic Filter 还挂着一个选项字节，SUBACK 返回的也不是一个"成功"，而是一串与过滤器按位置严格对应的原因码。这两处理解错，症状不会是报错，而是"订上了却收不到"——它不在启动时暴露，等发现时业务已经按不完整的数据跑了一段时间。</p>
+<p>这里回答三个问题：报文在字节层面怎么表达，四个选项各自决定什么，SUBACK 那串码怎么读成能落地的话。</p>
+<h1 id="一三个现象三条判据">一、三个现象，三条判据</h1>
+<p><strong>自己发的消息自己收到。</strong> 同一连接订阅 <code>lab/nl/test</code> 再往这发一条，回调被触发，这是 No Local 位没开。更难缠的变体：网关订阅 <code>device/#</code> 收上报，又往 <code>device/+/state</code> 写状态，每写一条给自己回灌一条，几秒就能把通道灌满。</p>
+<p><strong>重连之后旧状态又冒出来。</strong> Clean Start=0 复用会话重连，应用层在重连回调里重发订阅，先收到的是一条几分钟前的保留消息"在线"，当前其实是"离线"。RETAIN 已被清成 0，历史快照与实时消息长得一样，业务侧又执行了一遍"开机"。这个坑我在联调时踩过一次：日志顺序看着完全正常，只是状态来回跳。</p>
+<p><strong>订阅三个过滤器只收到两个的消息。</strong> 第三个不是没订上，是 SUBACK 里有一个 <code>0x8F</code>，而代码只判断了"调用有没有抛异常"。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110024341-503611021.png" alt="" loading="lazy"></p>
+<h1 id="二报文字节层面">二、报文字节层面</h1>
+<p>SUBSCRIBE（类型 8，<code>0x82</code>）带一个 Packet Identifier 和至少一组「Topic Filter + 选项字节」；Broker 回 SUBACK（类型 9，<code>0x90</code>），载荷是与过滤器顺序一一对应的原因码，条数必须相等。</p>
+<h2 id="21-字段与三条硬约束">2.1 字段与三条硬约束</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110027366-981501328.png" alt="" loading="lazy"></p>
+<p>5.0 与 3.1.1 的字节差别只有一处，却足以让拆包整体错位：<strong>5.0 在 Packet Identifier 之后多一个 Properties 长度字节（无属性为 <code>00</code>）</strong>，3.1.1 没有，PacketId 之后直接是第一个过滤器的长度前缀。</p>
+<ul>
+<li><strong>Flags 写死 <code>0b0010</code>。</strong> PUBLISH 的低 4 位承载 DUP/QoS/RETAIN，SUBSCRIBE 的低 4 位是常量，手工拼包改了这一位，Broker 应当断开连接。</li>
+<li><strong>Packet Identifier 在途不复用。</strong> 并发订阅用同一个 ID，可能收到 <code>0x91</code>。</li>
+<li><strong>协议层没有 SUBSCRIBE 重传。</strong> 丢了就是丢了，没有重发状态机——这与 QoS 握手报文有本质区别，重订阅是应用层的事。</li>
+</ul>
+<h2 id="22-一次订阅的通道">2.2 一次订阅的通道</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110030891-1991743275.png" alt="" loading="lazy"></p>
+<p>三个环节会卡住。解析选项字节时就能断连：保留位非 0、QoS 或 RH 写成 3，都算协议错误，SUBACK 根本不会回来。过了这关，Broker 逐个过滤器看语法、授权、配额，一个失败只影响它自己的原因码。最后 SUBACK 一定能发出，出问题的是客户端——只读第一个码，N 条结果就压成了一个布尔值。</p>
+<h2 id="23-三个过滤器原因码怎么对上">2.3 三个过滤器，原因码怎么对上</h2>
+<p>场景：产线网关先订了 <code>factory/line1/#</code>、<code>factory/line2/#</code>（均 Maximum QoS 1、RH 1），后来又加了一个 <code>factory/line3/+/temp</code>（Maximum QoS 2、其余关）——被拒的就是这条新加的。PacketId = 7。三个过滤器 UTF-8 长度分别是 15、15、20 字节，选项字节 <code>0x11</code>、<code>0x11</code>、<code>0x02</code>；剩余长度 = 2 + 1 + 17 + 17 + 22 = 62 = <code>0x3E</code>。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110033806-1218581783.png" alt="" loading="lazy"></p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110037342-907391390.png" alt="" loading="lazy"></p>
+<p>要让第 3 个过滤器被判 <code>0x8F</code>，前提是把层级上限压到 3 以下——<code>factory/line3/+/temp</code> 只有 4 层，EMQX 的 <code>max_topic_levels</code> 默认值远大于 4（取值待按本机 <code>etc/emqx.conf</code> 核对），不改配置它只会正常返回 <code>0x02</code>。此时回执是：</p>
+<pre><code class="language-text">90 06 00 07 00 01 01 8F
+</code></pre>
+<p><code>90</code> 是 SUBACK；<code>06</code> = 2 + 1 + 3；<code>00 07</code> 回显 ID；<code>00</code> 是 Properties 长度；<code>01 01 8F</code> 是三个原因码，按位置对应 <code>line1/#</code> 成功、<code>line2/#</code> 成功、<code>line3/+/temp</code> 失败。</p>
+<p><strong>SUBACK 载荷里没有 Topic 名，只有码。</strong> 哪个失败完全靠下标；"按 Topic 名匹原因码"和"只读第一个码当整体结果"这两种写法都是错的，后者在第二条订阅失败时会静默漏掉。</p>
+<h1 id="三选项字节六个-bit-决定四种行为">三、选项字节：六个 bit 决定四种行为</h1>
+<p>5.0 用了低 6 位，3.1.1 只用最低 2 位。位号从 bit0 数起，位权与十六进制才能直接对上：bit0=1、bit1=2、bit2=4、bit3=8、bit4=16、bit5=32。</p>
+<h2 id="31-位编码">3.1 位编码</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110040454-925245725.png" alt="" loading="lazy"></p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110043818-767544720.png" alt="" loading="lazy"></p>
+<p>3.1.1 报文里除低 2 位之外全部必须为 0；把 No Local 写进去不报错，只静默无效，升级期最容易漏掉的就是这一格。</p>
+<h2 id="32-三条必须先说清的事实">3.2 三条必须先说清的事实</h2>
+<ul>
+<li><strong>没有"协议默认值"。</strong> 它是必填字段，每个过滤器都要显式带一个。写 <code>0x00</code> 不是"随便"，而是"我只接受 QoS 0 的投递"。遇到"明明发的是 QoS 1、订阅端却全按 QoS 0 收"，先抓包看这个字节是不是 <code>00</code>；各客户端库未指定 QoS 时写入的值并不统一，抓包比查文档快。</li>
+<li><strong><code>0x02</code> 才是"QoS 上限 2、三个新开关全关"。</strong> 这也是两版在订阅侧唯一"看起来一样"的地方：3.1.1 的 <code>0x02</code> 是 Requested QoS 2，5.0 的 <code>0x02</code> 是 Maximum QoS 2 且新开关全关。</li>
+<li><strong><code>0x03</code>、<code>0x13</code>、<code>0x23</code> 是协议错误。</strong> QoS 或 RH 出现 <code>11</code> 编码，严格实现直接断连，不会给 SUBACK 让你猜。</li>
+</ul>
+<h2 id="33-四维速查表">3.3 四维速查表</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110047401-172499890.png" alt="" loading="lazy"></p>
+<p>本表没有"默认值"一列，原因见 3.2：这个字节是必填字段。另外三个字段常被一起误当成"选项"，其实不是：Packet Identifier（1~65535，在途不复用）、SUBACK 原因码（每过滤器 1 字节，<code>&gt;= 0x80</code> 为失败）、订阅标识（属性 <code>0x0B</code>，由 Broker 在投递的 PUBLISH 里回带，SUBACK 不回显）。</p>
+<h2 id="34-十六进制速算">3.4 十六进制速算</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110050544-1033752363.png" alt="" loading="lazy"></p>
+<p>反向读一样快：<code>0x2E = 0b0010_1110</code>，低两位 <code>10</code> 是 QoS 2，bit2 是 1（No Local），bit3 是 1（RAP），bit5~4 是 <code>10</code>（RH 2）。</p>
+<h1 id="四四个选项的生效时刻">四、四个选项的生效时刻</h1>
+<p>四个选项不在同一个时刻起作用：Maximum QoS 管每条消息投递，No Local 管投递判定，RAP 管转发，Retain Handling 只在订阅建立那一瞬间管一次。"配了不生效"，先怀疑时刻搞错了：改了 RH 却指望它管实时消息，改了 RAP 却指望它管补发那一条。</p>
+<h2 id="41-maximum-qos只降不升">4.1 Maximum QoS：只降不升</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110053729-1097598431.png" alt="" loading="lazy"></p>
+<ul>
+<li><strong>不限制发布端。</strong> 别人照样按 QoS 2 发，Broker 投递给你时降到授予档位。</li>
+<li><strong>降级改变报文条数。</strong> 同一条 QoS 2 消息，上限 2 走 PUBLISH → PUBREC → PUBREL → PUBCOMP 四步；降到 1 只走 PUBLISH → PUBACK 两步；降到 0 一个确认报文都没有。</li>
+<li><strong>SUBACK 回显授予值。</strong> 请求 2、回 <code>0x01</code> 是成功且降级，不是失败。</li>
+</ul>
+<p>什么时候显式压到 0 或 1：设备看重传队列、通道按流量计费、业务对重复不敏感。代价是丢掉"恰好一次"，替代方案是把可靠性做在上层幂等键，但那要自己维护状态，比协议层贵。</p>
+<h2 id="42-no-local把发布者是不是我加进判定">4.2 No Local：把"发布者是不是我"加进判定</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110057093-547172830.png" alt="" loading="lazy"></p>
+<p>规范比的是 <strong>ClientID</strong>，不是一个网络连接。一个 ClientID 同一时刻只该有一条连接（5.0 会话接管会踢掉旧连接），实际效果就是"自己发的不回给自己"。<strong>用两个不同 ClientID 的连接一收一发，No Local 拦不住</strong>，拿它做"过滤本机所有来源"的方向就错了。</p>
+<p>共享订阅上还有一条：<strong>规范把"共享订阅过滤器上置 No Local=1"定义为协议错误</strong>，服务端应以 DISCONNECT（<code>0x82</code> Protocol Error）关闭连接，而不是回 SUBACK 原因码。共享订阅组里想"不收自己发的"，协议层没有开关，只能在业务侧按来源标识去重。这与 <code>0x9E</code>（不支持共享订阅）是两回事。</p>
+<p><strong>自回环的消除通道：</strong> ① <code>edge-01</code> 订阅 <code>lab/nl/test</code>，选项字节 <code>0x06</code>，Broker 在会话订阅表记下 <code>(edge-01, lab/nl/test, {QoS 2, NL=1, RAP=0, RH=0})</code>；② 同一连接发一条 QoS 1 消息进来；③ Broker 沿订阅树匹配，命中这条订阅；④ 投递前读 NL=1，比对发布连接与订阅连接的 ClientID 都是 <code>edge-01</code>，跳过；⑤ 对其他订阅者（如订阅 <code>lab/#</code> 的 <code>monitor-01</code>）照常投递——No Local 只排除发布者自己那一条。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110100321-2069833453.png" alt="" loading="lazy"></p>
+<pre><code class="language-text"># 关：Maximum QoS 2，No Local 0
+82 11 00 01 00 00 0B 6C 61 62 2F 6E 6C 2F 74 65 73 74 02
+# 开：Maximum QoS 2，No Local 1（只改了最后一个字节）
+82 11 00 01 00 00 0B 6C 61 62 2F 6E 6C 2F 74 65 73 74 06
+</code></pre>
+<p>抓包判据很直接：<code>tcp.port == 1883 &amp;&amp; mqtt</code>，<code>mqtt.msgtype == 8</code> 定位订阅、<code>mqtt.msgtype == 3</code> 看有没有回投的 PUBLISH。开了 No Local 之后 Dashboard 订阅列表里仍有这条订阅——这是对的，No Local 不是"不订阅"；以为开关没生效的，多半卡在这一步。</p>
+<h2 id="43-retain-as-published只管常规转发">4.3 Retain As Published：只管常规转发</h2>
+<p>Broker 转发时标准动作是把 RETAIN 清成 0，因为 RETAIN=1 的语义是"请服务端存起来替换旧值"，转发不是发布。3.1.1 只有这一种行为，订阅者读不到"这条原本是保留消息"，只能靠"订阅后收到的第一条"推测，并发下还会判错；订阅建立时补发的那一条仍带 RETAIN=1，但那是一次性信号，之后全被清成 0，两者混在一起就分不清了。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110107011-890577725.png" alt="" loading="lazy"></p>
+<p><strong>RAP 不管"订阅建立时因匹配保留消息而下发"的那一条。</strong> 那一条是保留消息首发，RAP 取 0 还是 1，RETAIN 都是 1。看到 RETAIN=1 就断定"RAP 生效了"，很可能看到的是 RH 触发的首发。</p>
+<p>典型用途是桥接：上游把保留消息转发给下游，RETAIN 被清掉，下游不知道该存起来，保留状态在跨桥接时断掉。设 RAP=1 让下游看到原始标志；代价是下游若没处理过 RETAIN=1 的入站消息，行为可能变，升级前把这类消费逻辑查一遍比事后回滚便宜。</p>
+<h2 id="44-retain-handling重连后到底补不补">4.4 Retain Handling：重连后到底补不补</h2>
+<p>它只在订阅建立那一刻生效，三档差别全落在"这次订阅算不算新建"上。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110110466-919572064.png" alt="" loading="lazy"></p>
+<p>预置条件：<code>lab/rh/test</code> 上有一条保留消息 <code>v1</code>；每档一个全新 ClientID（<code>edge-rh0/1/2</code>），<code>CleanStart=false</code>、<code>SessionExpiryInterval=3600</code>；首次订阅会话里没有该过滤器，重连后原样重发同一条 SUBSCRIBE；观察窗口为每次连接建立后 3 秒内收到的应用消息。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110113727-1671267825.png" alt="" loading="lazy"></p>
+<p>0 档与 1 档首次订阅表现完全一样，字节并不一样（<code>0x01</code> 与 <code>0x11</code>），差别落在"过滤器此前是否存在"这个服务端状态上。四条边界一起记：</p>
+<ul>
+<li><strong>Clean Start=1 会让 1 档变成 0 档行为。</strong> 会话每次重建，订阅自然"不存在"，于是照发不误；想让 1 档生效，必须持久会话且会话没过期。</li>
+<li><strong>会话过期等于订阅从没存在过。</strong> Session Expiry 到期后，服务端把订阅连同四个选项一起丢弃，下一次订阅重新走"新建"分支——长离线设备上 1 档"失效"，根因常在这里。</li>
+<li><strong>不删保留消息。</strong> 只是不在订阅建立时补发，别的客户端新订阅照样能收到。</li>
+<li><strong>不拦实时消息。</strong> 重连后别人新发的照收，被抑制的只有历史快照。</li>
+</ul>
+<p>业务要求"每次重连都必须拿到最新状态"，别改这一位，改消费逻辑：把保留消息当状态快照而不是事件，或在应用层做限流排队。把 1 档强行按在"每次都要快照"的场景，只会变成偶发的状态缺失。</p>
+<h1 id="五suback一串码怎么读">五、SUBACK：一串码怎么读</h1>
+<h2 id="51-结构与原因码">5.1 结构与原因码</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110117063-1366635786.png" alt="" loading="lazy"></p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110120641-535996592.png" alt="" loading="lazy"></p>
+<p><code>0x00</code>~<code>0x02</code> 是<strong>授予 QoS</strong>，不是消息的 QoS，也不是"你请求的值"。<code>0x8F</code> 出现在 SUBACK、UNSUBACK、DISCONNECT 的码集里，不属于 CONNACK 那一套，查连接失败时不要在这找。</p>
+<h2 id="52-失败码怎么读">5.2 失败码怎么读</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110124386-1398863056.png" alt="" loading="lazy"></p>
+<p><code>0x8F</code> 与 <code>0x87</code> 判别很朴素：把同一过滤器换成具体 Topic 再订一次，能过就是授权或策略层，连层级本身都超限就是 <code>0x8F</code>。<code>0x8F</code> 也不同于报文格式错误（<code>0x81</code> 直接断连）：<code>0x81</code> 关连接，<code>0x8F</code> 只是这一条没成，连接照常。</p>
+<p><code>0x97</code> 的两层含义要分开：速率限流是瞬态的，连接保持，窗口过去就能成功；订阅数到上限是硬配额，不退订永远失败。区分方法是等一段时间原样重发，成功的是限流，仍 <code>0x97</code> 的是配额。两类都按"权限不足"处理，结果是永久少订一批主题：连接不断、日志不报错，只能靠对账发现。</p>
+<p>"按报文计数"这个说法来自具体 Broker 实现，没有在本机验证过。它直接影响"合并订阅能否降低撞上限流的概率"这条建议。自查路径很短：把订阅速率限到 <code>1/1m</code>，发一条带 3 个过滤器的 SUBSCRIBE，三个码全 <code>0x97</code> 就是按过滤器计数，只算 1 次就是按报文计数。</p>
+<h2 id="53-客户端四条纪律">5.3 客户端四条纪律</h2>
+<ol>
+<li><strong>逐项检查，不看整体</strong>：N 个过滤器就扫 N 个码，任何 <code>&gt;= 0x80</code> 都计入失败集合。</li>
+<li><strong>按位置映射，不按名字</strong>：对应关系靠下标，SUBACK 里没有 Topic 名。</li>
+<li><strong>区分"调用成功"与"订阅成功"</strong>：<code>SubscribeAsync</code> 不抛异常只代表收到 SUBACK；结果必须读返回项的 <code>ResultCode</code>。</li>
+<li><strong>失败即阻断</strong>：某个过滤器失败了还继续跑业务，表现就是"偶发收不到"，比启动直接失败难查得多。</li>
+</ol>
+<h1 id="六亲手验证">六、亲手验证</h1>
+<h2 id="61-broker-与客户端环境">6.1 Broker 与客户端环境</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110126921-216307008.png" alt="" loading="lazy"></p>
+<pre><code class="language-powershell"># 进入纯 ASCII 目录。Erlang 启动脚本对非 ASCII 路径敏感，装在中文目录下会起不来
+cd C:\Users\hugo\Desktop\Publish\emqx-5.0.26-windows-amd64
+
+# 后台启动 Broker
+.\bin\emqx start
+
+# 查看状态，正常输出 "Node 'emqx@127.0.0.1' 5.0.26 is started"
+.\bin\emqx ctl status
+
+# 直接读版本文件核对 erts 与 EMQX 版本，避免和别处的 4.x 混淆
+Get-Content -LiteralPath .\releases\start_erl.data
+</code></pre>
+<p><code>start_erl.data</code> 前一段是 Erlang/OTP <code>12.3.2.11</code>，后一段是 EMQX <code>5.0.26</code>。Dashboard 走 18083，不用 4.x 教程里的 9001。客户端项目这样建：</p>
+<pre><code class="language-powershell"># 确认 SDK 版本，net10.0 目标需要 10.0 及以上
+dotnet --list-sdks
+
+# 新建控制台项目，目标框架锁定 net10.0
+dotnet new console -n SubProbe -f net10.0
+cd .\SubProbe
+
+# 固定客户端库版本，避免拉到别的 5.x 小版本导致 API 对不上
+dotnet add package MQTTnet --version 5.2.0.1603
+
+# 首次编译，确认模板与 SDK 正常
+dotnet build
+</code></pre>
+<h2 id="62-一份可运行的订阅程序">6.2 一份可运行的订阅程序</h2>
+<p>Maximum QoS、No Local、RH、主题、ClientID 全做成参数，一个程序覆盖四个实验：实验一要 QoS 2 且新开关全关（<code>0x02</code>→<code>0x06</code>），实验二要 QoS 1 且三档 RH（<code>0x01</code>/<code>0x11</code>/<code>0x21</code>），写死任何一组都会让另一组对不上。</p>
+<pre><code class="language-csharp">using MQTTnet;
+using MQTTnet.Formatter;
+using MQTTnet.Protocol;
+
+// 包引用：MQTTnet 5.2.0.1603；目标框架 net10.0；需启用 ImplicitUsings 与 Nullable
+// 用法：dotnet run -- [off|on] [0|1|2] [RetainHandling] [topic] [clientId]
+
+// 只认 "on"：写 "true"/"1" 一律当关闭，宁可少开也不要在实验里静默打开 No Local
+var noLocal = args.Length &gt; 0 &amp;&amp; args[0] == "on";
+
+// 第 2 个参数：Maximum QoS，只接受 0/1/2，越界退回 2
+var qosLevel = args.Length &gt; 1 &amp;&amp; int.TryParse(args[1], out var parsedQos) &amp;&amp; parsedQos is &gt;= 0 and &lt;= 2
+    ? parsedQos
+    : 2;
+
+// 第 3 个参数：RH 用枚举名传入，解析失败直接退出
+// 带着错参数去连接会得到与预期不符的选项字节，比启动失败更难查
+var retainArg = args.Length &gt; 2 ? args[2] : "SendAtSubscribe";
+if (!Enum.TryParse&lt;MqttRetainHandling&gt;(retainArg, out var retainHandling))
+{
+    Console.Error.WriteLine($"未知的 Retain Handling 取值：{retainArg}");
+    return 1;
+}
+
+// 第 4 个参数：订阅主题。实验一用 lab/nl/test，实验二换 lab/rh/test
+var topic = args.Length &gt; 3 ? args[3] : "lab/nl/test";
+
+// 第 5 个参数：ClientID。实验二必须三档各换一个，否则过滤器状态会串
+var clientId = args.Length &gt; 4 ? args[4] : "edge-01";
+
+// 按位权还原选项字节，启动时打出来和抓包结果逐个核对
+var expectedByte = (byte)(qosLevel | (noLocal ? 0x04 : 0) | ((int)retainHandling &lt;&lt; 4));
+
+// MQTTnet 5.x 没有 MqttFactory，工厂类叫 MqttClientFactory
+var factory = new MqttClientFactory();
+
+// 客户端实现 IDisposable，用 using 保证释放底层连接与定时器
+using var client = factory.CreateMqttClient();
+
+// 收到消息即打印：RETAIN 来自投递报文，用来区分补发的保留消息与实时消息
+client.ApplicationMessageReceivedAsync += e =&gt;
+{
+    var m = e.ApplicationMessage;
+    Console.WriteLine($"[RECV] topic={m.Topic} qos={m.QualityOfServiceLevel} retain={m.Retain} payload={m.ConvertPayloadToString()}");
+    return Task.CompletedTask;
+};
+
+// 5.x 没有自动重连组件，断线不会自己回来
+// 这里只记录原因，重连由下面的流程显式发起，便于把首连与重连两列结果分开看
+client.DisconnectedAsync += e =&gt;
+{
+    Console.WriteLine($"[DISC] 断开原因={e.Reason}");
+    return Task.CompletedTask;
+};
+
+var connectOptions = new MqttClientOptionsBuilder()
+    .WithTcpServer("127.0.0.1", 1883)
+    // 5.x 默认即 V500；显式写是为了防止有人为兼容改回 V311 却忘了回来
+    .WithProtocolVersion(MqttProtocolVersion.V500)
+    .WithClientId(clientId)
+    // 复用会话：RH=1 的差别只有在会话存活时才看得出
+    .WithCleanStart(false)
+    // 会话保留 1 小时，保证"断开 0.5 秒后重连"这段时间订阅还在
+    .WithSessionExpiryInterval(3600)
+    .Build();
+
+var subscribeOptions = new MqttClientSubscribeOptionsBuilder()
+    .WithTopicFilter(f =&gt; f
+        .WithTopic(topic)
+        // 枚举底层就是 0/1/2，强转即得到 Maximum QoS 的两位编码
+        .WithQualityOfServiceLevel((MqttQualityOfServiceLevel)qosLevel)
+        .WithNoLocal(noLocal)
+        .WithRetainHandling(retainHandling))
+    .Build();
+
+// 订阅并逐项打印原因码。放成局部函数是因为首连与重连都要调，逻辑必须一致
+async Task SubscribeAndReportAsync()
+{
+    var ack = await client.SubscribeAsync(subscribeOptions);
+
+    // 先打预期字节再打回执，抓包时不用回头翻参数
+    Console.WriteLine($"[PHASE] 预期选项字节 0x{expectedByte:X2}，过滤器 {topic}");
+
+    foreach (var item in ack.Items)
+    {
+        // 5.x 返回项属性叫 ResultCode；强转 int 才能按 &gt;= 0x80 判失败
+        var code = (int)item.ResultCode;
+        Console.WriteLine($"[SUBACK] filter={item.TopicFilter.Topic} code=0x{code:X2} ok={code &lt; 0x80}");
+    }
+}
+
+try
+{
+    // 第一段：首连、订阅，然后同一连接自己发一条，看 No Local 是否放行
+    await client.ConnectAsync(connectOptions);
+    Console.WriteLine("[PHASE] 首连完成");
+    await SubscribeAndReportAsync();
+
+    // 同连接发布：开了 No Local 就不该收到这一条
+    await client.PublishStringAsync(topic, "loop-check", MqttQualityOfServiceLevel.AtLeastOnce);
+
+    // 投递是异步的，打印完 SUBACK 立刻退出会漏掉回投的那一条
+    await Task.Delay(3000);
+
+    // 第二段：断开后重连并原样重发订阅，观察 RH 的重连行为
+    // 5.x 没有 ManagedClient，重连与重订阅必须自己写
+    await client.DisconnectAsync();
+    Console.WriteLine("[PHASE] 已断开，等待重连");
+    await Task.Delay(500);
+
+    await client.ConnectAsync(connectOptions);
+    Console.WriteLine("[PHASE] 重连完成，会话是否还在取决于 Clean Start 与 Session Expiry");
+    await SubscribeAndReportAsync();
+    await Task.Delay(3000);
+}
+catch (Exception ex)
+{
+    // 连接失败、协议错误断开都会落到这里，打印类型便于区分网络问题还是报文被拒
+    Console.WriteLine($"[ERR] {ex.GetType().Name}: {ex.Message}");
+}
+finally
+{
+    // 正常路径已断过一次，这里只处理异常路径，避免重复断开抛错
+    if (client.IsConnected)
+    {
+        await client.DisconnectAsync();
+    }
+}
+
+// 成功返回 0，便于脚本串起来跑三档实验
+return 0;
+</code></pre>
+<p>多过滤器、逐项判定的片段，接在上面的 <code>client</code> 之后（仍在其 <code>using</code> 作用域内）：</p>
+<pre><code class="language-csharp">// 三个过滤器故意混放：前两个常规，第三个用于触发 0x8F
+var filters = new[] { "factory/line1/#", "factory/line2/#", "factory/line3/+/temp" };
+
+var multiBuilder = new MqttClientSubscribeOptionsBuilder();
+foreach (var t in filters)
+{
+    // 每个过滤器各自带选项字节；这里统一 QoS 1、其余全关，得到 0x01
+    multiBuilder.WithTopicFilter(f =&gt; f.WithTopic(t).WithAtLeastOnceQoS());
+}
+
+var multiAck = await client.SubscribeAsync(multiBuilder.Build());
+
+// 第 i 个原因码描述第 i 个过滤器，靠下标绑定，不靠 Topic 名
+for (var i = 0; i &lt; multiAck.Items.Count; i++)
+{
+    var code = (int)multiAck.Items[i].ResultCode;
+    Console.WriteLine($"{filters[i]} -&gt; 0x{code:X2}{(code &gt;= 0x80 ? " 失败" : " 成功")}");
+}
+</code></pre>
+<p>编译期两个坑：<code>MQTTnet.Client</code> 命名空间在 5.x 不存在，客户端类型全在 <code>MQTTnet</code> 根命名空间；<code>MqttProtocolVersion</code> 在 <code>MQTTnet.Formatter</code> 而非 <code>MQTTnet.Protocol</code>。照 4.x 写法抄，第一次 <code>dotnet build</code> 就会报找不到类型。</p>
+<h2 id="63-四个实验">6.3 四个实验</h2>
+<p><strong>实验一：No Local 开关对照。</strong></p>
+<pre><code class="language-powershell"># 关：Maximum QoS 2、RH 0，选项字节应为 0x02
+dotnet run -- off 2 SendAtSubscribe lab/nl/test edge-01
+
+# 开：只改第一个参数，选项字节应为 0x06
+dotnet run -- on 2 SendAtSubscribe lab/nl/test edge-02
+</code></pre>
+<p>关的时候会打印 <code>[RECV] topic=lab/nl/test qos=AtLeastOnce retain=False payload=loop-check</code>；开的时候这行不出现，只剩两段连接的 <code>[PHASE]</code> 与各一次 <code>[SUBACK]</code>。抓包应看到选项字节从 <code>0x02</code> 变 <code>0x06</code>，Broker 不再回投。不符时先确认协议版本确实是 5.0——显式写了 V311，No Local 位会被整段忽略。两轮用不同 ClientID 是排除会话残留；坚持用同一个 ClientID，中间至少隔一次完整断开。</p>
+<p><strong>实验二：Retain Handling 三档。</strong> 先用另一个连接写一条保留消息，把下面这段放在 6.2 的 <code>var factory = new MqttClientFactory();</code> 之前执行：</p>
+<pre><code class="language-csharp">// 种子客户端单独一条连接，ClientID 不能和被测连接撞
+var pubOptions = new MqttClientOptionsBuilder()
+    .WithTcpServer("127.0.0.1", 1883)
+    .WithProtocolVersion(MqttProtocolVersion.V500)
+    .WithClientId("seed-01")
+    // 种子连接不需要会话，用完即走
+    .WithCleanStart(true)
+    .Build();
+
+using var pubClient = factory.CreateMqttClient();
+await pubClient.ConnectAsync(pubOptions);
+
+// 关键：WithRetain(true) 才会写进保留消息表，否则只是一条普通消息
+await pubClient.PublishAsync(new MqttApplicationMessageBuilder()
+    .WithTopic("lab/rh/test")
+    .WithPayload("v1")
+    .WithRetain(true)
+    .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+    .Build());
+
+// 断开种子连接，避免影响后续观察
+await pubClient.DisconnectAsync();
+</code></pre>
+<p>三档各跑一次，ClientID 必须依次换掉：</p>
+<pre><code class="language-powershell"># 0 档：每次订阅建立都补发，选项字节 0x01
+dotnet run -- off 1 SendAtSubscribe lab/rh/test edge-rh0
+
+# 1 档：只在订阅新建时补发，选项字节 0x11
+dotnet run -- off 1 SendAtSubscribeIfNewSubscriptionOnly lab/rh/test edge-rh1
+
+# 2 档：永不补发，选项字节 0x21
+dotnet run -- off 1 DoNotSendOnSubscribe lab/rh/test edge-rh2
+</code></pre>
+<p>必须换 ClientID：第一轮建好会话后，后两轮的过滤器已经"存在"，1 档与 0 档都会走到"重订阅"那一列，看不出差别。程序自带"首连订阅 → 断开 → 重连重订阅"两段，跑一次就能同时看到两列。0 档预期输出：</p>
+<pre><code class="language-text">[PHASE] 首连完成
+[PHASE] 预期选项字节 0x01，过滤器 lab/rh/test
+[SUBACK] filter=lab/rh/test code=0x01 ok=True
+[RECV] topic=lab/rh/test qos=AtLeastOnce retain=True payload=v1
+[DISC] 断开原因=NormalDisconnection
+[PHASE] 已断开，等待重连
+[PHASE] 重连完成，会话是否还在取决于 Clean Start 与 Session Expiry
+[PHASE] 预期选项字节 0x01，过滤器 lab/rh/test
+[SUBACK] filter=lab/rh/test code=0x01 ok=True
+[RECV] topic=lab/rh/test qos=AtLeastOnce retain=True payload=v1
+</code></pre>
+<p>1 档只有第一次 <code>[RECV]</code>，2 档一次都没有。1 档如果仍然补发，先回头查 Clean Start 是不是忘改回 false——我第一次跑就栽在这，看到两段 <code>[RECV]</code> 还以为 1 档不生效。如果一定要复用同一 ClientID，就在两轮之间显式退订，把过滤器状态归零。单过滤器（<code>lab/rh/test</code>，11 字节）的退订报文，结构见 7.1：</p>
+<pre><code class="language-text">A2 10 00 09 00 00 0B 6C 61 62 2F 72 68 2F 74 65 73 74
+</code></pre>
+<p>剩余长度 = 2 + 1 + 2 + 11 = 16 = <code>0x10</code>。</p>
+<p><strong>实验三：一条报文里部分过滤器失败。</strong> 先把层级上限压到 3 以下，再跑 6.2 的第二段代码：</p>
+<pre><code class="language-powershell"># 改配置前先停 Broker，改完重启最稳
+.\bin\emqx stop
+
+# 示例写法：在 etc\emqx.conf 的 mqtt 段限制主题层级
+# 键名与语法按本机 emqx.conf 现有格式核对（待验证），不要覆盖已有配置段
+Add-Content -LiteralPath .\etc\emqx.conf -Value "mqtt.max_topic_levels = 3"
+
+# 重启并确认状态
+.\bin\emqx start
+.\bin\emqx ctl status
+</code></pre>
+<p>预期两行成功、一行 <code>0x8F</code>：</p>
+<pre><code class="language-text">factory/line1/# -&gt; 0x01 成功
+factory/line2/# -&gt; 0x01 成功
+factory/line3/+/temp -&gt; 0x8F 失败
+</code></pre>
+<p>三行全 <code>0x8F</code> 说明层级上限压得比 3 还低，前两个也被拒了；三行全成功说明配置没生效，回去确认 Broker 是否真的重启过。</p>
+<p><strong>实验四：<code>0x97</code> 的退避重试。</strong> 把订阅速率限制配到很低（键名按本机 <code>etc/emqx.conf</code> 的限流段核对，待验证，改完同样要重启），循环发订阅直到出现 <code>0x97</code>，再等窗口过去原样重发：</p>
+<pre><code class="language-csharp">var retry = 0;
+while (retry &lt; 5)
+{
+    var ack = await client.SubscribeAsync(subscribeOptions);
+
+    // 报文异常时 Items 可能为空，先挡掉，否则取 [0] 会抛越界
+    if (ack.Items.Count == 0)
+    {
+        Console.WriteLine("SUBACK 里没有原因码，报文异常");
+        break;
+    }
+
+    var code = (int)ack.Items[0].ResultCode;
+
+    // 不是配额超限就退出：成功与权限类失败都不该重试
+    if (code != 0x97)
+    {
+        Console.WriteLine($"订阅结果 0x{code:X2}，退出重试");
+        break;
+    }
+
+    // 指数退避而非固定间隔：限流窗口通常按秒级滚动，1s/2s/4s 足够跨过去
+    var delay = TimeSpan.FromSeconds(Math.Pow(2, retry));
+    Console.WriteLine($"0x97 命中，{delay.TotalSeconds}s 后重试，连接状态={client.IsConnected}");
+    await Task.Delay(delay);
+    retry++;
+}
+</code></pre>
+<p><code>0x97</code> 期间 <code>client.IsConnected</code> 一直是 true，这就是"连接没断但订阅没成"的典型形态。</p>
+<h2 id="64-抓包核对五步">6.4 抓包核对五步</h2>
+<ol>
+<li>过滤 <code>tcp.port == 1883 &amp;&amp; mqtt</code>，选中 SUBSCRIBE，核对首字节是不是 <code>82</code>。</li>
+<li>展开每组 <code>Topic Filter</code>，看紧跟的 <strong>Subscription Options</strong>——Wireshark 会直接解出四个维度；要手算就按 3.1 的位权加。</li>
+<li>用 Packet Identifier 把请求与 SUBACK 配对，确认 ID 相同。</li>
+<li>数 SUBACK 载荷里原因码条数是否等于过滤器条数，再按位置逐个对照。</li>
+<li>看订阅建立后紧跟的那条 PUBLISH 的 RETAIN：为 1 是保留消息补发（由 RH 决定），为 0 是常规转发（由 RAP 决定）。</li>
+</ol>
+<h1 id="七退订通道unsubscribe--unsuback">七、退订通道：UNSUBSCRIBE / UNSUBACK</h1>
+<h2 id="71-报文结构">7.1 报文结构</h2>
+<p>UNSUBSCRIBE 是类型 10，首字节 <code>0xA2</code>，Flags 固定 <code>0b0010</code>。载荷只有过滤器，<strong>没有选项字节</strong>——退订没有"退一半"的说法，三个订阅开关都没有对应的取消动作。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110206751-300581567.png" alt="" loading="lazy"></p>
+<p>同一条退订两个过滤器，两版差一个字节，正好是 Properties 长度：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110210331-1236675317.png" alt="" loading="lazy"></p>
+<p>把 5.0 报文按 3.1.1 形态写（少一个 <code>00</code>），Broker 先把 <code>00</code> 当 Properties 长度 0，再把 <code>0F 66</code> 读成 3942 字节的过滤器长度，剩余长度根本不够，整条判 malformed 并断开——和 SUBSCRIBE 上踩的是同一个坑。5.0 的回执（第一个成功、第二个本来没订过）：</p>
+<pre><code class="language-text">B0 05 00 08 00 00 11
+</code></pre>
+<p><code>B0</code> 是类型 11；<code>05</code> = 2 + 1 + 2；<code>00 08</code> 回显 ID；<code>00</code> 是 Properties 长度；<code>00</code> 是退订成功；<code>11</code> 是 <code>0x11</code> No subscription existed。3.1.1 的回执只有四个字节，载荷为空：</p>
+<pre><code class="language-text">B0 02 00 08
+</code></pre>
+<h2 id="72-两版差异">7.2 两版差异</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110213411-976373878.png" alt="" loading="lazy"></p>
+<p>这条差异的价值在对账：3.1.1 的退订"发出去就算数"，只能靠"还在收到消息"反推；5.0 才知道"这个过滤器本来就不存在"，做动态订阅表清理时可以直接当对账依据。<code>0x11</code> 不是失败——它表示服务端原本就没这条订阅，对"确保已退订"的目标来说是达成的，当失败反复重试只会白费报文。</p>
+<h2 id="73-退订不生效的三个原因">7.3 退订不生效的三个原因</h2>
+<ol>
+<li><strong>过滤器没有逐字节一致。</strong> UNSUBSCRIBE 不做模糊匹配，<code>factory/line1/#</code> 与 <code>factory/line1/+</code> 是两条订阅；大小写、结尾的 <code>/#</code>、多一个空格，都算不同。</li>
+<li><strong>报文本身非法。</strong> Flags 不是 <code>0b0010</code>、或 5.0 漏了 Properties 长度，Broker 断开连接，退订根本没被处理，而客户端只看到"连接断了"。</li>
+<li><strong>退订的是另一个会话。</strong> 用 Clean Start=1 重连后，旧会话的订阅已不在，退订的是新会话里的空集合。</li>
+</ol>
+<h1 id="八311-与-50差在哪升级注意什么">八、3.1.1 与 5.0：差在哪，升级注意什么</h1>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110216935-852357151.png" alt="" loading="lazy"></p>
+<p>升级时按顺序看三处：<strong>协议版本在 CONNECT 里一次性定死</strong>（3.1.1 写 <code>0x04</code>，5.0 写 <code>0x05</code>，拿不到 5.0 语义往往不是 Broker 不支持，而是协商出来就是 3.1.1）；<strong>选项字节高 6 位在 3.1.1 是保留位</strong>（写进去的 No Local 不报错、只静默无效，机理见 3.1）；<strong>UNSUBACK 载荷形态不同</strong>（同一份解析代码跨版本会读错，按协商版本分支）。</p>
+<p>不显式设置新选项时，5.0 的默认行为与 3.1.1 等价（NL=0、RAP=0、RH=0、Maximum QoS 由写入值决定），所以升级本身不改变现网行为；新收益必须靠显式设置换取，且必须把订阅选项纳入回归测试——两批客户端行为不同却都不报错，这类问题在分批上线阶段很难发现。</p>
+<h1 id="九落到生产场景决策">九、落到生产：场景决策</h1>
+<h2 id="91-网关既上报又订阅消除自回环">9.1 网关既上报又订阅，消除自回环</h2>
+<p>网关订阅 <code>gateway/cmd/+</code> 收指令，又往 <code>gateway/state</code> 写状态，日志里全是"自己刚发的数据被自己收到"，业务层写了一堆来源过滤，偶尔 filter 有 bug 就重复执行动作。处置：No Local 置 1，删掉业务层过滤。</p>
+<pre><code class="language-csharp">// using 与 6.2 相同；此处假定 client 已完成 ConnectAsync
+var subscribeOptions = new MqttClientSubscribeOptionsBuilder()
+    .WithTopicFilter(f =&gt; f
+        .WithTopic("gateway/cmd/+")
+        .WithAtLeastOnceQoS()
+        // 同连接自发的不再回投给本连接
+        .WithNoLocal(true))
+    .Build();
+
+var ack = await client.SubscribeAsync(subscribeOptions);
+
+// 开了 No Local 不代表订阅一定成功，仍要逐项判失败
+foreach (var item in ack.Items)
+{
+    var code = (int)item.ResultCode;
+    Console.WriteLine($"[SUBACK] {item.TopicFilter.Topic} 0x{code:X2}");
+}
+</code></pre>
+<p>三条边界：3.1.1 没这个选项，协议降级时业务层过滤必须留着；No Local 只认 ClientID，两条不同 ClientID 连接一收一发拦不住；业务确实需要本机收自己发的（本地调试、本地广播），这一位不能开。</p>
+<h2 id="92-弱网设备重连时的保留消息风暴">9.2 弱网设备重连时的保留消息风暴</h2>
+<p>设备频繁掉线重连，每次重连涌入几十上百条保留消息，UI 卡住、状态机被旧值反复触发。处置：状态类订阅的 RH 改成 1，配合 Clean Start=0 与足够长的 Session Expiry。</p>
+<pre><code class="language-csharp">// RH=1 只对持久会话有意义，Clean Start=1 时它等价于 0 档
+var connectOptions = new MqttClientOptionsBuilder()
+    .WithTcpServer("127.0.0.1", 1883)
+    .WithProtocolVersion(MqttProtocolVersion.V500)
+    .WithClientId("edge-01")
+    .WithCleanStart(false)
+    // 会话保留时长要覆盖设备最长离线时间，否则订阅会随会话一起消失
+    .WithSessionExpiryInterval(86400)
+    .Build();
+
+var subscribeOptions = new MqttClientSubscribeOptionsBuilder()
+    .WithTopicFilter(f =&gt; f
+        .WithTopic("alarm/edge-01/#")
+        .WithAtLeastOnceQoS()
+        // 只在该过滤器首次建立时补发保留消息，重连不再重复推快照
+        .WithRetainHandling(MqttRetainHandling.SendAtSubscribeIfNewSubscriptionOnly))
+    .Build();
+
+await client.ConnectAsync(connectOptions);
+await client.SubscribeAsync(subscribeOptions);
+</code></pre>
+<p>这套配置的软肋在会话：Clean Start=1 一冲，1 档立刻回退成 0 档，重连照样满屏快照。设备重刷固件、换证重建会话，都会走到这一步。反过来，业务真需要每次重连都拿一份快照，就别改这一位，改消费侧——把保留消息当状态覆盖而不是当事件追加；完全不要快照才用 2 档，且要确认状态初始化没依赖它。</p>
+<h2 id="93-双向桥接no-local-与-rap-成对配">9.3 双向桥接：No Local 与 RAP 成对配</h2>
+<p>两个 Broker 互相订阅对方的 <code>#</code>，消息来回弹、CPU 与带宽打满；或者反过来，保留消息过了桥就没了。处置：桥接订阅端开 NL=1 断回环，需要跨桥保留语义时同时开 RAP=1。两个属性挂在 Topic Filter 上，直接给 <code>MqttTopicFilter</code> 属性赋值（属性名以 5.2.0.1603 的 IntelliSense 为准，待验证）：</p>
+<pre><code class="language-csharp">var bridgeFilter = new MqttTopicFilter
+{
+    Topic = "up/#",
+    QualityOfServiceLevel = MqttQualityOfServiceLevel.AtLeastOnce,
+    // 断回环：桥接连接自己转发出去的消息不再收回来
+    NoLocal = true,
+    // 保留消息透传：转发时不清除 RETAIN，让对端把它当保留消息存下来
+    RetainAsPublished = true,
+};
+
+var bridgeSubscribe = new MqttClientSubscribeOptionsBuilder()
+    .WithTopicFilter(bridgeFilter)
+    .Build();
+
+var bridgeAck = await client.SubscribeAsync(bridgeSubscribe);
+
+// 桥接订阅失败通常意味着对端策略不接受，早失败好过悄悄少收消息
+foreach (var item in bridgeAck.Items)
+{
+    var code = (int)item.ResultCode;
+    if (code &gt;= 0x80)
+    {
+        Console.WriteLine($"[BRIDGE] 订阅失败 0x{code:X2}，先查对端 ACL 与共享订阅开关");
+    }
+}
+</code></pre>
+<p>这里容易出错的地方不在选项，而在两端 ClientID：撞了，No Local 等于没开，消息照旧来回弹。RAP 只影响常规转发，对端要真正存成保留消息，两端都得认这个标志，只开一端也是白搭。3.1.1 这两个选项都没有，只能靠主题前缀切分加应用层去重。</p>
+<h2 id="94-批量启动撞上限流别把瞬态当永久">9.4 批量启动撞上限流，别把瞬态当永久</h2>
+<p>设备上电瞬间并发几十条 SUBSCRIBE，部分返回 <code>0x97</code>，代码把设备标记为"权限异常"拒绝工作。处置：<code>0x97</code> 退避重试，同时把同一设备的多个过滤器合并进一条 SUBSCRIBE。合并能省多少取决于 5.2 那条尚未验证的计数方式——合并前后各发 10 条 SUBSCRIBE，统计 <code>0x97</code> 次数，两次接近说明按报文计，差 4 倍说明按过滤器计。</p>
+<pre><code class="language-csharp">var batchBuilder = new MqttClientSubscribeOptionsBuilder();
+foreach (var t in new[] { "cmd/a/#", "cmd/b/#", "cfg/a/#", "cfg/b/#" })
+{
+    // 4 个过滤器合成 1 条报文
+    batchBuilder.WithTopicFilter(f =&gt; f.WithTopic(t).WithAtLeastOnceQoS());
+}
+
+var batchAck = await client.SubscribeAsync(batchBuilder.Build());
+
+// 合并后仍要逐项数失败，否则"一条成功、三条 0x97"会被当成整体成功
+var failed = batchAck.Items.Count(i =&gt; (int)i.ResultCode &gt;= 0x80);
+Console.WriteLine($"一次订阅 {batchAck.Items.Count} 条，失败 {failed} 条");
+</code></pre>
+<p>合并省的是报文次数，代价是"哪个过滤器失败"只能靠下标定位，所以分组按业务语义切，别一次塞进上百个。如果 <code>0x97</code> 来自会话订阅数硬上限，退避永远无效，得先退订闲置过滤器。一条报文带多个过滤器时，定位失败项只有一条路：过滤器数组与返回项按下标绑定、逐项打印，写法见 6.2 第二段。3.1.1 的失败码只有 <code>0x80</code>，细分不了，只能翻服务端日志，5.0 才有区分度。</p>
+<h2 id="95-什么时候不该用这组选项">9.5 什么时候不该用这组选项</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110233372-564985719.png" alt="" loading="lazy"></p>
+<h1 id="十开销与观测">十、开销与观测</h1>
+<h2 id="101-报文体积算得出来">10.1 报文体积算得出来</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110236619-638784859.png" alt="" loading="lazy"></p>
+<p>单字符过滤器约 8 字节报文，20 字节过滤器约 27 字节，实务里单条订阅报文落在 20~40 字节；SUBACK 每条原因码 1 字节。订阅报文只在连接建立与重连时出现，在稳态流量里可以忽略。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110239900-1681626311.png" alt="" loading="lazy"></p>
+<p>以上按报文结构算出，不是采样值，真实值随过滤器长度线性变化。</p>
+<h2 id="102-真正的成本与观测指标">10.2 真正的成本与观测指标</h2>
+<ul>
+<li><strong>订阅表内存</strong>：Broker 为每条订阅维护一条记录（过滤器 + 四维选项 + 订阅者引用），订阅数越大，匹配遍历成本越高。</li>
+<li><strong>保留消息补发</strong>：RH=0 时每次订阅建立都要遍历保留消息树逐条投递。匹配该过滤器的 1000 个主题各有一条保留消息，每次重连就是 1000 条投递——远超订阅报文本身，这是"重连即雪崩"的算术来源。</li>
+<li><strong>解析开销</strong>：单条 SUBSCRIBE 塞上百个过滤器，解析与逐项校验的 CPU 明显上升、失败定位变难。我一般超过 50 个就拆开，理由是失败定位全靠下标，上百个过滤器出问题时基本没法逐个核对；这个阈值按团队排障能力定，不是协议限制。</li>
+</ul>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261206110243531-168136143.png" alt="" loading="lazy"></p>
+<h1 id="十一结论">十一、结论</h1>
+<p>最后落到五条判断上：</p>
+<ol>
+<li><strong>SUBSCRIBE 载荷是「2 字节 PacketId + N 组『2 字节长度 + 过滤器 + 1 字节选项』」，SUBACK 回「同一 PacketId + N 个原因码」，两份 N 按位置对齐。</strong> 认准这个对齐关系，绝大多数困惑都能定位。</li>
+<li><strong>选项字节没有协议默认值，写什么就是什么；写 <code>0x00</code> 等于只接受 QoS 0。</strong> 位序是 bit1~0 Maximum QoS、bit2 No Local、bit3 RAP、bit5~4 RH，bit7~6 必须为 0；3.1.1 只有低 2 位有效，且 5.0 的 SUBSCRIBE 与 UNSUBSCRIBE 都多一个 Properties 长度字节。</li>
+<li><strong>四个选项在四个时刻生效</strong>：Maximum QoS 在每条消息投递时，No Local 在投递判定时，RAP 在转发时，RH 在订阅建立那一瞬间。"配了不生效"多半是时刻搞错了。</li>
+<li><strong>No Local 断的是"同一 ClientID 自己发给自己"；RH 只管订阅建立时的补发；RAP 只管常规转发。</strong> 三者的共同点是都不管你以为它管的那件事——No Local 不做业务去重，RH 不删保留消息也不拦实时消息，RAP 管不到补发那一条。</li>
+<li><strong>失败码分组处置</strong>：<code>0x00</code>~<code>0x02</code> 是成功并带回授予 QoS；<code>0x87</code> / <code>0x8F</code> 需要人工介入；<code>0x97</code> 多数是瞬时限流，退避或合并订阅就能过去。任何 <code>&gt;= 0x80</code> 的码都必须进告警，否则"连接正常但少订阅了一批主题"会长期潜伏。</li>
+</ol>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-12 16:09">2026-12-12 16:09</span>&nbsp;
+<a href="https://www.cnblogs.com/hugogoos">IT规划师</a>&nbsp;
+阅读(<span id="post_view_count">0</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23885800);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fhugogoos%2Fp%2F23885800&amp;targetId=23885800&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
