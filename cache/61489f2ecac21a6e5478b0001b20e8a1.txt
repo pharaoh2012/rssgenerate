@@ -1,0 +1,567 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/12lisu/p/23965686" title="发布于 2026-12-14 10:52">
+    
+
+    <span role="heading" aria-level="2">Web消息实时推送的8种方案</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                <div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<h2 id="前言">前言</h2>
+<p>先看一个很常见的场景。</p>
+<p>用户支付成功，订单服务写了站内信，也往 MQ 发了一条消息。</p>
+<p>可用户当时正在电梯里，手机断网。</p>
+<p>等他重新打开页面，红点没有出现，消息也不见了。</p>
+<p>很多人的第一反应是：上个 WebSocket 不就好了？</p>
+<p>问题没有这么简单。WebSocket 只解决“连接还活着的时候，服务端能把数据发到客户端”。</p>
+<p>它没有回答：消息要不要确认，断线期间的消息存哪里，重连后从哪里补，用户有三台设备时发几份，十万人同时在线时广播会放大多少倍。</p>
+<p>今天这篇文章，就把消息推送常见的 8 种方案一次讲清楚。</p>
+<p><strong>消息推送方案的核心不是“谁连着谁”，而是消息是否需要确认、是否允许丢失、重连后是否要补发，以及服务端能否承受长连接和广播放大。</strong></p>
+<p>希望对你会有所帮助。</p>
+<h2 id="先定语义再选协议">先定语义，再选协议</h2>
+<p>推送这个词很容易把人带偏。</p>
+<p>有人把它理解成“服务端主动调用客户端”，有人把它理解成“短信、邮件、App 通知”，也有人把 MQ、WebSocket、SSE 放在一起比较。它们解决的问题并不在同一个层。</p>
+<p>真正要先确认的是下面四件事。</p>
+<table>
+<thead>
+<tr>
+<th>约束</th>
+<th>要回答的问题</th>
+<th>选错后的典型现象</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>接收方</td>
+<td>浏览器、手机、设备，还是第三方系统</td>
+<td>用 WebSocket 做离线手机推送，App 被杀后完全收不到</td>
+</tr>
+<tr>
+<td>投递语义</td>
+<td>最多一次、至少一次，还是业务侧去重</td>
+<td>重复发券、重复扣款、Webhook 被重放</td>
+</tr>
+<tr>
+<td>在线状态</td>
+<td>连接断开后消息是否要保留</td>
+<td>用户重连后看不到断线期间的通知</td>
+</tr>
+<tr>
+<td>放大成本</td>
+<td>一条消息要发给一个用户还是十万个用户</td>
+<td>网关、MQ、APNs 或 Webhook 同时被打满</td>
+</tr>
+</tbody>
+</table>
+<p>把这四件事想清楚，协议选择反而会变得简单。</p>
+<p><img alt="Mermaid 流程图：业务消息" loading="lazy" data-src="https://web-1259428203.cos.ap-chengdu.myqcloud.com/mermaid-flowchart-%C3%A4-%C3%A5-%C3%A6-%C3%A6-20261214-082405-1797207845449.png" class="lazyload"></p>
+<p>这张图只表达“消息最终从哪里出去”，不代表选了一个协议就自动拥有可靠投递。</p>
+<p>可靠性通常来自另外三样东西：持久化、确认机制和幂等消费。</p>
+<h2 id="方案一短轮询最笨但最容易算清成本">方案一：短轮询，最笨但最容易算清成本</h2>
+<p>短轮询的机制最简单：客户端每隔一段时间请求一次接口，带上本地已经收到的最大消息 ID，服务端返回这个 ID 之后的新消息。</p>
+<p>例如客户端每 5 秒请求一次：</p>
+<pre><code class="language-http">GET /api/notifications?afterId=1024
+</code></pre>
+<p>接口返回：</p>
+<pre><code class="language-json">{
+  "items": [
+    {"id": 1025, "type": "ORDER_PAID", "title": "订单已支付"},
+    {"id": 1026, "type": "COUPON_ISSUED", "title": "优惠券已到账"}
+  ],
+  "nextCursor": 1026
+}
+</code></pre>
+<p>它最大的优点是简单。没有长连接，没有心跳，没有连接注册表，任何能发 HTTP 请求的客户端都能接。</p>
+<p>但成本也很直接。</p>
+<p>假设有 10 万个在线用户，每 5 秒轮询一次，即使平台一条消息都没有，理论上也会产生 <code>100000 / 5 = 20000</code> 次请求每秒。这不是线上实测数据，只是一个用来判断数量级的算术。</p>
+<p>如果所有客户端都在整点、整分重新拉取，还会出现明显的请求尖峰。</p>
+<p>所以短轮询至少要加三样东西：</p>
+<p>第一，客户端轮询间隔加随机抖动，避免同一秒集中请求。</p>
+<p>第二，接口用游标而不是页码。页码在消息持续写入时会重复或漏数据，游标更适合增量同步。</p>
+<p>第三，给空结果设置短缓存和合理的限流。缓存时间不能太长，否则新消息会被延迟；限流也不能只按 IP，因为大量用户可能来自同一个企业出口。</p>
+<p>短轮询适合后台管理页、消息频率很低的通知、活动配置同步，以及作为其他推送链路失败后的兜底。</p>
+<p>它不适合高频聊天，也不适合百万在线用户同时等消息的场景。</p>
+<h2 id="方案二长轮询把等放到服务端">方案二：长轮询，把“等”放到服务端</h2>
+<p>长轮询和短轮询的区别只有一句话：客户端发出请求后，服务端不立刻返回，而是把请求挂住一段时间；有消息就马上返回，没有消息就等到超时再返回。</p>
+<p>下面这个时序图能看出差别。</p>
+<p><img alt="Mermaid 时序图：客户端" loading="lazy" data-src="https://web-1259428203.cos.ap-chengdu.myqcloud.com/mermaid-sequence-%C3%A5-%C3%A6-%C3%A7-20261214-082416-1797207856395.png" class="lazyload"></p>
+<p>长轮询减少了空请求，但并没有消除状态。</p>
+<p>服务端需要知道哪个请求正在等哪个用户的消息，还要在消息到达时唤醒对应的请求。Spring MVC 里可以用 <code>DeferredResult</code> 做异步挂起，避免一个请求长期占用一个 Servlet 线程。</p>
+<p>下面是一个上下文片段，省略了消息存储和注册中心的实现。</p>
+<pre><code class="language-java">@GetMapping("/notifications/wait")
+public DeferredResult&lt;List&lt;Notification&gt;&gt; wait(
+        @RequestHeader(value = "X-Cursor", defaultValue = "0") long cursor) {
+    DeferredResult&lt;List&lt;Notification&gt;&gt; result = new DeferredResult&lt;&gt;(30_000L);
+    notificationService.register(cursor, result);
+    return result;
+}
+</code></pre>
+<p>它最容易踩的坑不是“怎么挂起”，而是“超时和消息到达的竞态”。</p>
+<p>假设服务端在 30 秒时准备返回空结果，而消息恰好在 29.999 秒写入。如果客户端拿到空结果后直接重新请求，却没有带上游标，就可能错过这条消息。</p>
+<p>修复方式不是把超时调长，而是让每次响应都携带明确的游标，并允许客户端用旧游标重新拉取。</p>
+<p>还有一个经常被忽略的限制：反向代理、负载均衡和浏览器都有自己的空闲超时。服务端挂了 60 秒，代理可能在 30 秒就把连接断掉。长轮询的服务端超时必须小于链路中最短的空闲超时，并且客户端要能处理“连接被中间层关闭”的情况。</p>
+<p>长轮询适合老浏览器、单向通知、消息频率不高但又不想频繁空轮询的场景。</p>
+<p>如果连接数非常大，连接注册表和唤醒机制本身就会变成新的复杂度，这时候应该优先考虑 SSE 或 WebSocket。</p>
+<h2 id="方案三sse单向文本推送的带游标-http">方案三：SSE，单向文本推送的“带游标 HTTP”</h2>
+<p>SSE 的全称是 Server-Sent Events。</p>
+<p>它使用普通 HTTP 连接，服务端返回 <code>text/event-stream</code>，之后持续向客户端写入文本事件。浏览器原生的 <code>EventSource</code> 会自动重连，也会在重连时带上最后收到的事件 ID。</p>
+<p>这就是 SSE 最重要的工程价值：<strong>它不是一条“断了就什么都没有”的长连接，而是一条带事件游标的 HTTP 流。</strong></p>
+<p>最小事件格式如下：</p>
+<pre><code class="language-text">id: 1026
+event: notification
+data: {"type":"COUPON_ISSUED","title":"优惠券已到账"}
+
+</code></pre>
+<p>注意最后要有一个空行。没有空行，很多客户端不会认为这个事件结束。</p>
+<p>下面是一个可以独立运行的 JDK 示例。它手写了一个 SSE 接口，并且读取 <code>Last-Event-ID</code>，只补发该 ID 之后的事件。</p>
+<pre><code class="language-java">import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.concurrent.Executors;
+
+public class SsePushDemo {
+    record PushEvent(long id, String data) {
+    }
+
+    private static final List&lt;PushEvent&gt; EVENTS = List.of(
+            new PushEvent(1, "order-created"),
+            new PushEvent(2, "order-paid"),
+            new PushEvent(3, "coupon-issued")
+    );
+
+    public static void main(String[] args) throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress(8080), 0);
+        server.createContext("/stream", SsePushDemo::stream);
+        server.setExecutor(Executors.newCachedThreadPool());
+        server.start();
+        System.out.println("SSE endpoint: http://localhost:8080/stream");
+    }
+
+    private static void stream(HttpExchange exchange) throws IOException {
+        exchange.getResponseHeaders().set("Content-Type", "text/event-stream; charset=utf-8");
+        exchange.getResponseHeaders().set("Cache-Control", "no-cache");
+        exchange.getResponseHeaders().set("X-Accel-Buffering", "no");
+        exchange.sendResponseHeaders(200, 0);
+
+        long lastEventId = parseLastEventId(exchange.getRequestHeaders().getFirst("Last-Event-ID"));
+        try (OutputStream out = exchange.getResponseBody()) {
+            for (PushEvent event : EVENTS) {
+                if (event.id() &gt; lastEventId) {
+                    writeEvent(out, event);
+                }
+            }
+
+            for (int i = 0; i &lt; 5; i++) {
+                try {
+                    Thread.sleep(1000L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                out.write(": ping\n\n".getBytes(StandardCharsets.UTF_8));
+                out.flush();
+            }
+        } finally {
+            exchange.close();
+        }
+    }
+
+    private static long parseLastEventId(String value) {
+        if (value == null || value.isBlank()) {
+            return 0L;
+        }
+        try {
+            return Long.parseLong(value);
+        } catch (NumberFormatException ignored) {
+            return 0L;
+        }
+    }
+
+    private static void writeEvent(OutputStream out, PushEvent event) throws IOException {
+        String frame = "id: " + event.id() + "\n"
+                + "event: notification\n"
+                + "data: " + event.data() + "\n\n";
+        out.write(frame.getBytes(StandardCharsets.UTF_8));
+        out.flush();
+    }
+}
+</code></pre>
+<p>这段代码不是伪代码。我用 JDK 25 编译运行过，然后用下面这条命令模拟“客户端已经收到 1 号事件后断线重连”：</p>
+<pre><code class="language-bash">javac --add-modules jdk.httpserver -d out SsePushDemo.java
+java --add-modules jdk.httpserver -cp out SsePushDemo
+curl -i -N --max-time 3 -H 'Last-Event-ID: 1' http://localhost:8080/stream
+</code></pre>
+<p>响应头和事件内容如下，只保留关键部分：</p>
+<pre><code class="language-text">HTTP/1.1 200 OK
+X-accel-buffering: no
+Transfer-encoding: chunked
+Content-type: text/event-stream; charset=utf-8
+Cache-control: no-cache
+
+id: 2
+event: notification
+data: order-paid
+
+id: 3
+event: notification
+data: coupon-issued
+</code></pre>
+<p>客户端带的是 1，服务端从 2 开始发，没有重复发 1。这就是 SSE 的断点续传基础。</p>
+<p>生产环境不必直接使用 <code>com.sun.net.httpserver</code>。Spring MVC 的 <code>SseEmitter</code> 或 WebFlux 的 <code>ServerSentEvent</code> 都可以实现同样的 <code>id</code>、重连和补发语义，关键不在 API 名字，而在事件保留和 <code>Last-Event-ID</code> 的处理。</p>
+<p>但不要把它理解成“SSE 自带可靠消息”。</p>
+<p>真正的可靠性来自服务端保留了事件。如果事件只保留 30 秒，客户端第二天才重连，<code>Last-Event-ID</code> 再正确也补不出来。生产环境通常要设置两层兜底：短时间断线走 SSE 补发，超过保留窗口就触发全量同步或 REST 增量查询。</p>
+<p>还有一个常见坑是代理缓冲。服务端明明已经写了事件，Nginx、网关或压缩层却把数据攒在缓冲区里，客户端只能看到心跳。除了设置 <code>X-Accel-Buffering: no</code>，还要确认网关不会对 <code>text/event-stream</code> 做强缓存或统一压缩。</p>
+<p>浏览器端也有连接数限制。HTTP/1.1 下同一个域名通常只有少量并发连接，开很多标签页会互相挤占；HTTP/2 会好一些，但每个标签页仍然是一条流。不要为了每个小功能都建一条 SSE 连接，能合并的通知尽量走同一个事件流。</p>
+<p>鉴权也要单独考虑。浏览器原生 <code>EventSource</code> 不能像 <code>fetch</code> 一样随意加 <code>Authorization</code> 请求头，常见做法是使用同站 Cookie，或者先换一个短期、一次性的票据再建立连接。不要把长期令牌直接拼在 URL 上，查询串很容易进入访问日志。</p>
+<p>SSE 适合 Web 端的订单状态、站内通知、任务进度、日志尾随和 AI 流式输出。</p>
+<p>它不适合双向交互，也不适合传输二进制大文件。</p>
+<h2 id="方案四websocket双向低延迟但要把消息语义自己补上">方案四：WebSocket，双向低延迟，但要把消息语义自己补上</h2>
+<p>WebSocket 解决的是双向通信。</p>
+<p>客户端和服务端通过 HTTP 完成一次握手，之后升级成 WebSocket 连接。双方都可以主动发帧，文本和二进制都能传。聊天、协同编辑、在线游戏、实时报价这类需要客户端和服务端频繁互发的场景，用它更自然。</p>
+<p>WebSocket 的底层仍然是 TCP。TCP 能保证一条连接还活着时的有序和可靠，但它不能保证客户端断线、换网、进程被杀之后，消息还会自动出现在新连接上。</p>
+<p>看下面这个时序。</p>
+<p><img alt="Mermaid 时序图：用户端" loading="lazy" data-src="https://web-1259428203.cos.ap-chengdu.myqcloud.com/mermaid-sequence-%C3%A7-%C3%A6-%C3%A7-20261214-082430-1797207870776.png" class="lazyload"></p>
+<p>所以一个生产级 WebSocket 推送至少要补齐四件事：</p>
+<p>第一，连接注册。网关要知道哪个用户、哪个设备、哪条连接，不能只存一个 <code>userId -&gt; session</code> 的 Map。</p>
+<p>第二，心跳和半开连接检测。网络断了但 TCP 还没收到 FIN 时，连接可能一直挂着。服务端要检测超时，客户端也要主动重建。</p>
+<p>第三，消息序号和 ACK。客户端收到消息后回 ACK，服务端才能决定是否重发。只有连接层可靠、应用层没有确认，仍然会丢消息。</p>
+<p>第四，重连后的补偿。客户端重连时上报本地最大序号，服务端从消息存储里补发。补发和实时推送之间还要去重，否则同一条消息可能到达两次。</p>
+<p>下面是一个 Spring WebSocket 的上下文片段，省略了鉴权、序列化和连接注册表实现。</p>
+<pre><code class="language-java">public class NotificationHandler extends TextWebSocketHandler {
+    private final SessionRegistry sessionRegistry;
+
+    @Override
+    public void afterConnectionEstablished(WebSocketSession session) throws Exception {
+        sessionRegistry.add(session);
+    }
+
+    @Override
+    public void afterConnectionClosed(WebSocketSession session, CloseStatus status) throws Exception {
+        sessionRegistry.remove(session);
+    }
+
+    public void push(String userId, Notification notification) throws IOException {
+        for (WebSocketSession session : sessionRegistry.findByUserId(userId)) {
+            session.sendMessage(new TextMessage(notification.toJson()));
+        }
+    }
+}
+</code></pre>
+<p>这段代码只能说明连接管理的位置，不是完整实现。真正上线时，<code>sendMessage</code> 还要处理并发写、连接已关闭、背压和发送超时。</p>
+<p>WebSocket 还有两个常见的失败路径。</p>
+<p>一个是重连风暴。网关重启后，几万个客户端同时重连，如果没有指数退避和随机抖动，刚启动的服务会被重连请求再次打满。</p>
+<p>另一个是认证过期。连接建立时用户是合法的，不代表连接可以永久使用。长连接要定期检查会话或令牌是否过期，必要时主动关闭，让客户端重新鉴权。</p>
+<p>WebSocket 适合聊天、协同、实时编辑和需要低延迟双向交互的业务。</p>
+<p>如果只是服务端向页面推通知，WebSocket 往往比 SSE 多背了一层状态管理。</p>
+<h2 id="方案五mq-驱动的站内通知别把-mq-当成客户端通道">方案五：MQ 驱动的站内通知，别把 MQ 当成客户端通道</h2>
+<p>这里先把一个概念说清楚：MQ 不是客户端推送协议。</p>
+<p>客户端浏览器不会直接连 Kafka，也不会直接连 RabbitMQ。MQ 解决的是服务端之间的解耦、缓冲、重放和多消费者分发。它常常出现在推送系统里，但位置是在业务服务和推送网关之间。</p>
+<p>一个比较稳的链路是这样：</p>
+<p><img alt="Mermaid 流程图：业务事务" loading="lazy" data-src="https://web-1259428203.cos.ap-chengdu.myqcloud.com/mermaid-flowchart-%C3%A4-%C3%A5-%C3%A4o-%C3%A5-20261214-082444-1797207884309.png" class="lazyload"></p>
+<p>业务事务只负责写业务表和本地消息表，投递器再把消息发到 MQ。这样即使 MQ 暂时不可用，消息也不会因为业务事务回滚而凭空消失。</p>
+<p>本地消息表至少要记录事件 ID、业务 ID、用户 ID、消息内容、状态和重试次数。</p>
+<pre><code class="language-sql">CREATE TABLE notification_outbox (
+    event_id     VARCHAR(64) PRIMARY KEY,
+    user_id      BIGINT      NOT NULL,
+    event_type   VARCHAR(64) NOT NULL,
+    payload      JSON        NOT NULL,
+    status       VARCHAR(16) NOT NULL,
+    retry_count  INT         NOT NULL DEFAULT 0,
+    created_at   TIMESTAMP   NOT NULL
+);
+</code></pre>
+<p>消费端要用 <code>eventId</code> 做幂等。因为 MQ 通常是至少一次投递，消费者处理成功但确认失败时，同一条消息可能再次出现。</p>
+<p>Spring Kafka 的上下文片段可以写成这样：</p>
+<pre><code class="language-java">@KafkaListener(topics = "notification-events", groupId = "push-gateway")
+public void onNotification(NotificationEvent event) {
+    if (inbox.isDone(event.eventId())) {
+        return;
+    }
+    try {
+        gateway.push(event.userId(), event);
+        inbox.markDone(event.eventId());
+    } catch (RuntimeException e) {
+        throw e;
+    }
+}
+</code></pre>
+<p>这里有一个容易讲错的地方：消费者组能保证同一条消息在同一个分区内只被组里的一个消费者拿到，但它不保证这个消费者所在的网关一定持有目标用户的连接。</p>
+<p>所以网关路由要和 MQ 分区一起设计。常见做法是用 <code>userId</code> 做分区键，并让同一套哈希规则把用户分配到固定网关；或者把在线状态放到 Redis，消费者根据 <code>userId -&gt; gatewayId</code> 做定向转发。</p>
+<p>如果用户有多台设备，还要把“用户级消息”再扇出成“设备级消息”。站内信可以只存一份，在线推送则要按设备分别发送，并在客户端用 <code>eventId + deviceId</code> 去重。</p>
+<p>MQ 方案的失败路径主要有三类。</p>
+<p>第一类是重复：消费成功、确认失败，消息重投。解决方式是唯一键和幂等消费，不是把消费逻辑写得更快。</p>
+<p>第二类是积压：某个热点用户或热门活动导致分区倾斜。解决方式是拆分热点、限制单用户扇出、监控消费延迟，并在积压时降级为只写站内信。</p>
+<p>第三类是重平衡：消费者实例变化时分区迁移，短时间内可能出现重复或延迟。业务侧要把延迟和重复都当成正常故障模型处理，而不是假设 MQ 永远平稳。</p>
+<h2 id="方案六apns-和-fcm移动端离线推送不是发个-http-请求">方案六：APNs 和 FCM，移动端离线推送不是“发个 HTTP 请求”</h2>
+<p>手机 App 的推送链路通常是：业务服务把消息交给 APNs 或 FCM，平台再交给操作系统，最后才轮到 App。</p>
+<p>这条链路的最大特点是：<strong>App 不在运行，也可能收到通知；但收到通知，不代表业务消息已经被 App 处理。</strong></p>
+<p>所以移动端推送一般要和站内信一起设计。推送负责提醒，站内信负责可追溯和补拉。</p>
+<p>Android 和 iOS 的接入方式不同。</p>
+<p>FCM 使用服务账号获取访问令牌，再调用 HTTP v1 接口；APNs 使用基于令牌的鉴权，通过 HTTP/2 发送。</p>
+<p>两者都不是“配一个密钥就永远可用”，设备令牌会轮换，应用被卸载、权限被关闭、证书或服务账号配置错误，都会让推送失败。</p>
+<p>先看这张图，注意移动推送只负责把提醒送到系统通知层，真正的业务数据仍然要回到站内信。</p>
+<p><img alt="Mermaid 流程图：业务服务" loading="lazy" data-src="https://web-1259428203.cos.ap-chengdu.myqcloud.com/mermaid-flowchart-%C3%A4-%C3%A5-%C3%A6-%C3%A5-20261214-082818-1797208098349.png" class="lazyload"></p>
+<p>这张图里的三个分叉要分开处理：令牌失效就清理，平台限流就退避，用户没有打开 App 时不要把通知当成业务确认。</p>
+<p>FCM 的请求体可以简化成下面这样：</p>
+<pre><code class="language-json">{
+  "message": {
+    "token": "device-token",
+    "notification": {
+      "title": "订单已支付",
+      "body": "点击查看订单详情"
+    },
+    "data": {
+      "eventId": "evt-1001",
+      "route": "/orders/1001"
+    },
+    "android": {
+      "collapse_key": "order-1001"
+    }
+  }
+}
+</code></pre>
+<p><code>eventId</code> 是给 App 做幂等和埋点用的，<code>route</code> 用来决定点击后跳到哪里。<code>collapse_key</code> 只是告诉平台尽量合并同一类通知，不能把它当成业务去重。</p>
+<p>失败处理要分类型。</p>
+<p>如果平台明确返回设备令牌失效，例如 FCM 的 <code>UNREGISTERED</code>，或者 APNs 的 <code>410 Unregistered</code>，就应该把令牌标记为失效，停止继续发送。</p>
+<p>如果是平台限流或临时 5xx，要退避重试，并把失败事件放回队列。不要在一个请求里同步重试十次，否则只会把故障放大。</p>
+<p>如果是用户关闭了通知权限，服务端通常无法通过推送接口感知，只能依赖 App 上报状态。这时站内信仍然是唯一可靠的内容入口。</p>
+<p>还要注意，APNs 和 FCM 的 payload 都有大小限制，不适合塞完整业务对象。消息里放 ID、路由和少量展示字段，App 收到后再查详情，通常更稳。</p>
+<p>移动端推送适合订单状态、审核结果、客服回复、直播提醒这类“现在需要用户注意”的事件。</p>
+<p>它不适合把关键数据只放在通知里。用户可能关权限、手机可能没电、系统可能合并通知，真正的消息源必须留在服务端。</p>
+<h2 id="方案七webhook服务端到服务端的至少一次投递">方案七：Webhook，服务端到服务端的至少一次投递</h2>
+<p>Webhook 不是发给用户的消息，而是你的系统把事件推给第三方系统。</p>
+<p>比如支付平台在支付成功后回调商户，代码托管平台在提交后回调 CI，SaaS 平台在订单变化后回调客户系统。</p>
+<p>机制看起来就是发一个 HTTP POST：</p>
+<pre><code class="language-http">POST /callback/payment
+Content-Type: application/json
+X-Event-Id: evt-1001
+X-Timestamp: 1765584000
+X-Signature: 4f7d...
+
+{"eventId":"evt-1001","orderId":"1001","status":"PAID"}
+</code></pre>
+<p>但真正的难点不在“发”，而在“发失败之后怎么办”。</p>
+<p>Webhook 通常采用至少一次投递。接收方返回 2xx，发送方认为成功；超时、连接失败、接收方返回 5xx，就进入重试。重试可能持续几分钟，也可能持续几天，期间同一条事件可能到达多次。</p>
+<p>所以接收方必须做两件事：验签和去重。</p>
+<p>这张图看的是失败后的重试，而不是理想情况下的一次成功。</p>
+<p><img alt="Mermaid 时序图：发送方" loading="lazy" data-src="https://web-1259428203.cos.ap-chengdu.myqcloud.com/mermaid-sequence-%C3%A5-%C3%A9-%C3%A6-1-20261214-082835-1797208115187.png" class="lazyload"></p>
+<p>重试是发送方的正常策略，去重则是接收方必须承担的责任。两边只做一半，Webhook 迟早会出问题。</p>
+<p>验签要覆盖原始请求体、时间戳和签名，不能先反序列化再拼字符串，否则字段顺序或空格变化会导致签名对不上。时间戳还要限制偏差，防止旧请求被重放。</p>
+<p>下面是一个签名校验的上下文片段，省略了密钥管理和时钟注入。</p>
+<pre><code class="language-java">Mac mac = Mac.getInstance("HmacSHA256");
+mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+String signed = timestamp + "." + rawBody;
+String expected = HexFormat.of().formatHex(
+        mac.doFinal(signed.getBytes(StandardCharsets.UTF_8)));
+boolean valid = MessageDigest.isEqual(
+        expected.getBytes(StandardCharsets.UTF_8),
+        signature.getBytes(StandardCharsets.UTF_8));
+</code></pre>
+<p>去重要有唯一约束或幂等表。只靠内存里的 <code>Set</code> 不行，进程重启就丢了；只靠“先查再插”也不行，两个并发请求可能同时查到不存在。</p>
+<pre><code class="language-sql">INSERT INTO webhook_inbox(event_id, received_at)
+VALUES (?, CURRENT_TIMESTAMP);
+</code></pre>
+<p>给 <code>event_id</code> 建唯一索引，重复插入失败时直接返回成功，表示“这条事件我已经处理过了”。如果事件处理本身很慢，可以先把事件落库，再由后台任务异步处理。</p>
+<p>可以用同一份请求重放两次做检查：</p>
+<pre><code class="language-bash">curl -X POST http://localhost:8080/callback/payment \
+  -H 'Content-Type: application/json' \
+  -H 'X-Event-Id: evt-1001' \
+  -d '{"orderId":"1001","status":"PAID"}'
+</code></pre>
+<p>第二次请求也返回 2xx，但数据库里只有一条 <code>evt-1001</code> 的业务记录，这才叫幂等。</p>
+<p>上面这条命令只验证幂等，省略了真实 Webhook 必须携带的时间戳和签名头。</p>
+<p>Webhook 还要防 SSRF。回调地址如果允许用户自由填写，发送端必须限制内网地址、云元数据地址和危险端口，不能只做一次字符串前缀判断。</p>
+<p>它适合系统集成、支付通知、CI/CD 触发和开放平台事件订阅。</p>
+<p>它不适合作为面向终端用户的实时通知渠道，因为接收方的可用性、幂等能力和安全策略都不由你控制。</p>
+<h2 id="方案八mqtt海量设备和弱网环境的长连接协议">方案八：MQTT，海量设备和弱网环境的长连接协议</h2>
+<p>MQTT 是发布/订阅协议，常用于 IoT 设备、车联网、移动弱网和需要保持大量长连接的终端。</p>
+<p>设备连接 Broker 后订阅主题，发布者把消息发到主题，Broker 再转发给订阅者。主题支持通配符，例如设备告警可以订阅 <code>device/+/alert</code>。</p>
+<p>MQTT 最容易被讲成“适合物联网的轻量级消息队列”，但它真正需要掌握的是 QoS、会话和遗嘱消息。</p>
+<p>这张图看的是 Broker 如何区分在线转发、离线会话和设备异常。</p>
+<p><img alt="Mermaid 流程图：设备发布" loading="lazy" data-src="https://web-1259428203.cos.ap-chengdu.myqcloud.com/mermaid-flowchart-%C3%A8-3-4%C3%A5-%C3%A5-%C3%A5-20261214-082842-1797208122447.png" class="lazyload"></p>
+<p>在线转发、离线队列、保留消息和遗嘱消息解决的是不同问题，不能用一个 QoS 参数全部代替。</p>
+<table>
+<thead>
+<tr>
+<th>QoS</th>
+<th>语义</th>
+<th>代价</th>
+<th>适用情况</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td>最多一次</td>
+<td>最低，可能丢失</td>
+<td>高频遥测、可接受丢点的数据</td>
+</tr>
+<tr>
+<td>1</td>
+<td>至少一次</td>
+<td>需要 PUBACK，可能重复</td>
+<td>设备告警、状态通知</td>
+</tr>
+<tr>
+<td>2</td>
+<td>协议层不重复</td>
+<td>握手次数更多，状态更重</td>
+<td>不能重复下发的控制指令</td>
+</tr>
+</tbody>
+</table>
+<p>QoS 2 也不是“应用绝对不会重复处理”。如果业务处理成功、确认之前进程崩溃，或者业务副作用和协议确认不在同一个事务里，仍然要靠业务幂等兜底。</p>
+<p>除了 QoS，MQTT 还有两个很实用的能力。</p>
+<p>一个是保留消息。发布者把某个主题的最后一条状态保留下来，新订阅者连上后马上能拿到当前状态，不用等下一次发布。</p>
+<p>另一个是遗嘱消息。设备异常断开时，Broker 可以替它发布一条预先设置好的消息，让运维系统知道设备离线。注意遗嘱只能说明连接异常，不能证明设备真的损坏。</p>
+<p>在服务器上，可以用 Mosquitto 客户端做最小验证：</p>
+<pre><code class="language-bash">mosquitto_sub -h broker.example.com -t 'device/+/alert' -q 1
+mosquitto_pub -h broker.example.com -t 'device/A/alert' -q 1 -m 'temperature-high'
+</code></pre>
+<p>如果订阅端能收到 <code>temperature-high</code>，说明 Broker、主题和 QoS 链路基本通了。生产环境还要验证断线重连、会话恢复、离线消息上限和 Broker 集群切换。</p>
+<p>MQTT 的失败路径主要来自状态和规模。</p>
+<p>连接数上去以后，Broker 要维护每个客户端的会话、订阅关系和未确认消息。会话保留时间越长、离线队列越大，内存和磁盘压力越高。</p>
+<p>通配符订阅方便，但会让 Broker 做更多匹配和消息复制。热点主题被大量设备订阅时，广播成本会直线上升。</p>
+<p>设备重复上线、令牌轮换和网络抖动还会制造大量重连。客户端要用退避和随机抖动，服务端要限制单设备的连接频率。</p>
+<p>MQTT 适合设备上报、远程控制、弱网终端和需要 QoS 语义的发布/订阅场景。</p>
+<p>它不适合替代业务数据库，也不适合把每一条用户消息都无脑塞进 Broker 里长期保存。</p>
+<h2 id="总结">总结</h2>
+<p>把前面的内容压缩成一张表，差异会更清楚。</p>
+<table>
+<thead>
+<tr>
+<th>方案</th>
+<th>方向</th>
+<th>离线能力</th>
+<th>投递语义</th>
+<th>断线补偿</th>
+<th>主要成本</th>
+<th>典型场景</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>短轮询</td>
+<td>客户端拉取</td>
+<td>有</td>
+<td>业务自定义</td>
+<td>游标</td>
+<td>空请求多</td>
+<td>低频通知、后台页</td>
+</tr>
+<tr>
+<td>长轮询</td>
+<td>客户端拉取，服务端挂起</td>
+<td>有</td>
+<td>业务自定义</td>
+<td>游标</td>
+<td>连接和线程管理</td>
+<td>老浏览器、简单单向</td>
+</tr>
+<tr>
+<td>SSE</td>
+<td>服务端到客户端</td>
+<td>无</td>
+<td>业务自定义</td>
+<td>Last-Event-ID</td>
+<td>长 HTTP、代理配置</td>
+<td>Web 单向通知</td>
+</tr>
+<tr>
+<td>WebSocket</td>
+<td>双向</td>
+<td>无</td>
+<td>业务自定义 ACK</td>
+<td>序号加消息补偿</td>
+<td>连接状态、心跳、重连</td>
+<td>聊天、协同</td>
+</tr>
+<tr>
+<td>MQ 加网关</td>
+<td>服务端分发</td>
+<td>有</td>
+<td>通常至少一次</td>
+<td>Outbox、Inbox、偏移量</td>
+<td>运维、重复、分片</td>
+<td>站内信、在线推送</td>
+</tr>
+<tr>
+<td>APNs/FCM</td>
+<td>服务端到系统</td>
+<td>有</td>
+<td>平台尽力而为</td>
+<td>App 主动补拉</td>
+<td>令牌、权限、平台限制</td>
+<td>手机离线提醒</td>
+</tr>
+<tr>
+<td>Webhook</td>
+<td>服务端到服务端</td>
+<td>接收方决定</td>
+<td>通常至少一次</td>
+<td>重试加 eventId</td>
+<td>幂等、验签、安全</td>
+<td>第三方集成</td>
+</tr>
+<tr>
+<td>MQTT</td>
+<td>发布订阅</td>
+<td>会话决定</td>
+<td>QoS 0、1、2</td>
+<td>会话加业务游标</td>
+<td>Broker、连接和状态</td>
+<td>IoT、弱网设备</td>
+</tr>
+</tbody>
+</table>
+<p>选型时先问五个问题。</p>
+<ol>
+<li>接收方是浏览器、手机、设备，还是第三方系统？先把渠道定对，再谈协议。</li>
+<li>消息能不能丢？不能丢就必须有持久化、确认、重试和幂等，协议只是其中一层。</li>
+<li>断线后要不要补？要补就必须设计游标、事件保留窗口和全量同步兜底。</li>
+<li>是否需要客户端回传？需要双向交互选 WebSocket，只需要服务端下发优先考虑 SSE。</li>
+<li>一条消息会放大成多少份？广播、扇出和多设备会把连接成本成倍放大，必须在网关和 MQ 层提前限流。</li>
+</ol>
+<p>下面这棵决策树可以作为第一版判断。</p>
+<p><img alt="Mermaid 流程图：消息要发给谁" loading="lazy" data-src="https://web-1259428203.cos.ap-chengdu.myqcloud.com/mermaid-flowchart-%C3%A6-%C3%A6-%C3%A8-%C3%A5-%C3%A7-%C3%A8-20261214-082519-1797207919992.png" class="lazyload"></p>
+<p>监控上，至少要看六个数：连接数、重连率、消息投递延迟的 P99、重复消费率、队列积压量、第三方回调失败率。</p>
+<p>如果 SSE 或 WebSocket 的重连率突然升高，先看网关和网络，不要先怪消息内容。</p>
+<p>如果 MQ 消费延迟升高，先看分区倾斜和下游网关，不要只扩消费者。</p>
+<p>如果 APNs/FCM 的成功率下降，先区分令牌失效、权限关闭和平台限流。</p>
+<p>如果 Webhook 的失败率升高，先看对方的 5xx、超时和重试队列，不要把所有失败都当成自己的代码问题。</p>
+<p>降级也要提前设计。最实用的降级不是“换一个更复杂的协议”，而是保留一条更笨但可用的链路：推送失败就写站内信，长连接不可用就退回轮询，第三方回调失败就进入重试队列并允许人工重放。</p>
+<p>最后把整篇文章收成一句话：</p>
+<p><strong>先确定消息语义，再选择传输协议；先保证可追溯和可补偿，再追求低延迟。</strong></p>
+<p>如果现在就要做一个新系统，我的默认组合是：Web 端单向通知用 SSE，手机端用 APNs/FCM 加站内信，服务端内部用 MQ 做解耦，第三方集成用带验签和重试的 Webhook，设备侧再考虑 MQTT。</p>
+<h2 id="相关阅读">相关阅读</h2>
+<ul>
+<li><a href="https://www.susan.net.cn/article/10-mq-use-cases-in-my-work.html" target="_blank" rel="noopener nofollow">我工作中用MQ的10种场景</a></li>
+<li><a href="https://www.susan.net.cn/article/5-solutions-for-mq-message-loss.html" target="_blank" rel="noopener nofollow">解决MQ消息丢失问题的5种方案</a></li>
+<li><a href="https://www.susan.net.cn/article/8-async-implementations.html" target="_blank" rel="noopener nofollow">异步的8种实现方案</a></li>
+</ul>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-14 10:53">2026-12-14 10:52</span>&nbsp;
+<a href="https://www.cnblogs.com/12lisu">苏三说技术</a>&nbsp;
+阅读(<span id="post_view_count">84</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23965686);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2F12lisu%2Fp%2F23965686&amp;targetId=23965686&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
