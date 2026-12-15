@@ -1,0 +1,501 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/hugogoos/p/23892590" title="发布于 2026-12-14 15:04">
+    
+
+    <span role="heading" aria-level="2">MQTT 协议原理 | 1.5 倍、2 倍还是 2.5 倍？KeepAlive 超时判定到底谁说了算</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                    <div id="cnblogs_post_description" style="display: none">
+        
+        客户端承诺 K 秒内发报文，Broker 按 k×K' 收不到就断，k 在 1.5~2.5 之间且不可查。5.0 的 0x13 会改写请求值，PINGREQ 堵在发送侧也会被判死；先测出本机乘数再定阈值。
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>一条 MQTT 连接断没断，客户端和 Broker 经常给出两个答案。客户端日志里 <code>ConnectedAsync</code> 只打印过一次，之后再没有断开事件；Broker 那边这条连接早就被清掉了，<code>$events/client_disconnected</code> 里躺着一条 <code>keepalive_timeout</code>。设备以为自己在线，云端认为设备已离线，中间没有任何人发出通知。</p>
+<p>这不是异常，是 KeepAlive 的常态。它由两个 2 字节的报文、一个 16 位整数字段、一个不出现在任何报文里的判定倍数构成。把这三样的作用范围划清，绝大多数“莫名掉线”十分钟内就能归到某一环：Broker 判定窗口比预期宽，PINGREQ 根本没上网，5.0 的 Server Keep Alive 改掉了请求值，或者 KeepAlive 填了 0 之后被 NAT 悄悄回收。</p>
+<p>遇到这类问题先量一个数：这台 Broker 到底按几倍判定。量出来是 1.5 倍，就往下查发送侧；量出来是 2 倍以上，就别再改客户端参数了——合规放宽不是 bug，改也改不动。另外两条经验：CONNACK 带了 Server Keep Alive，本地估算全按它重算；KeepAlive=0 不是“心跳无限长”，是关掉判定，半开连接只能靠别的层发现。</p>
+<h1 id="一判定主线kk-与生效值">一、判定主线：K、k 与生效值</h1>
+<p>一条连接上有三个时间在跑，名字很像，含义完全不同。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102225095-1993706040.png" alt="" loading="lazy"></p>
+<p>判定窗口是 <code>k × K'</code>，不出现在任何报文里，由前两者算出。这里有一处不对称：<strong>客户端承诺在 K 秒内发出报文，Broker 执行的是 k × K' 内收不到就断开。</strong> 前者是规范给客户端的义务，后者是给服务端的义务，差出来的那段才是网络延迟与调度抖动的容错空间。</p>
+<p>k 不协商、不可查、没有字段承载。客户端无法询问 Broker 用的是 1.5、2 还是 2.5，只能靠文档或实测反推，所以参数一律按 1.5 做保守估算、按实测上界做监控阈值。</p>
+<h2 id="11-时序与三个阻塞点">1.1 时序与三个阻塞点</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102228388-85950534.png" alt="" loading="lazy"></p>
+<p>阻塞点 A 在发送侧：PINGREQ 在应用层排队，或 TCP 发送缓冲区被一条没发完的大 PUBLISH 填满，字节没真正写到网卡。Broker 什么都没收到，计时器照走，45 秒一到就断，而客户端日志写着“已发送”。</p>
+<p>阻塞点 B 在接收侧，与 A 互斥——A 发生了就不存在 PINGRESP。它指 PINGRESP 已由 Broker 发出，但客户端正在处理大 Payload，<code>D0 00</code> 排在接收缓冲区没被读走，客户端自己判通道异常并断开。</p>
+<p>阻塞点 C 在中间设备：NAT、防火墙、四层负载均衡按自己的空闲时间回收会话表，不通知任何一端。两端 socket 都还在 ESTABLISHED，实际一个字节也过不去。</p>
+<p>Broker 只看自己收到了什么。客户端收没收到，它不知道，也没兴趣知道——所以 PINGRESP 丢了，客户端自己断，Broker 那边连接好得很。三个阻塞点里，A 和 C 会招来 Broker 断连，B 只坑客户端。</p>
+<h2 id="12-三个计时器与重置规则">1.2 三个计时器与重置规则</h2>
+<p>协议层只有三个计时量：客户端的发送间隔计时器（到 K 秒没发报文就发 PINGREQ）、Broker 的接收间隔计时器（到 k × K' 没收到就断开）、客户端的 PINGRESP 等待计时器（协议只说“合理时间”，秒数由库定）。</p>
+<p>Broker 侧只有一个计时器，各类报文对它的作用如下。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102231786-1129998751.png" alt="" loading="lazy"></p>
+<p><strong>业务报文有规律上行时，客户端根本不需要发 PINGREQ。</strong> 反过来，抓包里看到 PINGREQ 只能说明那个 K 周期内没发过别的报文，不能说明业务停了。拿“有没有 PINGREQ”判断业务死活，会得出相反结论。</p>
+<h1 id="二报文与字段">二、报文与字段</h1>
+<p>这两个字节没有任何字段，信息全在类型码里；5.0 又在 CONNACK 上加了一个能改请求值的属性。</p>
+<h2 id="21-两个-2-字节报文">2.1 两个 2 字节报文</h2>
+<p><strong>PINGREQ（类型 12，<code>0xC0</code>，客户端 → Broker）</strong></p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102234879-1778329719.png" alt="" loading="lazy"></p>
+<p><strong>PINGRESP（类型 13，<code>0xD0</code>，Broker → 客户端）</strong></p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102238302-1688678059.png" alt="" loading="lazy"></p>
+<p>这两个报文没有“字段”，全部信息在类型的 4 个 bit 里。三条硬约束，违反任一条，对端都可以按协议错误关闭连接：方向不能反；不得携带可变报头、载荷或 5.0 属性（这是极少数完全没有属性段的报文）；收到合法 PINGREQ 必须回 PINGRESP，不必等业务处理结果。</p>
+<p>PING 不携带业务信息，它证明的只是“这条 TCP 连接上协议层还能往返”。业务进程卡死、消息积压、下游数据库不可用，这条连接照样 PONG 得下去。这是保活能力的天花板，不是缺陷。</p>
+<h2 id="22-keepalive-字段与-31-的偏移差异">2.2 KeepAlive 字段与 3.1 的偏移差异</h2>
+<p>3.1.1 与 5.0 的 CONNECT 可变报头排布相同：协议名长度（2 字节）+ 协议名（4 字节 <code>MQTT</code>）+ 协议级别（1 字节）+ 连接标志（1 字节）+ KeepAlive（2 字节）。前四项合计 8 字节，KeepAlive 落在可变报头偏移 8、9；算上固定报头 2 字节，整包偏移 10、11。3.1 的协议名是 6 字节的 <code>MQIsdp</code>，KeepAlive 在可变报头 10、11，整包 12、13——用 3.1 设备抓包时按 8、9 取值会读错。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102241605-1742494473.png" alt="" loading="lazy"></p>
+<h2 id="23-50-的覆盖规则">2.3 5.0 的覆盖规则</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102244847-1795729380.png" alt="" loading="lazy"></p>
+<p>四条边界：</p>
+<ol>
+<li><strong>覆盖是单向的，客户端没有拒绝权。</strong> 收到 <code>0x13</code> 仍按自己 CONNECT 里的值计时属于协议违规。业务不能接受被改写时，只能在服务端关掉这个能力，客户端这一侧没有第二种合法做法。</li>
+<li><strong>属性值为 0 等于关闭保活。</strong> 协议没有禁止下发 0，但 0 的语义就是“不判定超时”。线上见到 0 应当当配置写错来查，而不是当成“没有覆盖”；各实现对 0 的处理方式（拒绝连接 / 照原样下发）待验证。</li>
+<li><strong>只作用于 5.0 连接。</strong> 同一 Broker 同时服务两版设备时，两类设备的判定窗口可能完全不同，不能共用一张阈值表。</li>
+<li><strong>覆盖不改变报文形态。</strong> <code>0x13</code> 只出现在 CONNACK 属性段，不会出现在 PINGREQ 或 PINGRESP 上。找错报文，会得出“没有覆盖”的错误结论。</li>
+</ol>
+<p>这个属性解决的是服务端侧问题：一个 Broker 服务多种设备，客户端各报 30、60、300 秒，服务端无法统一控制连接表和超时行为；有了 <code>0x13</code>，可以按接入方式、按自身容量统一下发。代价是 3.1.1 客户端不受管控，混合部署要维护两套参数。</p>
+<p>EMQX 5.0.26 通过 <code>mqtt.server_keepalive</code> 下发该属性，作用于该节点上所有 5.0 连接；是否支持按监听器单独设置，以你所装版本的配置项为准（待验证）。Mosquitto 2.0.x 用 <code>max_keepalive</code> 限制上限，客户端请求值超限时 5.0 连接被覆盖，3.1.1 连接的处理方式社区有两种说法（拒绝连接 / 连接后被断开），待实测确认。</p>
+<h2 id="24-断开原因码">2.4 断开原因码</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102248178-1973191997.png" alt="" loading="lazy"></p>
+<p><code>0x8D</code> 的十进制是 141。客户端日志里若打印数字，看到 141 直接归到“空闲超时”，不要去查消息丢失或订阅失败。3.1.1 没有原因码，Broker 直接关 TCP，客户端只能靠读 EOF 或断开事件推断。</p>
+<h2 id="25-抓包与最小客户端">2.5 抓包与最小客户端</h2>
+<pre><code class="language-text">0000   c0 00                                             ..
+</code></pre>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102251428-1611223293.png" alt="" loading="lazy"></p>
+<p>Wireshark 里按类型过滤比按端口更直接：<code>mqtt.msgtype == 12</code> 看 PINGREQ，<code>== 13</code> 看 PINGRESP，<code>== 2</code> 看 CONNACK（展开属性段能看到 <code>0x13</code>）。字段名以所装版本的 MQTT 解析器为准（待验证）。</p>
+<p>工程用两条命令建好，不需要手写 csproj：</p>
+<pre><code class="language-bash"># 建控制台工程，目标框架与实测环境一致
+dotnet new console -n KeepAliveProbe -f net10.0
+
+# 只装客户端包：5.x 已移除 ManagedClient 扩展，重连要自己写
+dotnet add KeepAliveProbe package MQTTnet --version 5.2.0.1603
+</code></pre>
+<pre><code class="language-csharp">// 5.x 客户端类型全在 MQTTnet 根命名空间，没有 MQTTnet.Client
+using MQTTnet;
+// MqttProtocolVersion 在 Formatter，不在 MQTTnet.Protocol
+using MQTTnet.Formatter;
+
+// 工厂类只有 MqttClientFactory，5.x 没有 MqttFactory
+var factory = new MqttClientFactory();
+
+// 客户端持有 socket，用 finally 保证异常路径也能释放
+var client = factory.CreateMqttClient();
+
+try
+{
+    var options = new MqttClientOptionsBuilder()
+        // 本机 EMQX 默认 1883，Dashboard 是 18083
+        .WithTcpServer("127.0.0.1", 1883)
+        // 5.x 默认按 5.0 连接，要复现 3.1.1 必须显式指定
+        .WithProtocolVersion(MqttProtocolVersion.V311)
+        .WithClientId("keepalive-demo")
+        // 这个值就是 CONNECT 可变报头里的两个字节
+        .WithKeepAlivePeriod(TimeSpan.FromSeconds(60))
+        .Build();
+
+    await client.ConnectAsync(options, CancellationToken.None);
+    Console.WriteLine("connected");
+}
+catch (Exception ex)
+{
+    // 认证失败、端口不通都在这里体现，不要吞掉
+    Console.WriteLine($"connect failed: {ex.Message}");
+}
+finally
+{
+    // 先正常断开让 Broker 收到 DISCONNECT，再释放 socket
+    if (client.IsConnected)
+    {
+        await client.DisconnectAsync();
+    }
+
+    client.Dispose();
+}
+</code></pre>
+<p>四个版本陷阱：<code>MqttProtocolVersion</code> 在 <code>MQTTnet.Formatter</code>；没有 <code>MqttFactory</code>，只有 <code>MqttClientFactory</code> / <code>MqttServerFactory</code>；没有 <code>MQTTnet.Client</code> 命名空间；默认协议版本是 5.0.0，与 4.x 默认 3.1.1 相反——很多“升级库之后心跳变了”的根因就在这里。</p>
+<h1 id="三判定规则与换算">三、判定规则与换算</h1>
+<p>90 秒、120 秒、150 秒这三个数怎么来的，下面给算法和边界。</p>
+<h2 id="31-判定规则速查表">3.1 判定规则速查表</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102507226-1774595162.png" alt="" loading="lazy"></p>
+<p>表里有三行最容易看错，分别是判定下限、判定公式和 KeepAlive=0。</p>
+<p>“至少容忍 1.5 倍”与“在 1.5 倍断开”是两件事。协议禁止 Broker 比 1.5 倍更早断开，没要求它必须在 1.5 倍断开。2 倍、2.5 倍断连属于合规放宽；2.5 倍那档来自社区实例，没有统一出处，判断自己的部署以 4.4 的抓包实测为准。</p>
+<p>EMQX 的 1.5 倍是算出来的，不是配置里写死的。<code>keepalive_backoff</code> 默认 0.75，窗口 = <code>KeepAlive × backoff × 2</code>，默认值下恰好 1.5 倍。系数可配，改了它窗口跟着变，所以别把“EMQX 是 1.5 倍”当常数写进告警规则。</p>
+<p>KeepAlive=0 的风险不在协议层，在路径上。两端都不会因沉默而断开，但 NAT 映射表、防火墙会话表、负载均衡连接表仍按自己的空闲时间回收且不通知任何一端，这类连接的存活时间等于路径上最短的那个空闲超时。</p>
+<h2 id="32-换算公式与算例">3.2 换算公式与算例</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102510380-229754536.png" alt="" loading="lazy"></p>
+<p>“最长检出时长”回答“彻底沉默后最晚多久被发现”；“安全余量”回答“PINGREQ 晚到多少秒还不至于被误断”。后者才是弱网调参要盯的量。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102513472-50995050.png" alt="" loading="lazy"></p>
+<p>算例一：K=60、k=1.5，忽略单程延迟。发送间隔 60 秒，判定窗口 90 秒，安全余量 (1.5−1)×60 = 30 秒，PINGREQ 可以晚 30 秒还不被误断。若通道把这 2 个字节挡了 35 秒，Broker 在 90 秒判定点断开，客户端日志显示“已发送”。</p>
+<p>算例二：K=20，余量只剩 10 秒，同样的 35 秒拥塞必然误断。心跳发得越勤越稳是错觉，它同时压掉了容错空间。</p>
+<p>算例三：K=120，余量 60 秒，抗抖动强得多，代价是真离线后最晚 180 秒才被发现，告警与遗嘱触发一起延后。</p>
+<p>三例说的是同一件事：<strong>KeepAlive 的取值是在“发现故障的速度”和“抗抖动的能力”之间交换，中间没有第三条路。</strong> 交换比例由 k 决定，而 k 你看不见，所以参数不能只按公式定，必须再用实测断连分布修正一次。</p>
+<h2 id="33-边界与决策含义">3.3 边界与决策含义</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102516974-2003800585.png" alt="" loading="lazy"></p>
+<p>两个经验数字可以直接用，但要当经验而非协议：K=1 时客户端每秒发一次，任何抖动都踩线；K 小于 10 秒时弱网误断率明显上升。协议没规定下限，生产通常不低于 15 秒，除非通道质量可控。</p>
+<p>按 1.5 倍写死超时的代价很直接：换到宽限 2 倍的 Broker 上，每次合规的宽限断开都会被报成网络故障。换 Broker 不重测的代价更隐蔽——同一套客户端参数在新实现上可能晚 30 秒才被发现，所有告警阈值一起偏低。至于“到底谁断的”，客户端日志永远答不了，只能看服务端原因码，或者比两侧时间戳。</p>
+<h1 id="四验证把文档数字换成本地数字">四、验证：把文档数字换成本地数字</h1>
+<p>文档里写的 1.5 倍未必是你这台 Broker 的行为。下面几组实验，目标是在自己机器上量出 k 和 K'。环境是 EMQX 5.0.26（1883，Dashboard 18083）+ MQTTnet 5.2.0.1603（net10.0）+ Wireshark 监听 1883。</p>
+<h2 id="41-挂起进程倒推乘数">4.1 挂起进程倒推乘数</h2>
+<p>我第一次做这个实验是让主线程 <code>Thread.Sleep</code>，等了四十多分钟没等到断开，抓包一看 <code>C0 00</code> 照样每 10 秒一个——MQTTnet 的保活跑在库自己的定时任务里，跟调用线程没关系。后来改成把整个进程挂起，才测准。</p>
+<pre><code class="language-csharp">// 与 2.5 同一个工程，只把 K 改成 10、协议固定在 3.1.1
+using MQTTnet;
+using MQTTnet.Formatter;
+
+var factory = new MqttClientFactory();
+var client = factory.CreateMqttClient();
+
+// 断开事件先挂上：恢复进程后能立刻看到断开与原因
+client.DisconnectedAsync += e =&gt;
+{
+    // 这里是“恢复后读到 FIN 的时刻”，不是 Broker 判死的时刻
+    Console.WriteLine($"disconnected at {DateTime.Now:HH:mm:ss.fff}, reason={e.Reason}");
+    return Task.CompletedTask;
+};
+
+try
+{
+    var options = new MqttClientOptionsBuilder()
+        .WithTcpServer("127.0.0.1", 1883)
+        // 3.1.1 避开 0x13 覆盖，测到的就是 Broker 自己的乘数
+        .WithProtocolVersion(MqttProtocolVersion.V311)
+        .WithClientId("ka-window-probe")
+        // K=10：按 1.5 倍算是 15 秒，实验等得起
+        .WithKeepAlivePeriod(TimeSpan.FromSeconds(10))
+        .Build();
+
+    await client.ConnectAsync(options, CancellationToken.None);
+    Console.WriteLine($"connected at {DateTime.Now:HH:mm:ss.fff}");
+    Console.WriteLine("挂起进程后观察 Broker 侧断开时刻，恢复后 Ctrl+C 结束");
+
+    // 连上后什么都不发，保活交给库内定时器
+    await Task.Delay(Timeout.InfiniteTimeSpan);
+}
+catch (Exception ex)
+{
+    Console.WriteLine($"error: {ex.Message}");
+}
+finally
+{
+    // 恢复后连接已断，IsConnected 为 false，不会误发 DISCONNECT
+    if (client.IsConnected)
+    {
+        await client.DisconnectAsync();
+    }
+
+    client.Dispose();
+}
+</code></pre>
+<pre><code class="language-powershell"># 确认进程名（就是生成的可执行文件名，按你的工程名替换）
+Get-Process -Name KeepAliveProbe -ErrorAction SilentlyContinue
+
+# 挂起：进程冻结，库内定时器停跑，但内核仍替它回 TCP ACK
+&amp; "C:\Tools\PsSuspend.exe" -nobanner KeepAliveProbe
+
+# 观察完 Broker 侧断开时刻后恢复
+&amp; "C:\Tools\PsSuspend.exe" -r -nobanner KeepAliveProbe
+</code></pre>
+<pre><code class="language-bash"># Linux 等价做法：发 SIGSTOP 冻结，内核继续回 ACK
+kill -STOP &lt;pid&gt;
+
+# 观察完断连时刻后恢复
+kill -CONT &lt;pid&gt;
+</code></pre>
+<p>步骤：①连上后确认抓包里每 10 秒一对 <code>C0 00</code> / <code>D0 00</code>；②找到最后一条客户端报文的时间戳记为 t0；③挂起进程（Windows 用任务管理器或 PsSuspend，Linux 用 <code>kill -STOP</code>）；④Broker 侧连接数下降或日志断开记录的时刻记为 t1；⑤<code>(t1 − t0) ÷ K</code> 就是这台 Broker 的乘数，本次 K=10，换 K 时除数跟着换；⑥恢复进程，客户端立刻发现连接已断——<strong>此时日志里是“恢复时刻”，不是被断时刻</strong>，只能用来确认断开原因。</p>
+<p>t1 − t0 落在 15 秒上下，说明这台 Broker 用的是 1.5 倍。你要是测出 20 秒，先别怀疑自己算错，去看 <code>keepalive_backoff</code> 有没有被改过；测出 12 秒反而更麻烦，说明有别的机制在断连接——连接层读超时、认证超时、代理空闲回收，都在这个区间里出现过。换 K=30、60 各做一次，三个比值一致说明是固定系数，比值随 K 变大而变小说明实现里还叠了固定秒数的宽限。</p>
+<h2 id="42-server-keep-alive-覆盖实测">4.2 Server Keep Alive 覆盖实测</h2>
+<pre><code class="language-powershell"># Broker 放纯 ASCII 路径，避免 Erlang 读中文路径出错
+$emqx = "C:\Users\hugo\Desktop\Publish\emqx-5.0.26-windows-amd64"
+
+# 先停，避免旧连接带旧配置继续跑，干扰对比
+&amp; "$emqx\bin\emqx.cmd" stop
+
+# 追加下发值：20 表示对所有 5.0 连接下发 0x13 = 20 秒；只执行一次
+Add-Content -LiteralPath "$emqx\etc\emqx.conf" -Value "mqtt.server_keepalive = 20"
+
+# 确认写进去了，端口 1883、Dashboard 18083
+Get-Content -LiteralPath "$emqx\etc\emqx.conf" | Select-String -Pattern "server_keepalive|listeners.tcp.default|dashboard.listeners"
+
+# 启动；前台看日志用 emqx.cmd console
+&amp; "$emqx\bin\emqx.cmd" start
+</code></pre>
+<p>清掉旧连接，用 5.0 客户端连、CONNECT 里请求 60，抓 CONNACK 属性段应看到 <code>13 00 14</code>（<code>0x13</code>，值 <code>0x0014</code> = 20 秒）。此后 PINGREQ 间隔接近 20 秒，断连时刻也按 20 的基数前移。再用 <code>V311</code> 连一次，CONNACK 没有属性段，请求的 60 秒始终生效。这两次对比就是“同 Broker 双版本共存”的最短路径。</p>
+<pre><code class="language-csharp">// 协议切到 5.0 才能收到 0x13
+using MQTTnet;
+using MQTTnet.Formatter;
+
+var factory = new MqttClientFactory();
+var client = factory.CreateMqttClient();
+
+// 客户端请求的间隔，会写进 CONNECT 可变报头
+const double requestedKeepAliveSeconds = 60d;
+
+// 抓包里 CONNACK 属性段的 0x13 值；未下发时保持 NaN，走下面的回退
+// 5.2.0.1603 连接结果里服务端保活字段的属性名以 IntelliSense 为准（待验证），取不到就以抓包值为准
+var capturedServerKeepAlive = double.NaN;
+
+try
+{
+    var options = new MqttClientOptionsBuilder()
+        .WithTcpServer("127.0.0.1", 1883)
+        // 覆盖只在 5.0 生效
+        .WithProtocolVersion(MqttProtocolVersion.V500)
+        .WithClientId("ka-override-probe")
+        .WithKeepAlivePeriod(TimeSpan.FromSeconds(requestedKeepAliveSeconds))
+        .Build();
+
+    // 握手完成后，CONNACK 里的 0x13 已经决定本次连接的生效值
+    await client.ConnectAsync(options, CancellationToken.None);
+
+    // 有覆盖值用覆盖值，没有用请求值，绝不把“没有覆盖”当成 0
+    var effectiveKeepAliveSeconds = double.IsNaN(capturedServerKeepAlive)
+        ? requestedKeepAliveSeconds
+        : capturedServerKeepAlive;
+
+    // 本地判定窗口一律按生效值算
+    var localWindow = TimeSpan.FromSeconds(effectiveKeepAliveSeconds * 1.5);
+    Console.WriteLine($"requested {requestedKeepAliveSeconds}s, effective {effectiveKeepAliveSeconds}s, local window {localWindow.TotalSeconds}s");
+}
+catch (Exception ex)
+{
+    Console.WriteLine($"connect failed: {ex.Message}");
+}
+finally
+{
+    if (client.IsConnected)
+    {
+        await client.DisconnectAsync();
+    }
+
+    client.Dispose();
+}
+</code></pre>
+<p><code>ConnectedAsync</code> 回调在 CONNECT 发出之后才执行，回调里拿到的信息改不了本次 CONNECT 的 KeepAlive，只能用于后续本地计算。把生效值当配置存下来，比在回调里回写更可靠——回写只在下一个连接周期起作用，而告警阈值、重连退避、遗嘱延迟本次就要用。</p>
+<h2 id="43-弱网下-ping-被阻塞导致误断">4.3 弱网下 PING 被阻塞导致误断</h2>
+<p>工具是一个本机 TCP 转发程序：监听 1884、连到 1883，收下字节后延迟固定秒数再写出。这个代理我一开始想省事，直接用系统层延迟凑，结果连接还没建立就被重传打崩；必须由代理本地 ACK 才行——它先把字节收进内存，内核替它回 ACK，延迟只发生在写出这一步。这也顺带说明了“直接给网卡加 40 秒延迟”为什么不可行。</p>
+<pre><code class="language-csharp">// 单独一个控制台工程（net10.0，不需要 MQTTnet），给客户端→Broker 方向加固定延迟
+using System.Net;
+using System.Net.Sockets;
+using System.Threading.Channels;
+
+// 6 秒刚好越过 K=10 时 5 秒的安全余量
+var hold = TimeSpan.FromSeconds(6);
+
+var listener = new TcpListener(IPAddress.Loopback, 1884);
+listener.Start();
+Console.WriteLine($"proxy 1884 -&gt; 1883, hold {hold.TotalSeconds}s");
+
+// 每条客户端连接起一对转发任务，互不影响
+while (true)
+{
+    var downstream = await listener.AcceptTcpClientAsync();
+    _ = Task.Run(() =&gt; HandleAsync(downstream));
+}
+
+async Task HandleAsync(TcpClient downstream)
+{
+    // 两个连接对象都要释放，异常路径也一样
+    using var downstreamScope = downstream;
+    using var upstream = new TcpClient();
+
+    try
+    {
+        await upstream.ConnectAsync(IPAddress.Loopback, 1883);
+    }
+    catch (SocketException ex)
+    {
+        // 上游没起时只报一句，不抛到主循环
+        Console.WriteLine($"upstream connect failed: {ex.Message}");
+        return;
+    }
+
+    // 任一方向结束就取消另一个，避免留下半开连接
+    using var cts = new CancellationTokenSource();
+
+    // 客户端 → 服务端：要观察的方向，加 6 秒
+    var upload = PumpAsync(downstream.GetStream(), upstream.GetStream(), hold, cts.Token);
+
+    // 服务端 → 客户端：不加延迟，PINGRESP 与 FIN 按原速到达
+    var download = PumpAsync(upstream.GetStream(), downstream.GetStream(), TimeSpan.Zero, cts.Token);
+
+    await Task.WhenAny(upload, download);
+    await cts.CancelAsync();
+
+    try
+    {
+        await Task.WhenAll(upload, download);
+    }
+    catch (OperationCanceledException)
+    {
+        // 收尾阶段的取消属正常
+    }
+    catch (IOException ex)
+    {
+        // 对端关闭时 ReadAsync 抛 IOException，按连接结束处理
+        Console.WriteLine($"relay closed: {ex.Message}");
+    }
+}
+
+async Task PumpAsync(NetworkStream from, NetworkStream to, TimeSpan delay, CancellationToken token)
+{
+    // 先读进内存再等：读的那一刻内核已回 ACK，延迟不会触发重传
+    var queue = Channel.CreateUnbounded&lt;(DateTime Due, byte[] Data)&gt;();
+
+    // 生产者：收字节，并记下它该在什么时候写出
+    var reader = Task.Run(async () =&gt;
+    {
+        var buffer = new byte[8192];
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                var read = await from.ReadAsync(buffer, token);
+                if (read == 0)
+                {
+                    // 0 字节表示对端关闭
+                    break;
+                }
+
+                // 必须拷一份，buffer 会被下一轮读覆盖
+                var chunk = new byte[read];
+                Buffer.BlockCopy(buffer, 0, chunk, 0, read);
+
+                // 到期时刻按“读到时间 + 固定延迟”算，多块之间不会累加
+                await queue.Writer.WriteAsync((DateTime.UtcNow + delay, chunk), token);
+            }
+        }
+        finally
+        {
+            queue.Writer.TryComplete();
+        }
+    }, token);
+
+    // 消费者：到期才写出，保持块之间的先后顺序
+    await foreach (var (due, data) in queue.Reader.ReadAllAsync(token))
+    {
+        var wait = due - DateTime.UtcNow;
+        if (wait &gt; TimeSpan.Zero)
+        {
+            await Task.Delay(wait, token);
+        }
+
+        await to.WriteAsync(data, token);
+    }
+
+    await reader;
+}
+</code></pre>
+<p>参数：K=10，协议 3.1.1，延迟 6 秒。K=10 的判定窗口 15 秒、安全余量 5 秒，6 秒刚好越过。</p>
+<p>步骤：①延迟 0 时确认连接稳定保持三个以上周期，抓包里每 10 秒一对 <code>C0 00</code> / <code>D0 00</code>；②客户端改连 1884，确认能正常收发只是每条报文晚 6 秒；③停掉业务报文，把最后一条报文时刻记为 t0；④客户端在 t0+10 写出 PINGREQ，代理持有到 t0+16 才转发；⑤记录 PINGREQ 写出时刻、Broker 发 FIN 时刻、PINGREQ 抵达 Broker 的时刻（如果还到得了）；⑥对照组一：延迟降到 4 秒（仍在 5 秒余量内），应不再误断；⑦对照组二：延迟仍 6 秒、K 提到 20（余量 10 秒），应不再误断。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102539993-349207726.png" alt="" loading="lazy"></p>
+<p>判据：t0 到 FIN 的间隔落在 <code>k × K</code> 上（K=10、k=1.5 时即 15 秒），而 PINGREQ 抵达在 FIN 之后——报文按时发出，只是没赶上判定点，属发送侧延迟。若 FIN 远早于 15 秒且抓包里根本没有 <code>C0 00</code>，那是客户端定时器没跑，属调度问题。单次测量会撞上抖动，重复 5 次取中位数落在 15 秒 ± 0.5 秒内即可确认。</p>
+<p>对照组比主实验更有说服力：延迟减到余量以内就恢复，K 变大也恢复，两个方向都指向同一个量——安全余量。放大到 K=60、延迟 35 秒仍成立，只是代理要稳住更长的持有时长。</p>
+<h2 id="44-大消息阻塞与抓包取数">4.4 大消息阻塞与抓包取数</h2>
+<p>EMQX 默认单包上限 1 MB（<code>mqtt.max_packet_size</code>）。我第一次推 50 MB 的消息，Broker 直接拒了，日志里看不出跟保活有什么关系，以为是客户端的问题，折腾了半天才发现是单包上限。要么先放大上限，要么把消息降到 900 KB 左右、连续推多条把接收线程占满。</p>
+<pre><code class="language-powershell"># 放大单包上限到 64 MB，否则 50 MB 的消息会被 Broker 直接拒绝
+$emqx = "C:\Users\hugo\Desktop\Publish\emqx-5.0.26-windows-amd64"
+
+# 停服 → 改配置 → 启动，配置只在启动时读取
+&amp; "$emqx\bin\emqx.cmd" stop
+Add-Content -LiteralPath "$emqx\etc\emqx.conf" -Value "mqtt.max_packet_size = 64MB"
+&amp; "$emqx\bin\emqx.cmd" start
+
+# 确认改动生效
+Get-Content -LiteralPath "$emqx\etc\emqx.conf" | Select-String -Pattern "max_packet_size"
+</code></pre>
+<p>订阅一个主题，让发布端推大消息，同时把 K 设为 5 秒，观察接收期间 PINGREQ 是否照发、PINGRESP 能否被及时读走。公开 issue 里有可对标记录：Paho.mqtt.python 在 30 秒 keepalive + 100~250 MB 下载场景下，出现过 PINGRESP 被大量未读分片挡在接收缓冲区、客户端自行断开。MQTTnet 的行为要在所装版本上实测，原理相同——接收线程忙于处理 PUBLISH 时 <code>D0 00</code> 排队，PINGRESP 超时计时器照走。若断开总发生在 QoS2 大消息接收中，还有更隐蔽的原因：PUBLISH → PUBREC → PUBREL → PUBCOMP 由接收线程串行处理，任何一步报文很大都会把后面报文的读取推开。判断方法：断开时刻落在大消息接收区间内，且日志里 PINGREQ 已发、PINGRESP 未收。K=5 只在这个实验里成立，生产不建议低于 15 秒。</p>
+<p>不想写代码时，抓包也能算出乘数：过滤 <code>tcp.port == 1883 &amp;&amp; mqtt</code>，找到客户端最后一条报文与随后的 FIN/RST，两个时间戳相减除以生效值。</p>
+<pre><code class="language-bash"># -i 1 是网卡编号（tshark -D 先查），-f 抓包过滤，-Y 显示过滤
+tshark -i 1 -f "tcp port 1883" -Y "mqtt" \
+  -T fields -e frame.time_epoch -e ip.src -e mqtt.msgtype -e tcp.flags.str \
+  &gt; mqtt-1883.tsv
+
+# 各类报文条数，先确认 PINGREQ(12)/PINGRESP(13) 成对
+cut -f3 mqtt-1883.tsv | sort | uniq -c
+</code></pre>
+<p>样本至少取十条连接，单条可能撞上重传或调度抖动。能挂起进程时用 4.1，一次实验拿到乘数还能换 K 复核；不能动客户端（生产设备、第三方终端）时用这条，代价是样本要够、且只能测当前这一种 K。</p>
+<h1 id="五三层保活的分工">五、三层保活的分工</h1>
+<p>这三样东西经常被当成同一件事，实际探测的对象、时间尺度、失败后果都不同。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102550875-1304247312.png" alt="" loading="lazy"></p>
+<p>只有 MQTT 保活的周期是协议字段直接规定的，另两者不在 MQTT 报文里体现，也不会被 Broker 的判定逻辑读取。三者都不能证明消息送达——PING 成功只说明通道和进程还活着，消息有没有被接收是 QoS 握手与业务流程的事。它们也不能互相替代：“开了 TCP keepalive 就不用 MQTT 保活”是常见错误，内核默认空闲两小时才动手，中间设备早把会话回收了；“有 MQTT 保活业务就不用心跳”同样错，业务进程卡死时连接照样 PONG 得正常。</p>
+<p>成本上，MQTT 保活每条空闲连接每周期 4 字节 MQTT 报文加一个服务端计时器，最便宜，覆盖“连接是否还通”；TCP keepalive 零应用层字节，但默认间隔太长，只在长时间无数据且中间设备不过滤探测段的通道上有补充作用；应用层心跳每条都是真实 PUBLISH，有编解码、路由、存储成本，但它是唯一能证明“业务还能处理”的手段。合理的组合是 MQTT 保活管连接存活与 NAT 维持，业务心跳管业务可用性，TCP keepalive 只作补充。</p>
+<p>开 TCP keepalive 必须同时改三个内核参数，否则等于没开：</p>
+<pre><code class="language-bash"># 空闲多少秒后开始探测；默认 7200 秒，对 30~120 秒的保活毫无补充意义
+sysctl -w net.ipv4.tcp_keepalive_time=60
+
+# 两次探测的间隔
+sysctl -w net.ipv4.tcp_keepalive_intvl=10
+
+# 探测失败几次判对端不可达
+sysctl -w net.ipv4.tcp_keepalive_probes=3
+
+# 确认当前值
+sysctl net.ipv4.tcp_keepalive_time net.ipv4.tcp_keepalive_intvl net.ipv4.tcp_keepalive_probes
+</code></pre>
+<h1 id="六现场与参数决策">六、现场与参数决策</h1>
+<p>现象先归因，再定参数。下面十条是线上最常见的断连，参数决策放在表后。</p>
+<p>其中一种我印象最深，因为它的症状跟保活完全无关：K 设成了 0。设备断电，Broker 那边的连接几小时不消失，连接数一路涨。原因不复杂——不判定就没有回收，NAT 空闲超时悄悄把映射表删了，两端 socket 还停在 ESTABLISHED，实际一个字节也过不去。这里唯一的合理场景是业务以远短于 NAT 超时的周期持续上行，保活判定完全多余；业务流量只要有间歇，0 就是危险配置。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102802625-2115692079.png" alt="" loading="lazy"></p>
+<p>参数决策先看中间设备，再看通道：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102805393-143845552.png" alt="" loading="lazy"></p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102808734-428940035.png" alt="" loading="lazy"></p>
+<p>表给的是起点，最终取值要用实测断连分布修正一次。中间设备的常见空闲超时：家用/企业 NAT 5~30 分钟（K=60 通常够）、四层 LB 多为 300 或 900 秒、云厂商 NAT 网关数分钟、运营商 CGNAT 不可查只能实测上调。</p>
+<p>卫星通道的单程 600 ms 意味着往返 1.2 秒。K=30 时余量 15 秒看着够，但排队延迟可到数秒，抖动一叠就吃掉一大半，所以这条通道上建议不小于 10 × RTT——这不是协议要求，是余量要求。</p>
+<p>容量算例：10 万条空闲连接、K=60、k=1.5。每秒探测 100000 / 60 ≈ 1667 次；每秒报文 1667 × 2 ≈ 3333 条；每对报文线上约 44 字节（MQTT 4 + TCP 头 20 + IP 头 20，不含以太网头），带宽 1667 × 44 ≈ 73 KB/s，约 0.6 Mbps；每条连接平均 0.73 字节/秒。K=30 时翻倍到约 147 KB/s（1.2 Mbps），K=120 时减半到约 37 KB/s。所以“心跳频率提高一倍”在网络上翻倍但绝对值仍小，真正增加的是服务端定时器唤醒与客户端唤醒次数——对电池设备，后者代价远大于带宽。服务端每连接一个计时器，10 万连接就是 10 万个活跃定时器，这个量级本身不构成问题，但连接数接近上限时定时器精度会下降，判定时刻可能出现秒级漂移（待验证）。</p>
+<p>桥接与网关是两段判定：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102811917-300884637.png" alt="" loading="lazy"></p>
+<p>两段窗口不叠加，任一段先到点通道就断。若网关把 PINGREQ 终止在本地不向上游转发，设备沉默时上游仍认为在线——这就是“设备已断电、云端仍显示在线”的常见来源。三条配置原则：网关到 Broker 的 K2 不宜大于设备侧 K1'，上游窗口更短时上游先断；网关要把断开语义透传到上游（5.0 用 DISCONNECT 原因码，3.1.1 只能关闭上游连接），否则遗嘱不会触发；两段各自的中间设备约束都要满足，取更严的那个。</p>
+<p>改 K 要连带改四样：监控阈值按新 K 乘实测乘数重算；客户端 PINGRESP 等待必须大于 k × K'（库默认值通常偏短）；遗嘱延迟——5.0 的遗嘱最早在 <code>k × K' + Will Delay</code> 之后才发出，K 从 60 提到 120 这一项就翻倍，监控要能把“还没到时间”和“遗嘱没配上”分开；重连策略，首次重连等待要避免与判定窗口重合导致反复连接。</p>
+<h1 id="七开销与监控">七、开销与监控</h1>
+<p>保活的开销小到可以忽略，但连接表被占满时它会变成主要矛盾。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102815342-1545725935.png" alt="" loading="lazy"></p>
+<p>这张表真正要看的是最后一行。保活不是为了发现死连接，是为了把槽位拿回来——死连接每多留一秒，连接表就少一个位置，最后服务端拒绝新连接不是因为负载高，是因为表满了。</p>
+<p>两种实现的默认值与配置项：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102818775-1091479250.png" alt="" loading="lazy"></p>
+<p>宽限系数属实现细节，版本之间可能调整，上线前应当用断连时刻 ÷ 生效值算出自己的比值，不要只信文档默认值。</p>
+<p>监控指标与判定标准：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102822197-1933826483.png" alt="" loading="lazy"></p>
+<p>前两行必须分开看：只用“全量沉默时长”会把正常的 k × K' 超时和中间设备回收混成一个分布，看到双峰也解释不清；只用“超时样本”又看不到路径问题。</p>
+<p>阈值算法比阈值本身重要：<strong>告警阈值 = 实测乘数 k × 生效值 K' × 1.1</strong>。不要写成 <code>K × 1.5</code>——k 不一定是 1.5，K' 不一定是客户端设的值。用固定 1.5 算出来的阈值，在 2 倍的 Broker 上会持续误报，在 <code>0x13</code> 覆盖过的连接上会严重偏低。</p>
+<p>压测判定窗口的分布，前提是“应用层沉默但 TCP 还活着”。如果连 TCP 也一起掐死，服务端会按重传次数耗尽而关闭连接，测到的是 TCP 的失败时间（视 RTO 与重传上限，通常十几分钟到半小时量级），不是保活窗口；K 小于 120 秒时保活先到点，数据还能用，K 到 300 秒以上两个时间混在一起，不能写进阈值。制造沉默的可用方式：客户端应用层停发（最干净，适合单条验证）；代理侧只丢 MQTT 帧、保留 TCP ACK 与重传应答（适合批量压测，改造 4.3 的代理即可）；整条出向硬阻断不推荐，只能测 TCP 多久发现对端死了。</p>
+<p>分布的形状比均值有用：集中在一点说明判定窗口稳定，取该点作阈值基准；拖出长尾说明多种断开原因混在一起，按设备分组再拆；出现两个峰说明服务端判定与中间设备回收并存，两峰间隔就是两者超时之差。这套方法不改服务端配置、不需要客户端配合，适合在准生产环境先跑一轮。</p>
+<h1 id="八版本演进与判断边界">八、版本演进与判断边界</h1>
+<p>3.1、3.1.1、5.0 在报文层几乎没有差别，差别全在“谁说了算”和“断开原因能不能说清”。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102825290-1044403857.png" alt="" loading="lazy"></p>
+<p>3.1.1 与 5.0 的报文层完全一致，这也解释了为什么升级 Broker 或客户端库之后，同样的配置会表现出不同的断连节奏：变的是判定与告知，不是报文。3.1 与 3.1.1 的差别则落在字节位置：协议名从 6 字节的 <code>MQIsdp</code> 换成 4 字节的 <code>MQTT</code>，整个可变报头前移 2 字节，用新版解析器读旧设备抓包时 KeepAlive 会读成相邻字段的一部分，得到一个看起来像“超大 K”的怪值。</p>
+<p>前面所有结论都建立在一个前提上：判定只取决于“有没有收到客户端的 MQTT 报文”。这个前提在几处不成立。</p>
+<ol>
+<li><strong>服务端若把业务队列状态纳入判定，结论要收窄。</strong> 有些实现会在连接层之外叠加订阅端积压、共享订阅分配等检查，此时“沉默才会被断”不再成立。</li>
+<li><strong>采用小于 1.5 倍窗口的实现属于违规，按实现缺陷处理。</strong> 遇到这种情况不必怀疑自己的 K 或网络，把重连做成常态即可。</li>
+<li><strong>连接时长没有协议上限。</strong> 65535 秒是 K 的编码上限，决定“多久发一次”，不决定一条连接能活多久；靠持续报文，连接可以长期维持。</li>
+<li><strong>集群与会话迁移会出现 <code>0x9C</code> / <code>0x9D</code>。</strong> 这类断开不是保活问题，按原因码分流处理。</li>
+<li><strong>集群部署下判定发生在连接所在节点。</strong> 连接迁到另一节点后计时从新节点收到第一条报文重新起算，跨节点汇总沉默时长会被切成两段，统计要按节点归属过滤，否则分布里会出现假峰（属实现行为，需在你的集群上实测确认）。</li>
+<li><strong>桥接场景是两段判定。</strong> 上下游窗口各自独立，不能用单段公式推算整条通道的发现时间。</li>
+</ol>
+<p>由此得到重测条件：换了 Broker 实现、换了协议版本、路径上新增中间设备、连接数接近上限、业务开始周期性上行大报文、连接从单机变成集群——任意一条成立，原有阈值就该重算。</p>
+<h1 id="九一张纸速查">九、一张纸速查</h1>
+<p>值班时只需要三张表。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102828873-754589804.png" alt="" loading="lazy"></p>
+<p>断连归因，看证据落点：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102832034-105728965.png" alt="" loading="lazy"></p>
+<p>症状对章节的索引：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261207102835317-1489413918.png" alt="" loading="lazy"></p>
+<p>排查完保活这一层，往往会发现问题不在这一层——遗嘱、重连退避、DISCONNECT 的字节结构各有各的判据，混在一起看只会互相干扰。先按上面的归因表定位到哪一层，再往下查。</p>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-14 15:04">2026-12-14 15:04</span>&nbsp;
+<a href="https://www.cnblogs.com/hugogoos">IT规划师</a>&nbsp;
+阅读(<span id="post_view_count">97</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23892590);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fhugogoos%2Fp%2F23892590&amp;targetId=23892590&amp;targetType=0" target="_blank">举报</a>
+</div>
+        

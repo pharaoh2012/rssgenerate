@@ -1,0 +1,343 @@
+
+		<h2>
+			<a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/yaqiangliu/p/23972316" title="发布于 2026-12-14 22:35">
+    
+
+    <span role="heading" aria-level="2">一次 Ingress 注解风险校验的故障复盘</span>
+    
+
+</a>
+
+		</h2>
+		    <div id="cnblogs_post_description" style="display: none">
+        
+        Ingress 被注解风险校验拒绝
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<h1 id="业务域名返回默认-nginx-404一次-ingress-注解风险校验故障复盘">业务域名返回默认 Nginx 404：一次 Ingress 注解风险校验故障复盘</h1>
+<h2 id="一故障现象">一、故障现象</h2>
+<p>访问业务域名 <code>zy-code.edu.cn</code> 时返回默认 Nginx 404：</p>
+<pre><code class="language-text">HTTP/1.1 404 Not Found
+Content-Type: text/html
+Content-Length: 146
+</code></pre>
+<p>响应内容为：</p>
+<pre><code class="language-html">&lt;html&gt;
+&lt;head&gt;&lt;title&gt;404 Not Found&lt;/title&gt;&lt;/head&gt;
+&lt;body&gt;
+&lt;center&gt;&lt;h1&gt;404 Not Found&lt;/h1&gt;&lt;/center&gt;
+&lt;hr&gt;&lt;center&gt;nginx&lt;/center&gt;
+&lt;/body&gt;
+&lt;/html&gt;
+</code></pre>
+<p>直接请求两个节点的 NodePort，结果一致：</p>
+<pre><code class="language-bash">curl -I -H 'Host: zy-code.bit.edu.cn' http://10.0.18.22:31651/
+curl -I -H 'Host: zy-code.bit.edu.cn' http://10.0.18.29:31651/
+</code></pre>
+<p>均返回上述默认 404。</p>
+<p>但直接访问后端应用时返回 <code>200 OK</code>，说明后端业务本身没有故障。</p>
+<hr>
+<h2 id="二基础环境">二、基础环境</h2>
+<p>请求链路：</p>
+<pre><code class="language-text">客户端
+  │
+  ▼
+HAProxy
+  │
+  ▼
+K8s NodePort 31651
+  │
+  ▼
+ingress-nginx-controller
+  │
+  ▼
+Ingress：zy-code.edu.cn
+  │
+  ▼
+Service：ataljudge-frontend:3000
+  │
+  ▼
+后端应用
+</code></pre>
+<p>关键配置：</p>
+<table>
+<thead>
+<tr>
+<th>项目</th>
+<th>值</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Kubernetes</td>
+<td>v1.23.15</td>
+</tr>
+<tr>
+<td>Ingress Controller 镜像</td>
+<td>controller:v1.12.0</td>
+</tr>
+<tr>
+<td>IngressClass</td>
+<td>nginx</td>
+</tr>
+<tr>
+<td>Controller 副本数</td>
+<td>2</td>
+</tr>
+<tr>
+<td>HTTP NodePort</td>
+<td>31651</td>
+</tr>
+<tr>
+<td>业务 Service</td>
+<td><code>ataljudge-frontend:3000</code></td>
+</tr>
+</tbody>
+</table>
+<p>Ingress 配置：</p>
+<pre><code class="language-yaml">apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ataljudge
+  namespace: qa
+spec:
+  ingressClassName: nginx
+  rules:
+  - host: zy-code.edu.cn
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: ataljudge-frontend
+            port:
+              number: 3000
+</code></pre>
+<hr>
+<h2 id="三排查过程">三、排查过程</h2>
+<h3 id="31-排除基础设施和后端应用">3.1 排除基础设施和后端应用</h3>
+<p>首先逐层检查请求链路：</p>
+<table>
+<thead>
+<tr>
+<th>检查项</th>
+<th>结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>NodePort 31651</td>
+<td>两个节点均可连接</td>
+</tr>
+<tr>
+<td>DNS 解析</td>
+<td>正常</td>
+</tr>
+<tr>
+<td>Ingress 域名与路径</td>
+<td>配置正确</td>
+</tr>
+<tr>
+<td>IngressClass</td>
+<td><code>nginx</code>，匹配</td>
+</tr>
+<tr>
+<td>Service</td>
+<td><code>ataljudge-frontend:3000</code> 正常</td>
+</tr>
+<tr>
+<td>Endpoints</td>
+<td>存在有效后端地址</td>
+</tr>
+<tr>
+<td>后端应用直接访问</td>
+<td><code>200 OK</code></td>
+</tr>
+<tr>
+<td>Controller <code>nginx -T</code></td>
+<td>找不到目标域名配置</td>
+</tr>
+</tbody>
+</table>
+<p>基础设施和后端应用均正常，但 Controller 中没有 <code>zy-code.edu.cn</code> 对应的 Nginx server 配置。</p>
+<p>问题范围由此收敛到：<strong>Ingress 同步与配置生成阶段。</strong></p>
+<h3 id="32-第一个线索cors-注解非法">3.2 第一个线索：CORS 注解非法</h3>
+<p>Controller 日志中出现：</p>
+<pre><code class="language-text">validation error on ingress qa/ataljudge:
+annotation cors-allow-methods contains invalid value *
+</code></pre>
+<p>对应注解：</p>
+<pre><code class="language-yaml">nginx.ingress.kubernetes.io/cors-allow-methods: '*'
+</code></pre>
+<p>将其修正为：</p>
+<pre><code class="language-yaml">nginx.ingress.kubernetes.io/cors-allow-methods: GET,PUT,POST,DELETE,PATCH,OPTIONS,HEAD
+</code></pre>
+<p>修改后，Controller 收到同步事件，也没有新的校验错误，但目标域名配置仍未生成，访问仍然 404。</p>
+<p><strong>说明 CORS 注解错误是真实问题，但不是唯一的阻断点。</strong></p>
+<h3 id="33-真正的根因snippet-注解被风险校验拦截">3.3 真正的根因：snippet 注解被风险校验拦截</h3>
+<p>继续检查 Controller 日志，发现：</p>
+<pre><code class="language-text">I1214 10:02:24.523979 store.go:440]
+"Found valid IngressClass" ingress="qa/ataljudge" ingressclass="nginx"
+
+E1214 10:02:24.524198 store.go:938]
+annotation group ServerSnippet contains risky annotation based on ingress configuration
+
+I1214 10:02:24.524223 event.go:377]
+Event(...): type: 'Normal' reason: 'Sync' Scheduled for sync
+</code></pre>
+<p>Ingress 中存在以下 snippet：</p>
+<pre><code class="language-yaml">nginx.ingress.kubernetes.io/configuration-snippet: |
+  add_header Content-Security-Policy "frame-ancestors 'self' https://zy-eclass.edu.cn;" always;
+
+nginx.ingress.kubernetes.io/server-snippet: |
+  large_client_header_buffers 8 64k;
+  client_header_buffer_size 16k;
+</code></pre>
+<p>Ingress Controller 镜像已经是 <code>v1.12.0</code>。从 1.12 开始，<code>allow-snippet-annotations: "true"</code> 只表示允许使用 snippet，Controller 还会根据 <code>annotations-risk-level</code> 对注解进行风险等级过滤。</p>
+<ul>
+<li>默认风险等级通常允许到 <code>High</code>；</li>
+<li><code>server-snippet</code> 和 <code>configuration-snippet</code> 属于 <code>Critical</code>；</li>
+<li>因此这些 snippet 被拒绝，目标 Ingress 没有生成 Nginx 配置。</li>
+</ul>
+<p>虽然日志随后记录了 <code>Scheduled for sync</code>，但该 Ingress 实际上已经被风险校验跳过。</p>
+<h3 id="34-为什么重启-controller-没有解决">3.4 为什么重启 Controller 没有解决？</h3>
+<p>第一次滚动重启后，新 Pod 正常启动，其他 Ingress 也正常提供服务，但目标域名仍然没有配置。</p>
+<p>原因是：<strong>风险等级配置尚未调整，重启不会改变注解校验结果。</strong></p>
+<p>随后检查 ConfigMap，确认 <code>annotations-risk-level</code> 没有配置，于是进行修改。</p>
+<hr>
+<h2 id="四修复过程">四、修复过程</h2>
+<h3 id="41-备份-controller-configmap">4.1 备份 Controller ConfigMap</h3>
+<pre><code class="language-bash">kubectl -n ingress-nginx get configmap ingress-nginx-controller \
+  -o yaml &gt; /root/ingress-nginx-controller.cm.bak.yaml
+</code></pre>
+<h3 id="42-调整注解风险等级">4.2 调整注解风险等级</h3>
+<pre><code class="language-bash">kubectl -n ingress-nginx patch configmap ingress-nginx-controller \
+  --type merge \
+  -p '{"data":{"annotations-risk-level":"Critical"}}'
+</code></pre>
+<p>ConfigMap 修改后，日志显示 Nginx 已重新加载：</p>
+<pre><code class="language-text">Configuration changes detected, backend reload required
+Backend successfully reloaded
+</code></pre>
+<p>但访问仍然 404。</p>
+<p>此时 Nginx 只重新加载了已有配置，<strong>已有 Ingress 对象没有自动重新评估</strong>。需要让 Controller 重新建立 Ingress informer 缓存。</p>
+<h3 id="43-滚动重启-controller">4.3 滚动重启 Controller</h3>
+<pre><code class="language-bash">kubectl -n ingress-nginx rollout restart deploy/ingress-nginx-controller
+kubectl -n ingress-nginx rollout status deploy/ingress-nginx-controller
+</code></pre>
+<p>新 Pod 启动后重新加载 Ingress，目标域名配置成功生成。</p>
+<hr>
+<h2 id="五恢复验证">五、恢复验证</h2>
+<p>再次请求两个节点的 NodePort：</p>
+<pre><code class="language-bash">curl -I -H 'Host: zy-code.bit.edu.cn' http://10.0.18.22:31651/
+curl -I -H 'Host: zy-code.bit.edu.cn' http://10.0.18.29:31651/
+</code></pre>
+<p>均返回：</p>
+<pre><code class="language-text">HTTP/1.1 200 OK
+Content-Type: text/html; charset=utf-8
+X-Powered-By: Next.js
+Content-Security-Policy: frame-ancestors 'self' https://zy-eclass.bit.edu.cn;
+</code></pre>
+<p>Controller Pod 状态：</p>
+<pre><code class="language-text">NAME                                        READY   IP                NODE
+ingress-nginx-controller-6d7b555dc4-m8kq8   true    192.168.96.182    worker7-029
+ingress-nginx-controller-6d7b555dc4-wh9n9   true    192.168.162.207   controlplane3-022
+</code></pre>
+<p>恢复依据：</p>
+<ul>
+<li>NodePort 请求返回 <code>200 OK</code>；</li>
+<li>响应包含 Next.js 标识；</li>
+<li>CSP 响应头正常；</li>
+<li>两个 Controller 副本均 Ready。</li>
+</ul>
+<hr>
+<h2 id="六根因总结">六、根因总结</h2>
+<p>本次 404 的直接原因是：</p>
+<p><strong>ingress-nginx 1.12 将 <code>server-snippet</code> 和 <code>configuration-snippet</code> 视为 Critical 级别注解。ConfigMap 虽然开启了 <code>allow-snippet-annotations</code>，但没有将 <code>annotations-risk-level</code> 调整为 <code>Critical</code>，导致目标 Ingress 被风险校验跳过，Nginx 中没有生成对应域名配置，请求最终落到默认 server，返回 404。</strong></p>
+<p>关键点：</p>
+<ol>
+<li><code>allow-snippet-annotations: "true"</code> 不等于允许所有风险等级的 snippet。</li>
+<li><code>Scheduled for sync</code> 不代表 Ingress 配置生成成功。</li>
+<li>修改 ConfigMap 后出现 <code>Backend successfully reloaded</code>，也不代表已有 Ingress 已重新评估。</li>
+<li>默认 Nginx 404 说明请求没有命中目标 server，应优先检查 Controller 日志和实际 Nginx 配置。</li>
+</ol>
+<hr>
+<h2 id="七影响评估">七、影响评估</h2>
+<p>Ingress Controller 是共享网关。滚动重启期间：</p>
+<ul>
+<li>已有长连接可能中断；</li>
+<li>新请求可能在 Pod 切换窗口内受到短暂影响；</li>
+<li>其他使用同一 Controller 的业务也可能受到影响。</li>
+</ul>
+<p>本次采用 Deployment 滚动更新，两个副本逐个替换，未观察到其他业务持续不可用。</p>
+<p>此外，<code>annotations-risk-level: Critical</code> 是 Controller 全局配置，意味着所有命名空间中 Critical 级别 snippet 注解都将被允许。如果集群存在多租户或不可信命名空间，需要评估权限边界。</p>
+<hr>
+<h2 id="八经验与改进建议">八、经验与改进建议</h2>
+<h3 id="81-排查-ingress-404-时尽早检查-controller-日志">8.1 排查 Ingress 404 时，尽早检查 Controller 日志</h3>
+<p>Service 和 Endpoints 正常，只能证明 Kubernetes 服务发现正常，不能证明 Ingress 已生成 Nginx 配置。</p>
+<p>建议同时检查：</p>
+<pre><code class="language-bash">kubectl -n qa describe ingress ataljudge
+
+kubectl -n ingress-nginx logs &lt;controller-pod&gt; --since=10m \
+  | grep -Ei 'ataljudge|risky|validation|reload|error'
+
+kubectl -n ingress-nginx exec &lt;controller-pod&gt; -- \
+  sh -c 'nginx -T 2&gt;&amp;1' | grep -A40 -B5 'zy-code\.edu\.cn'
+</code></pre>
+<p>Controller 日志和 <code>nginx -T</code> 是确认配置是否生成的直接证据。</p>
+<h3 id="82-升级后重新检查-snippet-注解">8.2 升级后重新检查 snippet 注解</h3>
+<p>Ingress Controller 升级到 1.12 后，应重点检查：</p>
+<ul>
+<li><code>server-snippet</code>；</li>
+<li><code>configuration-snippet</code>；</li>
+<li><code>stream-snippet</code>；</li>
+<li><code>annotations-risk-level</code> 配置；</li>
+<li>历史 Ingress 是否仍能生成配置。</li>
+</ul>
+<p>本次 Controller 镜像已经是 <code>v1.12.0</code>，但 IngressClass 标签仍显示 <code>1.8.1</code>。镜像版本与资源标签不一致，增加了升级分析和兼容性判断难度，建议保持一致。</p>
+<h3 id="83-收敛-snippet-使用">8.3 收敛 snippet 使用</h3>
+<p>能通过标准注解实现的配置，不再使用 snippet。</p>
+<p>例如 Header Buffer 配置可以使用标准注解：</p>
+<pre><code class="language-yaml">nginx.ingress.kubernetes.io/client-header-buffer-size: 64k
+nginx.ingress.kubernetes.io/large-client-header-buffers: 8 128k
+</code></pre>
+<p>减少 snippet 使用，可以降低版本升级时的兼容性风险。</p>
+<h3 id="84-谨慎使用全局-critical-配置">8.4 谨慎使用全局 Critical 配置</h3>
+<p><code>annotations-risk-level: Critical</code> 会放开 Controller 的风险等级限制，不应作为无差别的默认配置。</p>
+<p>多租户场景下，可以考虑：</p>
+<ul>
+<li>拆分 Ingress Controller；</li>
+<li>通过命名空间隔离不同信任级别的工作负载；</li>
+<li>使用准入策略限制 snippet 注解；</li>
+<li>对 Ingress 变更增加安全审查。</li>
+</ul>
+<hr>
+<h2 id="九结语">九、结语</h2>
+<p>这次故障的关键不是 NodePort，也不是后端应用，而是：</p>
+<p><strong>Ingress 存在，Controller 也收到了同步事件，但 Ingress 被注解风险校验拒绝，最终没有生成 Nginx server 配置。</strong></p>
+<p>Kubernetes 网络链路中，以下状态需要分别确认：</p>
+<ol>
+<li>NodePort 是否可达；</li>
+<li>Service 和 Endpoints 是否正常；</li>
+<li>Ingress 是否通过 Controller 校验；</li>
+<li>Nginx 是否实际生成目标域名配置。</li>
+</ol>
+<p>任何一个环节缺失，都可能表现为最终的 404。排查时，尽早查看 Controller 日志和 <code>nginx -T</code>，往往比继续逐层 <code>curl</code> 更快接近根因。</p>
+
+
+</div>
+<div class="clear"></div>
+
+		<p class="postfoot">
+			posted on 
+<span id="post-date" data-last-update-days="0.005555555555555556" data-date-updated="2026-12-14 22:43">2026-12-14 22:35</span>&nbsp;
+<a href="https://www.cnblogs.com/yaqiangliu">强哥Linux</a>&nbsp;
+阅读(<span id="post_view_count">44</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23972316);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fyaqiangliu%2Fp%2F23972316&amp;targetId=23972316&amp;targetType=0" target="_blank">举报</a>
+
+		</p>
+	
