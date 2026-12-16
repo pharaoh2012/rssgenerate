@@ -1,0 +1,223 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/yeyunfei/p/23665170/threejs-webgl-3d-container-yard-slots" title="发布于 2026-12-16 23:11">
+    
+
+    <span role="heading" aria-level="2">three.js/WebGL实现3D集装箱堆场管理 之 堆位编码与占用校验</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                    <div id="cnblogs_post_description" style="display: none">
+        
+        港口码头三维系列第2篇，围绕堆位校验展开 three.js / WebGL 3D 场景实现，结合五张系统视图说明业务对象、数据绑定、交互状态与异常处理，并提供关键 JavaScript 代码。
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body blogpost-body-html">
+<h2>序</h2>
+<p>上一回把岸桥和泊位对上了，这一回看看箱子。集装箱这个东西对三维展示挺友好，形状规整，颜色也有，排几行就像那么回事。麻烦是，画面好看以后，问题才刚开始：输入一个箱号，能不能找到？找到了，能不能提？准备移到旁边，旁边到底有没有位置？</p>
+<p>最省事的做法当然是把箱子拖过去，再改一下表里的坐标。可这样一来，40 英尺箱压到隔壁贝位、下面没箱子上面倒站着一个、两个人同时占了一个空位，这几件事就都靠眼力了。屏幕里的箱子又不会喊挤，前端还可能觉得摆得挺整齐。</p>
+<p>所以这篇不从拖拽控件讲起，先给箱子定个地址。箱区、贝、排、层，四个值组合起来，位置才说得清楚。再把箱子本身占几个位置、下面需要哪些支撑、上面有没有遮挡算进去。三维负责把结果展示出来，规则先在数据里算明白。</p>
+<p>这次取 A 区的一小块堆场。规则也收一下范围：普通干货箱，沿贝方向放置，20 英尺占一个基础单元，40 英尺占相邻两个。冷藏、危险品、重量分层和设备能力还要另外接业务规则，先别指望一个拖拽把整个堆场制度都拖出来。</p>
+<p><img alt="A 区堆场与通道" data-src="https://img2024.cnblogs.com/blog/800616/202611/800616-20261114150243276-503288061.png" class="lazyload"></p>
+<h2>一、地址先稳定，坐标再计算</h2>
+<p>贝位这里用内部基础单元编号，不套用船舶配载贝号规则。<code>bay</code>、<code>row</code>、<code>tier</code> 从 1 开始，位置由场区原点与间距算出来。后面重新排版模型，只需要改场区配置。</p>
+<pre><code class="language-javascript">import * as THREE from 'three';
+
+const yard = { id: 'A', bays: 12, rows: 4, tiers: 3,
+  origin: [0, 0, 0], pitch: [6.2, 2.7, 2.6] };
+const slotKey = p =&gt; `${p.area}/${p.bay}/${p.row}/${p.tier}`;
+
+function occupiedCells(box) {
+  if (![20, 40].includes(box.feet)) throw new Error('不支持的箱长');
+  return Array.from({ length: box.feet / 20 }, (_, offset) =&gt; ({
+    area: box.area, bay: box.bay + offset, row: box.row, tier: box.tier
+  }));
+}
+
+function inside(p, config) {
+  return p.area === config.id &amp;&amp;
+    [p.bay, p.row, p.tier].every(Number.isInteger) &amp;&amp;
+    p.bay &gt;= 1 &amp;&amp; p.bay &lt;= config.bays &amp;&amp;
+    p.row &gt;= 1 &amp;&amp; p.row &lt;= config.rows &amp;&amp;
+    p.tier &gt;= 1 &amp;&amp; p.tier &lt;= config.tiers;
+}
+
+function boxTransform(box, config) {
+  const cells = occupiedCells(box);
+  if (!cells.every(p =&gt; inside(p, config))) throw new Error('箱位越界');
+  const [ox, oy, oz] = config.origin;
+  const [dx, dy, dz] = config.pitch;
+  const span = box.feet / 20;
+  const position = new THREE.Vector3(
+    ox + (box.bay - 1 + span / 2) * dx,
+    oy + (box.tier - 0.5) * dy,
+    oz + (box.row - 0.5) * dz
+  );
+  return { position, length: box.feet === 40 ? 12.192 : 6.058 };
+}
+</code></pre>
+<p>真实箱体尺寸和堆位间距分开。间距里包含预留缝隙，不能拿它直接拉伸箱体，否则图上所有箱子都会变胖一点，越看越别扭。</p>
+<p><img alt="贝位、排位、层位索引" data-src="https://img2024.cnblogs.com/blog/800616/202611/800616-20261114150251683-494965250.png" class="lazyload"></p>
+<h2>二、先查重叠，再查支撑</h2>
+<p>建立占用索引时保留冲突信息。导入数据已经重叠，后面的移动预览就不该继续装作一切正常。下面的支撑规则只检查每个基础单元下方有占用，具体箱型和重量的堆叠限制另由业务服务判定。</p>
+<pre><code class="language-javascript">function buildOccupancy(boxes, config) {
+  const cells = new Map();
+  const ids = new Set();
+  const errors = [];
+  for (const box of boxes) {
+    if (ids.has(box.id)) { errors.push(`${box.id}: 箱号重复`); continue; }
+    ids.add(box.id);
+    let footprint;
+    try { footprint = occupiedCells(box); }
+    catch (error) { errors.push(`${box.id}: ${error.message}`); continue; }
+    for (const p of footprint) {
+      const key = slotKey(p);
+      if (!inside(p, config)) errors.push(`${box.id}: ${key} 越界`);
+      if (cells.has(key)) errors.push(`${box.id}: 与 ${cells.get(key)} 重叠`);
+      else cells.set(key, box.id);
+    }
+  }
+  for (const box of boxes) {
+    if (box.tier &lt;= 1 || ![20, 40].includes(box.feet)) continue;
+    for (const p of occupiedCells(box)) {
+      if (!cells.has(slotKey({ ...p, tier: p.tier - 1 }))) {
+        errors.push(`${box.id}: 下方缺少支撑`);
+      }
+    }
+  }
+  return { cells, errors };
+}
+
+function blockers(box, occupancy, config) {
+  const found = new Set();
+  for (const p of occupiedCells(box)) {
+    for (let tier = p.tier + 1; tier &lt;= config.tiers; tier++) {
+      const id = occupancy.get(slotKey({ ...p, tier }));
+      if (id &amp;&amp; id !== box.id) found.add(id);
+    }
+  }
+  return [...found];
+}
+</code></pre>
+<p>点到一个箱子，右侧可以直接显示上方遮挡箱号。这里不自动生成吊装动作，先把“能不能取”和“为什么不能取”讲清楚，操作人员才有下一步可选。</p>
+<p><img alt="上层遮挡与提箱检查" data-src="https://img2024.cnblogs.com/blog/800616/202611/800616-20261114150300089-1056309822.png" class="lazyload"></p>
+<h2>三、移动先做预览，别一拖就改正式数据</h2>
+<p>预览使用新数组，原始快照保持不变。要检查起点是否被压住，也要检查移动之后全场还有没有悬空箱。不能只检查目标位置，忘了自己从下层抽走一个箱子。</p>
+<pre><code class="language-javascript">function previewMove(snapshot, id, target, config) {
+  const box = snapshot.boxes.find(item =&gt; item.id === id);
+  if (!box) return { ok: false, errors: ['箱号不存在'] };
+  const before = buildOccupancy(snapshot.boxes, config);
+  if (before.errors.length) return { ok: false, errors: before.errors };
+  const above = blockers(box, before.cells, config);
+  if (above.length) return { ok: false, errors: [`上方遮挡：${above.join('、')}`] };
+  const nextBox = { ...box, area: target.area, bay: target.bay,
+    row: target.row, tier: target.tier };
+  const nextBoxes = snapshot.boxes.map(item =&gt; item.id === id ? nextBox : item);
+  const after = buildOccupancy(nextBoxes, config);
+  if (after.errors.length) return { ok: false, errors: after.errors };
+  return { ok: true, expectedVersion: snapshot.version,
+    id, from: { area: box.area, bay: box.bay, row: box.row, tier: box.tier },
+    to: { ...target }, preview: nextBox };
+}
+
+async function submitMove(plan, transport) {
+  if (!plan.ok) throw new Error('预览未通过');
+  const result = await transport({
+    commandId: crypto.randomUUID(), boxId: plan.id,
+    expectedVersion: plan.expectedVersion, target: plan.to
+  });
+  if (result.status === 'conflict') {
+    return { ok: false, refresh: true, message: '堆场版本已变化，请重新预览' };
+  }
+  if (result.status !== 'accepted') {
+    return { ok: false, refresh: false, message: result.reason ?? '移动未接受' };
+  }
+  return { ok: true, taskId: result.taskId, state: '已受理，等待作业结果' };
+}
+</code></pre>
+<p>服务端需要原子检查版本、占用与业务限制，并以 <code>commandId</code> 幂等处理。接口受理只表示形成任务，箱子实际位置仍以完成事件为准；界面可以显示半透明预览，不能提前把它当成已经搬完。</p>
+<p><img alt="40 英尺箱的跨位占用" data-src="https://img2024.cnblogs.com/blog/800616/202611/800616-20261114150308298-2111296217.png" class="lazyload"></p>
+<h2>四、箱子多了，拾取仍然要返回箱号</h2>
+<p>同箱型可用 <code>InstancedMesh</code> 减少绘制调用。下面分别建立 20、40 英尺两组，箱体几何以自身中心为原点。实例索引只在当前批次有效，刷新后重新建立映射，不拿旧 <code>instanceId</code> 当长期业务编号。</p>
+<pre><code class="language-javascript">function buildContainerInstances(boxes, config, material) {
+  const groups = [];
+  for (const feet of [20, 40]) {
+    const rows = boxes.filter(box =&gt; box.feet === feet);
+    if (!rows.length) continue;
+    const geometry = new THREE.BoxGeometry(feet === 40 ? 12.192 : 6.058, 2.591, 2.438);
+    const mesh = new THREE.InstancedMesh(geometry, material.clone(), rows.length);
+    const matrix = new THREE.Matrix4();
+    const ids = [];
+    rows.forEach((box, index) =&gt; {
+      const { position } = boxTransform(box, config);
+      matrix.makeTranslation(position.x, position.y, position.z);
+      mesh.setMatrixAt(index, matrix);
+      mesh.setColorAt(index, new THREE.Color(box.color ?? '#537d98'));
+      ids.push(box.id);
+    });
+    mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    mesh.computeBoundingSphere();
+    mesh.userData.containerIds = ids;
+    groups.push(mesh);
+  }
+  return {
+    meshes: groups,
+    resolve(hit) {
+      if (!Number.isInteger(hit?.instanceId)) return null;
+      return hit.object.userData.containerIds?.[hit.instanceId] ?? null;
+    },
+    dispose() {
+      groups.forEach(mesh =&gt; {
+        mesh.removeFromParent(); mesh.dispose();
+        mesh.geometry.dispose(); mesh.material.dispose();
+      });
+    }
+  };
+}
+</code></pre>
+<p>代码里的箱体用于说明实例矩阵，项目模型可以换成带门板和角件的同类共享几何。20 英尺与 40 英尺不要只靠横向缩放共用带字纹理，门板比例和编号都容易拉坏。</p>
+<h2>五、把预览结果交给三维，也交给列表</h2>
+<p>下面这一组数据能直接检查“被压住”和“目标重叠”。C103 位于 C101 上面，可以移到第二排地面；C101 暂时不能提。右侧显示检查理由，中间只高亮对应箱号，错误不用全部靠颜色表达。</p>
+<pre><code class="language-javascript">const snapshot = { version: 12, boxes: [
+  { id: 'C101', area: 'A', bay: 1, row: 1, tier: 1, feet: 20 },
+  { id: 'C103', area: 'A', bay: 1, row: 1, tier: 2, feet: 20 },
+  { id: 'C204', area: 'A', bay: 3, row: 2, tier: 1, feet: 40 }
+] };
+
+function inspectBox(snapshot, id) {
+  const { cells, errors } = buildOccupancy(snapshot.boxes, yard);
+  const box = snapshot.boxes.find(item =&gt; item.id === id);
+  if (!box) return { id, found: false, errors: ['未找到箱子'] };
+  return { id, found: true, address: slotKey(box),
+    occupied: occupiedCells(box).map(slotKey),
+    blockedBy: blockers(box, cells, yard), errors };
+}
+
+const inspection = inspectBox(snapshot, 'C103');
+const movePlan = previewMove(snapshot, 'C103',
+  { area: 'A', bay: 1, row: 2, tier: 1 }, yard);
+console.log(inspection, movePlan);
+</code></pre>
+<p><img alt="移箱预览与版本校验" data-src="https://img2024.cnblogs.com/blog/800616/202611/800616-20261114150316763-1303133455.png" class="lazyload"></p>
+<p>这篇的重点就这几件：箱号不跟实例序号混用，长箱占位完整，起点和终点一起校验，受理结果不冒充作业完成。数据多了以后，可以按箱区拆分索引与实例组，别每来一条消息就把整个港口拆了重建。</p>
+<p>下一篇让集卡进场。箱子有了地址，车也得知道去哪儿、走哪条路，以及前面那辆车还没出来的时候，自己应该在哪儿等。</p>
+<p><img alt="" width="338" height="350" data-src="https://img2018.cnblogs.com/blog/800616/201903/800616-20190306111130020-1677299606.png" class="lazyload"></p>
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-16 23:12">2026-12-16 23:11</span>&nbsp;
+<a href="https://www.cnblogs.com/yeyunfei">魂断蓝桥666</a>&nbsp;
+阅读(<span id="post_view_count">25</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23665170);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fyeyunfei%2Fp%2F23665170%2Fthreejs-webgl-3d-container-yard-slots&amp;targetId=23665170&amp;targetType=0" target="_blank">举报</a>
+</div>
+        

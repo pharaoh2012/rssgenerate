@@ -1,0 +1,274 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/shanyou/p/23994366" title="发布于 2026-12-16 21:38">
+    
+
+    <span role="heading" aria-level="2">让智能体真正「断点续跑」：从 Microsoft Durable 扩展的五个设计决策，看 Temporal Durable Agent 的另一种答案</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                    <div id="cnblogs_post_description" style="display: none">
+        
+        对 .NET 开发者来说，一个务实的选择是：用 Microsoft Agent Framework 做 Agent 的大脑，用 Temporal 做持久化的双手。这正是我们项目验证过的组合。模型推理被包装成可重试的 Activity，人工审批成为写入历史的 Update，权限校验前移到可信网关，跨团队能力通过 Nexus 复用。聊天记录会过期、会被裁剪，但那些"已经完成"的证据，稳稳地躺在事件历史里。
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<blockquote>
+<p>昨天读到一篇讲 Microsoft Agent Framework Durable 扩展 GA 的文章，里面有一句话值得单独拎出来：<br>
+<strong>持久化的重点，是保存智能体已经完成了什么。聊天记录只说明它记住了什么，两码事。</strong></p>
+<p>那篇文章讲的是 Azure Durable Task Scheduler 路线。在 .NET 10 上用 Temporal 搭 Durable Agent 的过程中，我碰到的是同一个问题，答案却很不一样。这篇把两条路线放在一起对照，最后给一套已经跑通的实践。</p>
+</blockquote>
+<hr>
+<h2 id="一一张工单引发的血案聊天记录不是完成证明">一、一张工单引发的血案：聊天记录不是完成证明</h2>
+<p>先复述一个所有 Agent 系统都会遇到的场景：</p>
+<p>客服智能体查到订单、调用工具创建了一张退款工单，然后等待支付网关回执。就在这个空档，应用超时重启了。请求重试进来。系统怎么判断：该返回原工单，还是再建一张？</p>
+<p>如果手里只有聊天记录，答案是不确定。聊天记录能告诉你用户请求了退款、模型决定调用 create_ticket，却证明不了工单已经创建成功。</p>
+<p>Microsoft 那篇文章把这个洞察落到了 Schema 2.0.0：把执行控制状态（<code>completionReceipts</code>、<code>terminalResults</code>、<code>historyBinding</code>、<code>session</code>）从模型上下文状态（<code>conversationHistory</code>）里拆开。前者永久保留、不可裁剪，后者随时可以清理或外置。由此得到一条硬性不变式：</p>
+<blockquote>
+<p>裁剪旧对话、让 60 秒结果交付窗口过期，都不会让一个已完成的 correlationId 重新变得可执行。</p>
+</blockquote>
+<p>这是整篇文章的地基。Temporal 没有 <code>completionReceipts</code> 这个字段，它靠什么保证？</p>
+<p>Temporal 根本不需要这个字段。它的事件历史（Event History）本身就是完成证明。</p>
+<hr>
+<h2 id="二两种架构entity-快照-vs-事件溯源">二、两种架构：Entity 快照 vs 事件溯源</h2>
+<p>这是两条路线最本质的分野，理解它，后面四个决策就都是推论。</p>
+<table>
+<thead>
+<tr>
+<th>维度</th>
+<th>Microsoft Durable Task（Entity 模型）</th>
+<th>Temporal（事件溯源模型）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>状态形态</td>
+<td>一个可变的 Durable Entity JSON 快照</td>
+<td>只能追加、不可篡改的事件历史</td>
+</tr>
+<tr>
+<td>完成证明</td>
+<td>显式字段 <code>completionReceipts[correlationId]</code></td>
+<td><code>ActivityTaskCompleted</code> / <code>WorkflowExecutionUpdateCompleted</code> 事件本身就是证明</td>
+</tr>
+<tr>
+<td>谁来做去重</td>
+<td>框架代码在调用模型前查凭证</td>
+<td>SDK 在重放时按事件顺序恢复，不重复执行已完成的 Activity</td>
+</tr>
+<tr>
+<td>对话历史</td>
+<td><code>conversationHistory</code> 由 Durable Entity 管理，受 1 MiB 限制</td>
+<td>Workflow 不持有对话全文；由 Agent Framework 的 session 或外部 provider 管</td>
+</tr>
+<tr>
+<td>状态增长</td>
+<td>实体状态接近上限时靠自动保留机制裁剪</td>
+<td>事件历史持续 append，靠 Continue-As-New 分段</td>
+</tr>
+</tbody>
+</table>
+<p>在 Entity 模型里，状态是"当前这一刻的快照"。你得在快照里显式区分"这是证明"和"这是对话"，否则裁剪对话时会连证明一起删掉。Schema 2.0.0 就是为这个分离设计的。</p>
+<p>在 Temporal 的事件溯源模型里，状态是"从起点重放到现在的结果"。一个 Activity 一旦完成，它的完成事件就永久钉在历史里；重放时 SDK 直接消费这个事件的结果，不会再次执行 Activity。<strong>完成证明由架构提供，不需要业务字段另外补一份。</strong></p>
+<p>两条路线各有权衡：</p>
+<ul>
+<li>Entity 模型：状态紧凑、读写快，但要自己维护证明与上下文的边界。</li>
+<li>事件溯源模型：证明天然可靠、可审计到每一次调用，但历史事件会增长，需要分段机制。</li>
+</ul>
+<hr>
+<h2 id="三五个设计决策temporal-分别怎么解">三、五个设计决策，Temporal 分别怎么解</h2>
+<p>Microsoft 文章的五个 GA 设计决策，基本是一张"生产级 Durable Agent"检查清单。下面逐条看 Temporal 怎么解。</p>
+<h3 id="决策一执行控制状态与对话历史分离">决策一：执行控制状态与对话历史分离</h3>
+<p><strong>Microsoft</strong>：Schema 2.0.0 把 <code>completionReceipts</code> / <code>terminalResults</code> / <code>historyBinding</code> / <code>session</code> 与 <code>conversationHistory</code> 分开；前者裁剪不掉。</p>
+<p><strong>Temporal</strong>：Workflow 只保存确定性状态：待审批请求、裁决、审计日志、session 句柄；LLM 的完整对话由 Agent Framework 的 session 承载。看项目里的状态定义：</p>
+<pre><code class="language-csharp">// JsonDslWorkflow：Workflow 内只放"执行控制状态"
+private readonly Dictionary&lt;string, string&gt; pending = new();      // 待审批
+private readonly Dictionary&lt;string, bool&gt; decisions = new();      // 裁决
+private readonly List&lt;ApprovalAudit&gt; auditLog = new();            // 审计
+private readonly Dictionary&lt;string, DslStepOutput&gt; stepOutputs;   // 步骤结果
+</code></pre>
+<p>这些字段会随着事件历史一起重放，重放后完全一致。模型那边的完整消息历史，不进 Workflow 状态。</p>
+<p>还有一个对照：Demo 里的 <code>FakeChatClient</code> 判断"现在该做哪一步"，靠的是数对话里的 <code>FunctionResultContent</code> 数量。这个例子从反面说明，用对话内容推断进度很脆弱。真正可靠的进度，是 Temporal 历史里那个已完成的 Activity 事件。</p>
+<h3 id="决策二每个会话只有一个明确的历史所有者">决策二：每个会话只有一个明确的历史所有者</h3>
+<p><strong>Microsoft</strong>：首轮锁定 <code>historyBinding.ownerKind</code>（<code>durableState</code> / <code>historyProvider</code> / <code>modelService</code>），中途换所有者直接抛 <code>DurableAgentHistoryBindingMismatchException</code>。避免"外部存了一份、实体又存一份"导致上下文重复注入。</p>
+<p><strong>Temporal</strong>：Temporal 不管 LLM 对话归谁管，但管"谁来决定重放"，也就是 Workflow 代码必须确定性。API key、模型客户端、随机数、当前时间都不能进 Workflow；它们都在 Worker 侧，通过 <code>MicrosoftAgentFrameworkPlugin</code> 注册：</p>
+<pre><code class="language-csharp">// API key 只在 worker 侧读取，绝不进入 Workflow（重放安全）
+var plugin = new MicrosoftAgentFrameworkPlugin(new MicrosoftAgentFrameworkPluginOptions
+{
+    ChatClients = new Dictionary&lt;string, Func&lt;IChatClient&gt;&gt;
+    {
+        [AgentConstants.ModelName] = chatClientFactory,
+    },
+});
+</code></pre>
+<p>每次模型调用由插件变成一个 <code>MicrosoftAgentFramework.InvokeModel</code> Activity。Workflow 里看到的只有"这个 Activity 返回了什么"，看不到也不该看到模型客户端本身。这就是 Temporal 版本的"所有权边界"：<strong>不确定性归 Worker，确定性归 Workflow</strong>。</p>
+<h3 id="决策三生命周期上下文窗口实体存储三件事分开管">决策三：生命周期、上下文窗口、实体存储三件事分开管</h3>
+<p><strong>Microsoft</strong>：拆成三个独立旋钮：<code>TimeToLive</code> 管空闲实体、<code>CompactionProvider</code> 管送进 LLM 的 token、<code>HistoryRetentionMode.Auto</code> 管实体字节大小（0.85/0.70 双水位）。理由很实在：一个返回 200 KiB JSON 的工具调用，比 500 条短消息还占地方，按消息数裁剪不靠谱。</p>
+<p><strong>Temporal</strong> 的对应物是三套不同机制：</p>
+<ul>
+<li>会话生命周期：Workflow 的 retention 配置，或显式终止。Demo 里客户端每次启动都先终止上一次的同 ID Workflow，保证可重复运行。</li>
+<li>上下文窗口：Agent Framework 侧的 compaction 策略，或自己写一个摘要 Activity 定期压缩对话。</li>
+<li>事件历史大小：用 Continue-As-New。历史到达阈值时开启新 run，把必要状态作为新 Workflow 的输入带过去。这对应 Microsoft 的历史保留，做法不同：它带着结论翻篇，不删旧消息。</li>
+</ul>
+<p>有个区别要讲清楚：Microsoft 裁剪的是实体状态，Temporal 的 Continue-As-New 作用在实例上。两者都在处理历史增长，Temporal 更在意的是保证重放不从一个半截状态开始。</p>
+<h3 id="决策四零停机滚动升级">决策四：零停机滚动升级</h3>
+<p><strong>Microsoft</strong>：<code>dafx-v2-{agent}</code> 版本化实体名 + Work-Item Filtering，两阶段迁移（先共存、再接管旧实体），不跑离线迁移脚本。核心痛点是 v1 / v2 worker 同时在场时，不能把 v2 会话派给解析不了它的 v1 worker。</p>
+<p><strong>Temporal</strong>：Worker Deployment Versioning。项目里实测过：</p>
+<pre><code class="language-csharp">options.DeploymentOptions = new WorkerDeploymentOptions(version, useWorkerVersioning: true)
+{
+    DefaultVersioningBehavior = VersioningBehavior.AutoUpgrade,
+};
+</code></pre>
+<pre><code class="language-bash">temporal worker deployment set-current-version \
+  --deployment-name durable-agent-demo --build-id 1.0.0 -y
+</code></pre>
+<p>这里踩过一个真实的坑，值得记下来：把 <code>durable-agent-demo</code> 的 Current 设为 <code>1.0.0</code> 之后，再用 unversioned（baseline）模式启动 Worker，poller 明明活跃，Workflow 却一直卡在 <code>WorkflowTaskScheduled</code> 不被领取，客户端 Query 超时。换成 <code>versioned --build-id 1.0.0</code> 启动后立刻正常。</p>
+<p>这说明版本化路由在起作用：Current 版本把新任务的路由权交给了对应 build，不带版本的 worker 接不到活。Microsoft 用 filtering 防止 v2 会话落到 v1 worker，解决的是同一类问题。</p>
+<h3 id="决策五端到端可观测性">决策五：端到端可观测性</h3>
+<p><strong>Microsoft</strong>：DTS 仪表板统一展示 v1/v2 会话，能看原始 Schema 2.0.0 JSON：<code>historyBinding</code>、<code>session</code> 延续密钥、completionReceipts。</p>
+<p><strong>Temporal</strong>：Web UI（<code>http://localhost:8233</code>）直接展示事件历史，每一步都是可展开的：</p>
+<pre><code class="language-bash">temporal workflow show --workflow-id json-dsl-60e185d0...
+</code></pre>
+<p>跑完的 DSL Workflow，历史里清楚可见三类事件：</p>
+<ul>
+<li>3 组 <code>ActivityTaskScheduled / Started / Completed</code>（模型调用 + 动态 Activity）</li>
+<li><code>WorkflowExecutionUpdateAccepted / Completed</code>（人工审批）</li>
+<li><code>WorkflowExecutionCompleted</code>（最终结果）</li>
+</ul>
+<p>审计信息写进 Workflow 状态，可以直接 Query：</p>
+<pre><code class="language-csharp">[WorkflowQuery]
+public IReadOnlyList&lt;ApprovalAudit&gt; ApprovalAuditLog() =&gt; auditLog.ToList();
+</code></pre>
+<hr>
+<h2 id="四实战一套跑通的-net-10--temporal--agent-framework-组合">四、实战：一套跑通的 .NET 10 + Temporal + Agent Framework 组合</h2>
+<p>对照讲完，给一套真实可运行的东西。项目结构：</p>
+<pre><code>TemporalDurableAgent/
+├── src/
+│   ├── DurableAgent.Shared      # 领域模型、DSL 模型、常量
+│   ├── DurableAgent.Workflow    # 三个 Workflow + DSL Activities
+│   ├── DurableAgent.Worker      # Worker 宿主 + MAF 插件
+│   ├── DurableAgent.Client      # CLI：prompt / nexus / dsl / keycloak
+│   └── ApprovalGateway          # Keycloak JWT 校验 + 代提交 Update
+├── Keycloak/                    # 26.8.2 compose + realm 导入
+├── JsonDsl/                     # JSON DSL 三步示例
+└── NexusDemo/                   # 跨 namespace 的 Nexus 服务
+</code></pre>
+<h3 id="41-agent-推理--可重试的-activity">4.1 Agent 推理 = 可重试的 Activity</h3>
+<p>用 <code>TemporalAgent</code> 跑推理，每次模型调用自动变成 <code>MicrosoftAgentFramework.InvokeModel</code> Activity，超时和重试由 Temporal 管：</p>
+<pre><code class="language-csharp">var agent = new TemporalAgent(AgentConstants.ModelName, new TemporalAgentOptions
+{
+    ChatOptions = new ChatOptions { Instructions = ..., Tools = ... },
+    ModelActivityOptions = new ActivityOptions { StartToCloseTimeout = TimeSpan.FromSeconds(60) },
+});
+</code></pre>
+<h3 id="42-敏感操作--workflow-update而不是-another-tool-call">4.2 敏感操作 = Workflow Update，而不是 Another Tool Call</h3>
+<p>资金类工具用 <code>ApprovalRequiredAIFunction</code> 包住，模型请求调用时不会真执行，而是返回一个审批请求；Workflow 等待人工裁决，再把结果回灌给模型继续推理。等待期间没有任何 Activity 打开，可以等几分钟也可以等几天，不占 worker 资源。</p>
+<p>更进一步，我们还把"谁能批"钉死在 Workflow 里：</p>
+<pre><code class="language-csharp">[WorkflowUpdateValidator(nameof(DecideAsync))]
+public void ValidateDecision(Decision decision)
+{
+    if (!assignedApprovers.TryGetValue(decision.RequestId, out var assignee))
+        throw new ApplicationFailureException($"No pending approval '{decision.RequestId}'");
+
+    if (!string.Equals(assignee, decision.Approver.Trim(), StringComparison.OrdinalIgnoreCase))
+        throw new ApplicationFailureException(
+            $"Approver '{decision.Approver}' is not the assigned approver '{assignee}'");
+}
+</code></pre>
+<p>这里有个必须诚实说明的边界：.NET SDK 1.23.0 的 <code>Workflow.CurrentUpdateInfo</code> 只有 <code>Id</code> 和 <code>Name</code>，没有调用者 Identity。所以 Workflow 内校验只能防"自报身份不在名单"，不能证明请求真的来自那个人。生产必须把 AuthN/AuthZ 前移。</p>
+<h3 id="43-可信服务提交keycloak-2682--网关">4.3 可信服务提交：Keycloak 26.8.2 + 网关</h3>
+<p>于是加了一层 <code>ApprovalGateway</code>：JwtBearer 校验 iss / aud / lifetime，从 token 取 <code>preferred_username</code> 和 <code>realm_roles</code>，验 <code>approver</code> 角色后，以 token 里的身份代客户端提交 Update。身份来自签名 token，不信请求体。</p>
+<p>实测下来，四种身份的准入结果：</p>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th>结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>无 token</td>
+<td>网关 401</td>
+</tr>
+<tr>
+<td>alice（有 approver 角色，且是指定的审批人）</td>
+<td>网关放行，Workflow 批准成功</td>
+</tr>
+<tr>
+<td>bob（无 approver 角色）</td>
+<td>网关 403，到不了 Workflow</td>
+</tr>
+<tr>
+<td>carol（有角色，但不是指定的审批人）</td>
+<td>网关放行，Workflow 拒绝</td>
+</tr>
+</tbody>
+</table>
+<p>两层各管一段：网关管"你是谁、你有没有这个角色"，Workflow 管"你是不是这件事指定的那个人"。</p>
+<h3 id="44-跨团队能力复用nexus">4.4 跨团队能力复用：Nexus</h3>
+<p>Nexus 提供跨 namespace 的服务契约。主 Agent 通过 endpoint 调用另一个 namespace 的照护评估服务，评估结果与问题一起注入 Agent 推理。同步 Operation 在 10 秒内返回；耗时操作用异步 Operation + 后台 Workflow，完成后回调。</p>
+<h3 id="45-json-dsl把步骤定义变成-workflow-的输入">4.5 JSON DSL：把步骤定义变成 Workflow 的输入</h3>
+<p>官方不支持 JSON/YAML 声明式工作流定义，API 边界永远是 <code>workflowType + payload</code>。我们走了解释器路线：JSON 是通用 Workflow 的输入，不是定义本身。</p>
+<pre><code class="language-json">{
+  "name": "refund-three-step-demo",
+  "approvers": ["alice"],
+  "steps": [
+    { "type": "call_agent", "name": "assess", "prompt": "..." },
+    { "type": "wait_approval", "name": "refund_approval", "tool": "issue_refund" },
+    { "type": "call_activity", "name": "notify", "activity": "Dsl.SendNotification" }
+  ]
+}
+</code></pre>
+<p>解释器 Workflow 按 <code>type</code> 分派；<code>call_activity</code> 用 SDK 的动态调用 API 按字符串名执行 Activity，Worker 注册同名 Activity 即可：</p>
+<pre><code class="language-csharp">return await Workflow.ExecuteActivityAsync&lt;string&gt;(step.Activity, args, options);
+</code></pre>
+<p>步骤输出支持 <code>{{step.&lt;name&gt;.output}}</code> 插值，插值在 Workflow 内做，确定性安全。三步的每一次模型调用、审批、通知，都落在同一条事件历史里。配置化的流程，一样享受 durable。</p>
+<hr>
+<h2 id="五两条路线怎么选">五、两条路线怎么选</h2>
+<p>怎么选，看你的现状：</p>
+<p><strong>选 Microsoft Durable 扩展（Agent Framework + DTS），如果：</strong></p>
+<ul>
+<li>已经在 Microsoft Agent Framework 上投入，且跑在 Azure 上；</li>
+<li>希望有托管后端（DTS）省去自己运维持久化层；</li>
+<li>需要多语言一致（.NET 和 Python 的 Schema 完全对齐）；</li>
+<li>能接受 Entity 快照模型带来的状态管理约束（1 MiB、显式 completionReceipts）。</li>
+</ul>
+<p><strong>选 Temporal，如果：</strong></p>
+<ul>
+<li>需要跨语言、跨团队的工作流编排，而不只是 Agent 会话；</li>
+<li>希望完成证明由引擎层保证，而非业务代码显式维护；</li>
+<li>需要 Nexus 这样的跨 namespace 服务复用、强大的版本化部署、成熟的 UI 与运维生态；</li>
+<li>愿意自己运维集群（或用 Temporal Cloud）。</li>
+</ul>
+<p>有个共性逃不掉：工具侧的幂等性。Microsoft 那篇文章说得很直白：工具建了工单但还没保存完成状态就故障了，就得靠幂等检查兜底。Temporal 的 Activity 是 at-least-once 语义，同样要求业务幂等键。框架能保证编排不重复，保证不了副作用不重复，后者是业务代码的事。</p>
+<hr>
+<h2 id="六结语">六、结语</h2>
+<p>生产级 Durable Agent 的分水岭，是能不能回答"这件事做完了没有"。光保存聊天记录不够。</p>
+<p>Microsoft 用 Schema 2.0.0 在 Entity 快照里显式划出一块不可裁剪的完成凭证；Temporal 用不可篡改的事件历史，把完成证明变成了架构的一部分。前者给你紧凑的状态和托管后端，后者给你无需业务维护的证明和完整的编排生态。</p>
+<p>对 .NET 开发者来说，一个务实的选择是：<strong>用 Microsoft Agent Framework 做 Agent 的大脑，用 Temporal 做持久化的双手</strong>。这正是我们项目验证过的组合。模型推理被包装成可重试的 Activity，人工审批成为写入历史的 Update，权限校验前移到可信网关，跨团队能力通过 Nexus 复用。聊天记录会过期、会被裁剪，但那些"已经完成"的证据，稳稳地躺在事件历史里。</p>
+<hr>
+<p><em>本文对照的原文：《让 AI 智能体在生产环境中「断点续跑」：Agent Framework Durable 扩展 GA 背后的五个设计决策》（dotNET跨平台，2026-12-16）。项目代码见 <a href="https://github.com/geffzhang/TemporalDurableAgent" target="_blank" rel="noopener nofollow">TemporalDurableAgent</a>，运行说明见项目 README。</em></p>
+
+
+</div>
+<div id="MySignature" role="contentinfo">
+    <p>欢迎大家扫描下面二维码成为我的客户，扶你上云</p>
+<img src="https://images.cnblogs.com/cnblogs_com/shanyou/57459/o_220125090408_%E9%82%80%E8%AF%B7%E4%BA%8C%E7%BB%B4%E7%A0%81-258px.jpeg" width="170">
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0.010416666666666666" data-date-updated="2026-12-16 21:54">2026-12-16 21:38</span>&nbsp;
+<a href="https://www.cnblogs.com/shanyou">张善友</a>&nbsp;
+阅读(<span id="post_view_count">36</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23994366);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fshanyou%2Fp%2F23994366&amp;targetId=23994366&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
