@@ -1,0 +1,394 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/ChesterXue/p/24003271" title="发布于 2026-12-17 15:19">
+    
+
+    <span role="heading" aria-level="2">12GB 显存 + 30GB 内存跑 35B MoE：Strata 本地大模型落地实战</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                <div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<h1 id="12gb-显存--30gb-内存跑-35b-moestrata-本地大模型落地实战">12GB 显存 + 30GB 内存跑 35B MoE：Strata 本地大模型落地实战</h1>
+<blockquote>
+<p><strong>一句话结论</strong>：一张 12GB 显存的消费级显卡 + 30GB 内存，用 Strata 引擎跑 Qwen4-35B-A3B（MoE，每 token 只激活 3B）的 Compact 档，关掉思考链后 decode 稳定在 <strong>59–68 tok/s</strong>、128K 上下文实测到 83K 仍正确、空闲 10 分钟只卸模型不卸服务——和 ollama 里 8B 的速度是一个量级，模型却大了四倍。</p>
+</blockquote>
+<p>这篇是落地记录，不是评测。下面每个数字都是在这台机器上真跑出来的，没跑过的我会写「按官方文档」。</p>
+<p><strong>测试机</strong>：16 线程 CPU / 30GB 内存 / RTX 3060 12GB（12288 MiB）/ 无显示器 Linux 服务器，日常还挂着 agent、代码服务等。</p>
+<hr>
+<h2 id="一先说选型为什么不是找一个-8gb-卡也能跑-80-toks-的方案">一、先说选型：为什么不是「找一个 8GB 卡也能跑 80 tok/s 的方案」</h2>
+<p>网上流传最广的 35B 本地部署方案，卖点是「8GB 卡 + 32GB 内存跑 31GB 的 Unsloth GGUF 分片」。我评估后没有走那条路，原因很朴素：</p>
+<ul>
+<li>那份方案要求<strong>全部专家常驻内存</strong>：模型 31GB，还要留 10GB 左右给系统和别的程序。32GB 内存的专用推理机可以，但 30GB 总量、还挂着服务的机器直接算是不够，会疯狂换页。</li>
+<li>它的配置是<strong>手工参数</strong>（<code>--pack</code> / <code>--native</code> / <code>--ple-gguf</code> / 自己跑转换脚本），引擎版本两三天一迭代，这类参数清单很容易过期。</li>
+<li>上游引擎自带了<strong>按显存分档的官方包</strong>，且有「同档硬件」的官方实测行可参考。</li>
+</ul>
+<p>我的建议是：<strong>先用上游官方的分档包 + 官方命令跑通，再考虑手工优化</strong>。Qwen4-35B-A3B 在 Strata（Niko1221/Strata，MIT）里有三个 <code>.strata</code> 档：Compact / Balanced / Ultra，官方给 12GiB 显卡的就是 Compact。</p>
+<h3 id="先看-plan别先看-readme">先看 plan，别先看 README</h3>
+<p>Strata 的 Terminal 装好后（<code>install.sh</code>，会校验签名，装在用户目录，不用 sudo），第一件事是跑 <strong>dry-run</strong>：</p>
+<pre><code class="language-bash">strata launch --family qwen4-35b-a3b --model compact --plan
+</code></pre>
+<p>输出（节选）：</p>
+<pre><code>Plan for 'Compact 128K':
+  model     Qwen Qwen4-35B-A3B Compact, 28 GB
+  context   128K    pictures on    parallel fit to your card
+  download  About 28.1 GB to download: the model (28.1 GB).
+  drafting  MTP sidecar (on; --mtp off turns it off)
+  access This computer only, port 8080
+Nothing was changed.
+</code></pre>
+<p>两个细节，踩过才知道：</p>
+<ol>
+<li><strong>不点名 <code>--model</code> 时，引导程序会自己挑一个「适合本机内存」的模型</strong>，很可能不是你要的那个 family。我第一次只给 <code>--family</code>，它挑的是另一个 58GB 的 Coder 模型。模型名写错时，报错信息会列出全部可选档位，拿它当清单。</li>
+<li><strong>plan 报的 28.1GB 比 README 表里的「Compact 11.49GB」大</strong>——因为 pack 只是主权重，还得加 PLE 词表 11.52GB、视觉 reader 0.89GB、MTP 草稿层 0.38GB。15.26 + 11.52 + 0.89 + 0.38 = 28.05，和 plan 对得上。<strong>回答「要不要下 X GB」之前先跑 plan</strong>。</li>
+</ol>
+<p>顺手把所有档的下载量放到一起看（同样 128K、同样画面）：</p>
+<table>
+<thead>
+<tr>
+<th>档位</th>
+<th>下载量</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Strata Compact（12GiB 档）</strong></td>
+<td><strong>28.1 GB</strong></td>
+</tr>
+<tr>
+<td>GSQ-RCO-IQ2_S</td>
+<td>36.9 GB</td>
+</tr>
+<tr>
+<td>UD-IQ4_XS</td>
+<td>37.3 GB</td>
+</tr>
+<tr>
+<td>Balanced</td>
+<td>37.7 GB</td>
+</tr>
+<tr>
+<td>GSQ-RCO-Q3_K_XXS</td>
+<td>38.0 GB</td>
+</tr>
+<tr>
+<td>GSQ-RCO-IQ3_XXS</td>
+<td>39.1 GB</td>
+</tr>
+</tbody>
+</table>
+<p>12GB 卡就别贪 Balanced 了，显存装不下，专家缓存被挤得只剩一半不到。</p>
+<hr>
+<h2 id="二下载别和-github-直连硬刚先测吞吐">二、下载：别和 GitHub 直连硬刚，先测吞吐</h2>
+<p>28GB 走 GitHub Releases 直连是什么体验？实测：</p>
+<table>
+<thead>
+<tr>
+<th>通道</th>
+<th>实测速度</th>
+<th>28GB 需要</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>直连 github releases</td>
+<td>217 KB/s</td>
+<td>≈ 36 小时</td>
+</tr>
+<tr>
+<td>本机代理（直连节点 pin）</td>
+<td>163 KB/s</td>
+<td>更慢</td>
+</tr>
+<tr>
+<td>公共反代前缀（gh-proxy 类）</td>
+<td>3.0 MB/s</td>
+<td>≈ 2.6 小时</td>
+</tr>
+<tr>
+<td><strong>hf-mirror.com（官方同仓库）</strong></td>
+<td>首分钟 5.5 MB/s → 暖机后 <strong>16–20 MB/s</strong></td>
+<td><strong>≈ 17 分钟</strong></td>
+</tr>
+</tbody>
+</table>
+<p>官方包在 Hugging Face 上有同名仓库（<code>strata-engine/Qwen4-35B-A3B-Strata</code>，文件名与签发源一致），走镜像快一个数量级。下完必须核对校验和：</p>
+<ul>
+<li>仓库里的 <code>SHA256SUMS.txt</code> <strong>可能落后于新文件</strong>（v3 的包不在里面），别拿它当唯一依据；</li>
+<li>用 HF tree API 拿每个 LFS 文件的 <code>lfs.oid</code>（sha256）+ 字节数，逐个对：</li>
+</ul>
+<pre><code class="language-bash">curl -s 'https://hf-mirror.com/api/models/strata-engine/Qwen4-35B-A3B-Strata/tree/main' \
+  | python3 -c "import sys,json; [print(f['size'], f.get('lfs',{}).get('oid'), f['path']) for f in json.load(sys.stdin)]"
+</code></pre>
+<p>下载脚本的核心就三件事：<code>curl -C -</code> 断点续传、失败无限重试、<strong>sha256 对得上才把 <code>.part</code> 改名成正式文件</strong>。28GB 分四个文件下，实测 17 分钟，无残留。</p>
+<hr>
+<h2 id="三认领文件与首次启动">三、认领文件与首次启动</h2>
+<p>下完的目录里 <code>strata scan &lt;目录&gt;</code> 会告诉你能不能跑：</p>
+<pre><code>Qwen4-35B-A3B Compact
+  found    model      15.3 GB  Qwen4-35B-A3B-Compact-v3.strata  [size]
+  found    ple        11.5 GB  Qwen4-35B-A3B-PLE-Q4.gguf  [size]
+  found    vision      0.9 GB  Qwen4-35B-A3B-Vision.strata  [size]
+  found    mtp         0.4 GB  Qwen4-35B-A3B-MTP.strata  [size]
+  ready to start
+Your files are not changed.
+</code></pre>
+<p>然后：</p>
+<pre><code class="language-bash">strata launch --model-path /data/strata-data/Qwen4-35B-A3B-Compact-v3.strata \
+  --custom-label "Qwen4-35B-A3B-Compact" --context 128k \
+  --vision on --drafting auto --tune skip --access local --port 8080 \
+  --set idle-unload=600 --save-preset qwen4-compact --yes --no-tui
+</code></pre>
+<p>几个坑：</p>
+<ul>
+<li><strong><code>--data-dir</code> 只是「下载目的地」，不会认领已有文件</strong>；认领已有文件要用 <code>--model-path</code>（文件或目录都行）。用 <code>--data-dir</code> 跑 plan 会继续报「要下载 28.1GB」。</li>
+<li><strong>首次启动会做一次性准备</strong>：转换稠密层、生成 pack / profile / MTP 运行时 / 视觉投影，写约 3.6GB 文件、花 5 分钟。之后再起只要十几秒。</li>
+<li><strong>别在前台终端等它</strong>：跑超过终端超时的 <code>strata launch</code> 会把整个进程组杀掉——引擎下完了但启动状态丢了。放到后台（<code>nohup</code> / 后台进程），日志重定向到文件。</li>
+<li>存预设时若模型已在跑，会报「A model is already running … These choices are different」，先 <code>strata launch --stop</code> 再带 <code>--save-preset</code> 起。</li>
+</ul>
+<hr>
+<h2 id="四跑起来是什么样实测数据">四、跑起来是什么样：实测数据</h2>
+<p>服务起来后是 OpenAI 兼容接口 <code>http://127.0.0.1:8080/v1</code>（默认只绑本机）。</p>
+<h3 id="1decode-速度先关思考链">1）decode 速度：先关思考链</h3>
+<p>Qwen4 默认 thinking on。第一次试的时候（<code>max_tokens=220</code>）：</p>
+<pre><code>usage: prompt 44 tok, completion 220 tok（其中 reasoning 198 tok）
+timings: predicted 29.0 tok/s, drafts 120/198 accepted
+思考链把预算吃光了，正文只说了半句
+</code></pre>
+<p>请求里加 <code>"reasoning_effort": "off"</code> 就关掉（不用重启）：</p>
+<table>
+<thead>
+<tr>
+<th>条件</th>
+<th>decode</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>默认（思考链开）</td>
+<td>29 tok/s，且思考 token 先占输出预算</td>
+</tr>
+<tr>
+<td><strong>关思考链</strong></td>
+<td><strong>43–68 tok/s</strong></td>
+</tr>
+</tbody>
+</table>
+<p>关思考链后 3 道 ~250 字的题，decode 实测 <strong>58.9 / 63.6 / 67.8 tok/s</strong>。对比 ollama 里 <code>qwen3-8b-32k</code> 单跑是 <strong>62 tok/s</strong>——同一个量级。</p>
+<h3 id="2上下文128k-档实测到-83k-还能答对">2）上下文：128K 档，实测到 83K 还能答对</h3>
+<p>配置 <code>--context 128k</code>，API 报 <code>max_model_len = 131072</code>，模型本身原生支持 1M。实际测了几档（同一条 server，<code>timings.prompt_per_second</code>）：</p>
+<table>
+<thead>
+<tr>
+<th>输入长度</th>
+<th>prefill</th>
+<th>decode</th>
+<th>首个 token 前等待</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1.2K</td>
+<td>962 tok/s</td>
+<td>61.7 tok/s</td>
+<td>~1.3s</td>
+</tr>
+<tr>
+<td>6.5K</td>
+<td>1588 tok/s</td>
+<td>50.2 tok/s</td>
+<td>~4s</td>
+</tr>
+<tr>
+<td>26.4K</td>
+<td>1661 tok/s</td>
+<td>68.4 tok/s</td>
+<td>~16s</td>
+</tr>
+<tr>
+<td>83.2K</td>
+<td>1587 tok/s</td>
+<td>54.1 tok/s</td>
+<td>~53s</td>
+</tr>
+</tbody>
+</table>
+<p>83K 那次让它从材料里数出末条编号（1428），答对了。但代价在日志里写得很清楚：<strong>K/V 是弹性的 int8</strong>（这个架构只有 10 个全注意力层，128K 满档约 1.42 GiB），它从专家缓存里借显存槽位：</p>
+<pre><code>strata: K/V grown to 32768 cells (0.39 GiB); the expert cache gave 150 slots ...
+strata: K/V grown to 90112 cells (0.99 GiB); the expert cache gave 525 slots (5046 → 4371)
+</code></pre>
+<p>90K 时借走 525 个槽，专家缓存少了 10%，decode 从 60+ 降到 54。再往上（&gt;128K）要 <code>--kv-resident</code> 把 KV 放锁页内存，15GB 内存里模型页缓存已经占了 23GB，划不来。<strong>实用结论：日常 30K 内最舒服，80K 能用但首 token 等一分钟。</strong></p>
+<hr>
+<h2 id="五显存和内存的真实账一次意外的提速">五、显存和内存的真实账：一次意外的提速</h2>
+<p>32GB→30GB 的内存和 12GB 的显存，账要这么算：</p>
+<div class="mermaid">flowchart LR
+    subgraph C["客户端"]
+      A1["Hermes"]
+      A2["OpenClaw"]
+      A3["OpenCode"]
+      A4["qwen4 ask"]
+    end
+    A1 --&gt; S
+    A2 --&gt; S
+    A3 --&gt; S
+    A4 --&gt; S
+    S["strata server常驻 ~40MB127.0.0.1:8080/v1"]
+    S --&gt; E["engine 进程 strata显存 9.95GB稠密层 + 专家缓存 5046/10240 槽"]
+    S --&gt; V["strata-vision显存 1.16GB"]
+    E --&gt; R["page-locked 专家层RAM 7.5GB / 6997 专家"]
+    E --&gt; P["模型页缓存RAM ~23GB"]
+    E --&gt; D["SSD.strata 15.26GB + PLE 11.52GB"]
+</div><p>第一次跑，专家缓存只有 5046 个槽（10240 的近一半），decode 43–63 tok/s。引擎日志第一行就写了原因：</p>
+<pre><code>Q4S page-locked tier: off (no RAM to spare; 2.7 GiB of RAM available, 3.0 GiB kept free):
+                      the CPU pool computes every miss
+</code></pre>
+<p><strong>这个「RAM available」是引擎自己的口径</strong>，跟 <code>/proc/meminfo</code> 的 MemAvailable 不是一回事（当时系统报 25GB 可用）。它把「模型页缓存 + ollama 已加载模型占住的 RAM」都算成了不可用。后来我把 ollama 服务整个停掉（<code>systemctl --user disable --now ollama.service</code>）重启 strata，同一行变成：</p>
+<pre><code>Q4S page-locked tier: 15.81 GiB of RAM left beside it, 3.84 GiB of experts outside it
+Q4S page-locked tier: 6997 experts ... 7.50 GiB of RAM, 4.6 s
+</code></pre>
+<p><strong>page-locked 专家层打开（6997 个专家、7.5GB 常驻内存）后，decode 从 43–63 提到 59–68 tok/s</strong>，命中率 91–93%。这是整个折腾里最大的一次提速，来源不是改参数，而是<strong>把 RAM 腾出来</strong>。</p>
+<h3 id="顺便测到的两件事">顺便测到的两件事</h3>
+<ul>
+<li><strong>12GB 显存容不下两份模型</strong>。strata 占满 11.2GB 时，ollama 的 qwen3-8b 只能挤进 0.39GB 显存、退回 CPU，速度从 62 → <strong>7.9 tok/s</strong>。所以两个本地模型必须互斥：用 strata 时把 ollama 的模型卸掉（<code>keep_alive: 0</code>），要用 ollama 先停 strata。</li>
+<li><strong>图片 reader 切不到 CPU</strong>。本来想用 <code>--vision cpu</code> 把常驻的 <code>strata-vision</code>（1162 MiB）挪到 CPU，腾出 1.16GB 给专家缓存。查了代码：这条主线上 <code>main_reader_kind('cuda')</code> 恒为 <code>gpu</code>，setup 永远写 <code>vision.gpu: true</code>；<code>--vision off</code> 之后 server 还会按「config has a vision section but no --vision」把 <code>--vision</code> 补回来。这条路暂时走不通，就留着图片能力了。</li>
+</ul>
+<hr>
+<h2 id="六不常驻卸模型但别把服务停了">六、不常驻：卸模型，但别把服务停了</h2>
+<p>「不常驻」我是这样落地的：</p>
+<ul>
+<li>启动参数 <code>--set idle-unload=600</code>：<strong>模型</strong> 10 分钟无请求自动卸载。日志：</li>
+</ul>
+<pre><code>[strata] the model unloads after 600.0 s without requests
+[strata] model unloaded after 600 s idle; the next request loads it again
+</code></pre>
+<p>实测：卸载后显存从 11212 MiB 回落到 13 MiB；下一个请求自动重载，<strong>总共 11.4 秒</strong>答出（<code>2+3</code> → 返回 <code>5</code>，HTTP 200）。所以 p95 体验就是「第一句等 10 秒」。</p>
+<ul>
+<li><strong>服务进程要留着</strong>（python，~40MB）。我一开始写成「空闲时连 server 一起 <code>strata launch --stop</code>」，结果客户端一调用就踩坑：</li>
+</ul>
+<pre><code>⚠️ Model fallback: qwen4-35b-a3b-custom-... via custom could not respond
+   (request timeout: Connection error.); using deepseek-flash via deepseek.
+</code></pre>
+<p>原因：服务已经停了，<code>127.0.0.1:8080</code> 连接被拒，客户端自动回退云端。<strong>该被卸载的是那 28GB 的模型，不是 40MB 的 server</strong>。改成只卸模型、server 常驻后，这个问题消失。</p>
+<p>于是生命周期变成这样：</p>
+<div class="mermaid">flowchart TD
+    A["客户端请求 /qwen4"] --&gt; B{"server 在跑?"}
+    B -- "否" --&gt; C["qwen4 start（按需起服务）"]
+    C --&gt; D{"模型已加载?"}
+    B -- "是" --&gt; D
+    D -- "是" --&gt; E["推理，输出 timings"]
+    D -- "否" --&gt; F["加载模型 ~11s"] --&gt; E
+    E --&gt; G["空闲 600s"]
+    G --&gt; H["idle-unload：引擎进程退出显存/内存归零"]
+    H --&gt; B
+</div><p>配套的小脚本很土但够用：<code>qwen4 start | stop | status | ask "…" | think "…"</code>。<code>ask</code> 自动从 <code>/v1/models</code> 取 model id、默认带 <code>reasoning_effort: off</code>、末尾打印 <code>timings</code> 的 decode/prefill/草稿接受数。</p>
+<hr>
+<h2 id="七接进-hermes--openclaw--opencode-的四个坑">七、接进 Hermes / OpenClaw / OpenCode 的四个坑</h2>
+<p>服务通了不等于客户端就通了。这三个客户端都是 agent 工具，各有各的配置怪癖：</p>
+<p><strong>Hermes</strong></p>
+<pre><code class="language-bash">hermes config set providers.strata.base_url http://127.0.0.1:8080/v1
+hermes config set providers.strata.name "Strata Local (Qwen4-35B)"
+hermes config set providers.strata.key_env STRATA_API_KEY
+hermes config set model.aliases.qwen4 strata/qwen4-35b-a3b-custom-qwen4-35b-a3b-compact
+</code></pre>
+<p>然后 <code>/model qwen4</code>，或 <code>hermes -m qwen4 chat -q "…"</code>。<strong>别直接改 <code>~/.hermes/config.yaml</code></strong>，走 <code>hermes config set</code> 更稳。</p>
+<p>另外：Hermes 的模型选择器里有一行叫 <strong>「Local」</strong>，那是它自家托管的 llama.cpp 运行时（读 staged 的 GGUF、探测 llama-server 的 <code>/props</code>），任何 OpenAI 兼容的自建服务都不会出现在那里——我们这套是单独一行，显示名 <code>Strata Local</code>。</p>
+<p><strong>OpenClaw</strong></p>
+<ul>
+<li><code>models.providers.strata</code>（baseUrl / api / apiKey / models[]）</li>
+<li><code>agents.defaults.models["strata/&lt;id&gt;"] = { alias: "Qwen4 Local" }</code></li>
+<li><strong>还必须把 <code>strata/&lt;id&gt;</code> 加进 <code>agents.defaults.modelPolicy.allow</code></strong>——不加的话 <code>openclaw agent --model …</code> 会报 <code>not allowed by modelPolicy.allow</code>，<code>openclaw models list</code> 里也看不到它。</li>
+<li>验证：<code>openclaw agent -m "4+4?" --session-key test --json</code>，看返回里的 <code>executionTrace.winnerProvider = strata</code>；设默认 <code>agents.defaults.model.primary</code> 后重启 gateway 再跑一次，<code>fallbackUsed: false</code> 才算真走了本地。</li>
+</ul>
+<p><strong>OpenCode 1.19.6</strong></p>
+<p>配置文件是 <code>~/.config/opencode/opencode.jsonc</code>，用的是旧 schema（<code>provider</code> 单数 + <code>npm</code> + <code>options</code>）；<code>strata connect</code> 生成的是新 schema（<code>providers</code> + <code>package</code> + <code>settings</code>），版本对不上，照旧文件风格手加一条 <code>strata</code> provider 即可。改完重启 <code>opencode-web.service</code>，用 <code>opencode models | grep strata</code> 和 <code>opencode run -m strata/&lt;id&gt; "…" &lt; /dev/null</code> 验证。</p>
+<p><strong>互斥</strong>：strata 服务在跑时，定时器每分钟检查并卸掉 ollama 里已加载的模型（<code>/api/generate</code> 带 <code>keep_alive: 0</code>）。反向靠先 <code>qwen4 stop</code>。12GB 卡的建议就是：一次只伺候一个本地模型。</p>
+<hr>
+<h2 id="八值不值和-8b-本地模型的实测对比">八、值不值：和 8B 本地模型的实测对比</h2>
+<p>同一个问题让两边答（都关思考链）：</p>
+<table>
+<thead>
+<tr>
+<th>题目</th>
+<th>qwen3-8b-32k</th>
+<th>qwen4-compact（35B）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>公文改写＋挑毛病</td>
+<td>3 条，干净到位</td>
+<td>3 条，更细（点出“领导安排”未指明层级），改写句更规范</td>
+</tr>
+<tr>
+<td>数学注水题（甲 6h / 乙 3h）</td>
+<td>正确（4/3 h），步骤清楚</td>
+<td>正确（4/3 h），多一步回代验算</td>
+</tr>
+<tr>
+<td>“数据要素×”三年行动计划</td>
+<td>泛泛「打通壁垒、释放价值」</td>
+<td>说清 2024–2026、国家数据局牵头；给交通/医疗两个具体融数场景</td>
+</tr>
+</tbody>
+</table>
+<p>结论说人话：<strong>简单题（改写、算术）两者都对，35B 更细；知识密度与长答案结构题，35B 明显更有料。提升不是「什么都快一倍」。</strong></p>
+<p>它值的场景，是那些<strong>不方便上云的材料</strong>——本地 35B 级中文能力 + 和 8B 同量级的速度。官方 golden set 上这个 Compact 档的 top-1 是 0.946（对比 BF16 满血），日常够用，拿它当评审级判官不够。</p>
+<p><strong>成本与边界，提前说清楚：</strong></p>
+<ul>
+<li>磁盘：28GB 模型 + 3.6GB 助手文件；</li>
+<li><strong>显存独占</strong>：11.2GB / 12GB，运行时不能同时用 ollama；</li>
+<li>冷启动：空闲卸载后第一句等约 11 秒；</li>
+<li>30GB 内存是硬上限：内存一紧（被别的服务或页缓存占了），引擎的 page-locked 层自动关掉，decode 从 ~65 掉到 ~45；</li>
+<li>图片 reader 常驻吃 1.16GB 显存，当前版本切不到 CPU。</li>
+</ul>
+<hr>
+<h2 id="九命令速查">九、命令速查</h2>
+<pre><code class="language-bash"># 1) 装 Terminal（官方 install.sh，装在用户目录，校验签名）
+curl -fsSL .../install.sh -o install.sh &amp;&amp; sh install.sh
+
+# 2) 先在 HF 镜像下好 4 个文件到 /data/strata-data（curl -C - 断点续传 + sha256 核验）
+
+# 3) 看计划（不下载任何东西）
+strata launch --family qwen4-35b-a3b --model compact --plan
+
+# 4) 认领本地文件并启动（存成预设，下次一行起）
+strata launch --model-path .../Qwen4-35B-A3B-Compact-v3.strata \
+  --custom-label "Qwen4-35B-A3B-Compact" --context 128k --vision on \
+  --drafting auto --tune skip --access local --port 8080 \
+  --set idle-unload=600 --save-preset qwen4-compact --yes --no-tui
+
+# 5) 日常
+qwen4 start            # 起服务（模型加载）
+qwen4 ask "问题"        # 关思考链，快
+qwen4 think "问题"      # 思考模式
+qwen4 stop             # 停服务（要用 ollama 前）
+</code></pre>
+<hr>
+<h2 id="写在最后">写在最后</h2>
+<p>这次落地最大的感受是：<strong>本地大模型的瓶颈经常不是模型，而是「账没算清」</strong>——下载量不是单文件大小、显存够不够要看专家缓存和 KV 的弹性、内存够不够要看引擎自己的口径、客户端能不能用要看它决定「连不上时」干什么。把这些账逐项对上，12GB 的卡跑 35B MoE 不是玄学。</p>
+<p>如果只记三条：</p>
+<ol>
+<li><strong>先跑 plan，再点下载</strong>（顺便把各项文件字节数加总核对）；</li>
+<li><strong>腾内存比调参数更值钱</strong>（停掉 ollama 让 page-locked 专家层打开，decode 直接 +25%）；</li>
+<li><strong>空闲只卸模型，别停 server</strong>（否则客户端会默默回退云端）。</li>
+</ol>
+<hr>
+<p><em>说明：本文数字均为在本机（RTX 3060 12GB / 30GB RAM / Linux）实测，引擎版本 Terminal 0.2.33 / engine 0.1.83，模型 Qwen4-35B-A3B Compact v3；未实测的部分以官方文档为准。</em></p>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-17 15:20">2026-12-17 15:19</span>&nbsp;
+<a href="https://www.cnblogs.com/ChesterXue">喵本喵叁肆</a>&nbsp;
+阅读(<span id="post_view_count">227</span>)&nbsp;
+评论(<span id="post_comment_count">1</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24003271);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2FChesterXue%2Fp%2F24003271&amp;targetId=24003271&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
