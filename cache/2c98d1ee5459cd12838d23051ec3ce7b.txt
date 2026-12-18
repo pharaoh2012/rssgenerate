@@ -1,0 +1,167 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/softlee/p/24010971" title="发布于 2026-12-18 11:03">
+    
+
+    <span role="heading" aria-level="2">利用 SQLite 内存模式开发一个自己的 Redis 服务器 ：MyRedisSrv</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                <div id="cnblogs_post_body" class="blogpost-body blogpost-body-html">
+<h2>一、为何选用SQLite</h2>
+<p>SQLite 是目前全球最成熟、落地范围最广的单机嵌入式数据库，在手机、嵌入式设备、桌面软件、各类工具程序中被大量长期使用，经过长期真实业务场景检验和数十年持续迭代，它的数据一致性、异常处理、基础性能都已经被实践充分证明，足够稳定可靠。</p>
+<p>对比自己从头实现一套 KV 内核，我们可以直接复用 SQLite 已经完备的能力：B-Tree 索引保证键查找效率、原生事务机制提供原子性、内置的回滚保障异常安全、官方自带 <code>sqlite3_backup</code> 接口实现全量快照备份，同时它本身支持 BLOB 存储，能够存放二进制的 value，完美承载 Redis 风格的 key-value 数据。此外，它的几个特性也符合Redis的特点：</p>
+<p><strong>第一，它的内存模式 <code>:memory:</code></strong> 可以把全部数据驻留在进程内存中，避开磁盘 IO，用来模拟 Redis 内存 KV 的使用形态；同时它又保留了数据库本身的所有逻辑能力，后续增加过期时间、多 DB 隔离、批量查询等特性，都可以用 SQL 来表达，不用自己维护一套复杂的数据结构。</p>
+<p><strong>第二，它的事务模型简单清晰</strong>。我们可以基于它实现每条命令独立原子，对齐 Redis 单条命令的语义；后续做持久化方案，比如追加命令日志、宕机后回放日志恢复、主从同步全量快照，都可以依托 SQLite 原生接口搭建，减少自研存储内核带来的大量 bug 风险。</p>
+<p><strong>第三，它是嵌入式库</strong>，直接链接进我们的服务进程，不需要独立数据库进程、不需要额外部署，打包简单，非常适合单机内置 KV 服务的定位。</p>
+<p>以下是SQL语句的宏定义，通过对下面语句的调用，实现对Redis基本功能SET/GET等操作的模拟。SQL_CREATE_TABLE宏定义了KV存储表。其中dbno字段用于模拟Redis的0~15个库，rkey字段为键，rvalue字段为键的值，expire_time为键的过期时间。其它宏定义则模拟了SET/GET等操作，开发过程中可以使用sqlite3_prepare_v2函数预编译这些SQL语句，避免每次调用都重新编译，从而提高访问效率。</p>
+<pre class="highlighter-hljs"><code>// 定义SQL语句
+#define SQL_CREATE_TABLE		"CREATE TABLE IF NOT EXISTS kvcache ("		\
+								"  dbno INTEGER, "							\
+								"  rkey TEXT, "								\
+								"  rvalue BLOB, "							\
+								"  expire_time INTEGER DEFAULT 0,"			\
+								"  PRIMARY KEY(dbno, rkey)"					\
+								");"
+#define SQL_EXPIRE_INDEX		"CREATE INDEX IF NOT EXISTS idx_kv_expire ON kvcache(expire_time);"
+#define SQL_INSERT			"INSERT INTO kvcache(dbno, rkey, rvalue, expire_time) VALUES (?, ?, ?, ?) "	\
+								"ON CONFLICT(dbno, rkey) DO UPDATE SET rvalue = excluded.rvalue, expire_time = excluded.expire_time"
+#define SQL_INSERT_NX			"INSERT OR IGNORE INTO kvcache(dbno, rkey, rvalue, expire_time) VALUES (?, ?, ?, ?)"
+#define SQL_INSERT_XX			"UPDATE kvcache SET rvalue = ?, expire_time = ? WHERE rkey = ? AND dbno = ?"
+#define SQL_SELECT_GET			"SELECT rvalue, expire_time FROM kvcache WHERE rkey = ? AND dbno = ?"
+#define SQL_CLEAR_EXPIRE		"DELETE FROM kvcache WHERE expire_time &gt; 0 AND expire_time &lt; ? AND dbno = ?"
+#define SQL_DEL_KEY			"DELETE FROM kvcache WHERE rkey = ? AND dbno = ?"
+#define SQL_EXISTS_KEY			"SELECT expire_time FROM kvcache WHERE rkey = ? AND dbno = ? LIMIT 1"
+#define SQL_EXPIRE_KEY			"UPDATE kvcache SET expire_time = ? WHERE rkey = ? AND dbno = ?"
+#define SQL_TTL_KEY			"SELECT expire_time FROM kvcache WHERE rkey = ? AND dbno = ?"
+#define SQL_SELECT_EXPIRE		"SELECT dbno, rkey FROM kvcache WHERE expire_time &gt; 0 AND expire_time &lt; ? LIMIT ?"
+#define SQL_COUNT			"SELECT COUNT(rkey) FROM kvcache WHERE dbno = ?"
+#define SQL_DEL_DB			"DELETE FROM kvcache WHERE dbno = ?"
+#define SQL_DEL_ALL			"DELETE FROM kvcache"
+#define SQL_SELECT_KEYS			"SELECT rkey FROM kvcache WHERE dbno = ?"</code></pre>
+<p>MyRedisSrv工程对SQLite的访问封装在类CDBRedisWrap中，下面是打开SQLite内存库并创建表的语句，参数“file:%s?mode=memory&amp;cache=shared”表示以内存共享的方式打开数据库：</p>
+<pre class="highlighter-hljs"><code>// 打开数据库
+BOOL CDBRedisWrap::Open(const char* pszDBName, BOOL bCallSerialized)
+{
+	if(NULL == pszDBName || strlen(pszDBName) &lt;= 0)
+		return FALSE;
+	int iMutexSet = bCallSerialized ? SQLITE_OPEN_FULLMUTEX : SQLITE_OPEN_NOMUTEX;
+	// 内存URI
+	char szDBURI[256] = {0};
+	sprintf(szDBURI, "file:%s?mode=memory&amp;cache=shared", pszDBName);	
+	int iRet = sqlite3_open_v2(szDBURI, &amp;m_pDB,
+			SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI | iMutexSet, NULL);
+	return (SQLITE_OK == iRet);
+}</code></pre>
+<p><strong>补充说明：</strong>如果要支持多线程访问，可以自己编写一个简单的数据库连接池（DB Connection Pool），上层业务从连接池中获取SQLite的数据库连接句柄，确保不同线程访问不同的数据库连接。此时，打开参数使用SQLITE_OPEN_NOMUTEX，MyRedisSrv采用了上述方式。如果不想自己维护连接池机制，可以使用SQLITE_OPEN_FULLMUTEX参数，此时将由SQLite帮你处理多线程访问的“冲突”问题。</p>
+<p>最后，我们也要客观认清边界：SQLite 不是专门为内存 KV 点查点写设计的，它自带 SQL 解析、页面管理、事务维护的固有开销，极致吞吐上不如原生 Redis。<strong>但对于中小流量单机场景，它是一个成本极低、稳定性极高的选择，MyRedisSrv 正是利用它成熟可靠的底座，在其上包装出一套 Redis 风格的网络服务。</strong></p>
+<h2>二、编写TCP 服务并提供与Redis服务一致的API接口</h2>
+<p>底层存储选定 SQLite 内存库之后，下一步就是封装网络层，把本地的数据库能力对外暴露，变成一个可以被客户端远程连接访问的 TCP 服务，也就是 MyRedisSrv 的网络接入层。</p>
+<p>MyRedisSrv的TCP 服务采用单事件循环的 IO 序列化模型：所有客户端连接、读写事件都在同一个主事件循环中处理，客户端发来的 Redis 协议请求，按到达顺序依次解析、排队处理。<strong>这个设计的核心目的，就是将所有访问 IO 序列化，和 Redis 服务器的单线程事件模型保持一致</strong>。</p>
+<p><strong>这样设计带来几个关键收益：</strong></p>
+<p>首先，天然规避多线程并发写带来的复杂竞态问题。SQLite 本身写操作串行，多线程并发写很容易触发锁冲突、BUSY 重试，而 IO 序列化之后，所有命令按顺序执行，同一时刻最多只有一条写命令在操作内存库，和 Redis 的执行模型对齐，业务逻辑更简单，更容易保证命令执行顺序、原子性的一致性，也方便后续实现主从同步、命令日志记录，保证主从两边命令序列完全一样。</p>
+<p>其次，协议处理流程统一标准化。TCP 收到数据流之后，先解析 RESP 协议，识别 SET、GET、EXPIRE 等我们支持的 Redis 风格命令，校验参数，再转发给底层 SQLite 执行对应的 SQL 语句；执行完成之后，再按照 RESP 规范组装返回结果，通过对应的 TCP 连接发回客户端。不同客户端的请求不会并行抢占存储层，命令的先后顺序完全由网络收到的顺序决定，符合使用者对 Redis 行为的预期。</p>
+<p>这个架构下，网络 IO 的等待和存储命令的执行是分开的：事件循环可以同时监听多个客户端套接字，在没有请求的时候阻塞等待 IO；一旦有客户端发送命令，就依次取出、解析、交给 SQLite 执行、回包。既可以同时接纳大量客户端连接，又保证存储层执行串行化，以较低的开发成本，复刻 Redis 最核心的执行模型，为后续实现过期键清理、AOF 命令日志、快照备份、主从同步等功能打下统一的基础。</p>
+<p>服务器编写这块最大的挑战是对Redis命令流解析，Redis采用自己的RESP（<strong>Redis Serialization Protocol</strong>）协议，只有解析正确才能处理好后续工作，MyRedisSrv目前支持RESP2.0，不支持3.0的Hash、Set等类型。</p>
+<p>MyRedisSrv下载地址：<a href="http://softlee.cn/MyRedisSrv.zip" data-draft-type="text-link" rel="noopener nofollow">​http://softlee.cn/MyRedisSrv.zip</a></p>
+<h2>三、利用sqlite3_backup 函数实现备份和持久化</h2>
+<p>MyRedisSrv 以 SQLite 内存库作为核心存储，数据默认全部驻留在进程内存中，一旦服务进程退出或者异常崩溃，全部数据就会丢失。为了实现类似 Redis RDB 快照的持久化能力，我们选择 SQLite 官方原生接口 <code>sqlite3_backup</code> 作为快照方案的核心。</p>
+<p><code>sqlite3_backup</code> 是 SQLite 内置、专门用于数据库之间复制的接口，它支持从一个数据库句柄向另一个数据库句柄逐页迁移数据，<strong>既可以把内存数据库完整导出到磁盘文件，也可以反过来把磁盘上的备份文件加载回内存库</strong>。这套接口经过长期验证，不需要我们自己解析 B‑Tree、遍历所有键来导出数据，大幅降低快照开发的复杂度，同时保证数据文件是标准的 SQLite 数据库，可用任意 SQLite 工具直接查看校验。</p>
+<pre class="highlighter-hljs"><code>// 备份数据库到磁盘文件
+BOOL CDBRedisWrap::Backup(const char* pszPathFile, DWORD dwPageSize, DWORD dwSleepMS)
+{
+	if(NULL == pszPathFile)
+		return FALSE;
+	if(0 == dwPageSize)
+		dwPageSize = DEFAULT_BACKUP_PAGESIZE;
+	if(0 == dwSleepMS)
+		dwSleepMS = DEFAULT_BACKUP_SLEEPMS;
+
+	// 打开磁盘数据库
+	sqlite3* pDBFile = NULL;
+	string strPathFileUTF8 = AnsiToUtf8(pszPathFile);
+	int iRet = sqlite3_open_v2(strPathFileUTF8.c_str(), &amp;pDBFile, 
+				SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL); //SQLITE_OPEN_NOMUTEX
+	if(SQLITE_OK != iRet)
+		return FALSE;
+	iRet = sqlite3_exec(pDBFile, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
+
+	// 初始化备份快照
+	sqlite3_backup* pBackup = sqlite3_backup_init(pDBFile, "main", m_pDB, "main");
+	if (!pBackup)
+	{
+		iRet = sqlite3_errcode(pDBFile);
+		sqlite3_close(pDBFile);
+		return iRet;
+	}
+
+	// 循环按页备份到磁盘，为防止CPU占用，适当进行休眠
+	for(;;)
+	{
+		iRet = sqlite3_backup_step(pBackup, dwPageSize);
+		if(SQLITE_OK == iRet || SQLITE_BUSY == iRet || SQLITE_LOCKED == iRet)
+			sqlite3_sleep(dwSleepMS);
+		else
+			break;
+	} 
+
+	sqlite3_backup_finish(pBackup);
+	iRet = sqlite3_errcode(pDBFile);
+
+	sqlite3_close(pDBFile);
+	return (SQLITE_OK == iRet);
+}</code></pre>
+<p>&nbsp;</p>
+<h2>四、命令日志、刷盘策略与宕机恢复</h2>
+<p>快照（sqlite3_backup）提供了某一个时间点完整的数据基线，但两次快照之间产生的写入变更无法自动保存。一旦服务在快照间隔内异常退出，这部分增量数据就会丢失。为此 MyRedisSrv 配套实现命令日志机制，对标 Redis AOF 的设计思路，和快照配合，共同构成完整的持久化链路。</p>
+<p>命令日志的记录规则很简单：所有修改数据的写命令（SET、DEL、EXPIRE 等），在底层 SQLite 执行成功、向客户端返回结果之前，将这条命令以可回放的格式追加写入日志文件。日志只记录变更动作，不记录查询类 GET 命令，减少日志体积与写入开销。日志是顺序追加写入，随机修改极少，本身就很适合磁盘顺序写入，性能友好。<strong>命令流日志内容与Redis 主从复制时采用的环形缓冲区（repl_backlog_buffer）一致</strong><span data-offset-key="8geaa-0-2">，区别在于Redis是写入到环形缓冲区中。</span></p>
+<p>刷盘策略是这一章的核心权衡点，本质就是在性能、数据丢失风险之间做选择。写入操作系统文件缓存不等于数据已经落到物理磁盘，操作系统会在内核缓冲区暂存数据，延迟刷盘。如果此时机器断电、进程崩溃，缓冲区里还没有落地的数据就会丢失。我们提供多层可选策略，方便使用者按需配置：</p>
+<ol>
+<li><strong>不主动刷盘（默认偏高性能）</strong>：只调用 write 追加日志，交由操作系统自行调度刷盘。吞吐最高，但存在短暂窗口内丢数据的风险，适合缓存类场景。</li>
+<li><strong>每条写命令之后刷盘</strong>：每条写日志追加完成后执行刷盘。安全性最高，单条写一旦返回成功，这条命令就已经持久化；代价是刷盘开销大，QPS 会明显下降，不适合高吞吐场景。</li>
+<li><strong>批量 / 定时刷盘</strong>：积攒一定条数的写命令，或者到达固定时间间隔之后统一刷盘。平衡性能和安全，也是最常用的折中方案。允许最多一小批尚未刷盘的数据在故障时丢失。</li>
+</ol>
+<p><strong>额外话题</strong>：软件编写尤其是服务器软件方面，有个Trade-Off原则，可以理解为权衡的艺术或者是妥协的艺术。Trade-Off无处不在，我们要在：时间和空间上权衡，一致性和通用性上权衡，通用性和专用性上权衡，等等。宕机恢复也是trade-off思想的体现。</p>
+<p>宕机恢复流程和快照、命令日志强绑定，启动时按固定顺序执行：</p>
+<p><strong>第一步，检查磁盘上是否存在有效的快照文件。</strong>如果存在，使用 sqlite3_backup 的反向能力，把磁盘快照加载进进程内的 SQLite 内存库，恢复基线数据；如果没有快照，则从空内存库启动。</p>
+<p><strong>第二步，定位这份快照对应的日志起始位置，顺序读取、逐条回放后续全部命令日志。</strong>回放过程中同样复用 SQLite 的事务能力，为了提速，回放阶段可以多条命令合并在同一个事务中执行，提升加载速度，这和正常对外服务时单条命令独立原子的规则做区分。</p>
+<p><strong> 第三步，日志回放全部完成后，内存库状态恢复到故障前最新状态，随后启动 TCP 事件循环，开始接收客户端连接。</strong></p>
+<p>这套方案的短板也要清晰认知：命令日志是动作流回放，如果日志量巨大，服务重启恢复的耗时会随之变长。这也是为什么仍然需要定期生成快照：快照压缩了恢复基线，避免每次启动都从头回放海量历史命令。解决方法是当日志文件大于某个阀值后，触发一次全量快照生成，并删除日志文件。</p>
+<p>MyRedisSrv会在当前运行目录下创建backlog目录，该目录会存放2个文件，一个是backup.db（<strong>全量快照</strong>），这是备份后的数据库库文件；另一个是respback.log文件，该文件是上述的命令日志文件（<strong>增量变更</strong>），保存Redis的RESP格式命令。</p>
+<p>至此，持久化体系闭环成型：sqlite3_backup 负责全量基线快照，命令日志承接增量变更，配合可配置的刷盘策略控制安全等级，整套机制和前面单事件循环、TCP 网络层、内存 KV 存储的设计保持统一。</p>
+<h2>五、配置文件和下载地址</h2>
+<p>myredissrv.ini是MyRedisSrv的配置文件，采用Windows配置文件的特性，主要配置参数在[settings]区，<strong>如果文件中的参数不存在，则使用缺省值</strong>，如下：</p>
+<blockquote><strong>Port</strong>：服务器端口号，缺省值为6378。<br><strong>Password</strong>：服务器登录密码，缺省为空，无密码。<br><strong>TryAuthCount</strong>：尝试登录次数，缺省值为6，如果高于该值，则断开连接，防止恶意连接。<br><strong>IntervalDelExpire</strong>：删除过期键的间隔时间（单位秒），缺省值为1秒。<br><strong>DelExpireNum</strong>：一次检索删除的过期键数，缺省值为50，防止删除过多影响性能。<br><strong>RespLogMaxSize</strong>：命令流日志文件（respback.log）的阀值（单位KB），缺省值为1024，也就是1024KB（1M），当日志文件大于该值会触发一次全量快照，生成backup.db文件。<br><strong>AutoLoadDB</strong>：启动时是否加载磁盘快照文件和命令流日志文件，缺省值为1，默认加载，该参数用于宕机重启后的数据恢复。<br><strong>MaxConn</strong>：服务器最大连接数，缺省值为1024。</blockquote>
+<p>MyRedisSrv提供SSL访问，支持最新TLS1.3协议，参数在[ssl]区：</p>
+<blockquote><strong>use</strong>：是否以TLS方式启动，缺省值为0，不启动；如果为1，则要设置下列参数。<br><strong>CertificatePathFile</strong>：SSL证书文件（例：c:/mycert.crt），缺省值为空。<br><strong>PrivateKeyPathFile</strong>：SSL私钥文件（例：c:/mykey.pem），缺省值为空。<br><strong>PrivateKeyPassword</strong>：SSL私钥文件密码，缺省值为空。<br><strong>Ciphers</strong>：加密套件（例：ALL:!ADH:!LOW:!EXP:!MD5:@STRENGTH），缺省为空。</blockquote>
+<p>MyRedisSrv下载地址：<a href="http://softlee.cn/MyRedisSrv.zip" data-draft-type="text-link" rel="noopener nofollow">http://softlee.cn/MyRedisSrv.zip</a></p>
+<p>MyRedisSrv服务启动后界面如下：</p>
+<p><img alt="redissrv" loading="lazy" data-src="https://img2024.cnblogs.com/blog/2408155/202612/2408155-20261218111751749-959631244.png" class="lazyload"></p>
+<p>&nbsp;</p>
+<p>可以使用Redis自带客户端工具redis-cli进行操作访问，界面如下：</p>
+<p><img alt="MyRedisSrv" loading="lazy" data-src="https://img2024.cnblogs.com/blog/2408155/202612/2408155-20261218111812332-2122633109.png" class="lazyload"></p>
+<p>&nbsp;</p>
+<h2>六、最后，为何要自己写一个高仿Redis</h2>
+<p><strong>第一，加深对 SQLite 与 Redis 底层原理的认知。</strong>比如 Redis 的单线程事件模型、命令串行执行、RDB 快照与 AOF 增量日志、过期策略、分布式锁语义；又比如 SQLite 的内存数据库隔离机制、事务开销、<code>sqlite3_backup</code> 备份流程、锁模型、页面管理。只有亲手把这些概念串联起来，搭建一套端到端的服务，亲自踩过事务合并、快照阻塞、日志刷盘、命令顺序一致性这些坑，才能真正理解取舍：为什么 Redis 单线程依然可以做到高吞吐、为什么频繁提交事务会严重拉低性能、SQLite 内存库的优势与边界在哪里。</p>
+<p><strong>第二，面向未来的定制化需求，依托 SQLite 原生数据库能力，实现原生 Redis 不容易或者不支持的特性</strong>。Redis 是专门优化的内存 KV 引擎，设计目标聚焦高速键值读写，<strong>对于复杂查询、多维度条件过滤、结构化数据管理支持偏弱。而我们的底层是完整的 SQLite，天然具备标准 SQL 查询能力、多表结构、约束、聚合等能力</strong>。后续可以根据业务需要，在这套 KV 服务之上扩展能力，例如按前缀批量筛选、条件扫描、多字段索引、关联查询等，这些能力是标准 Redis 很难低成本实现的。整个服务底座掌握在自己手里，不需要受限于 Redis 本身的功能边界，按需改造，自由度更高。</p>
+<p><strong>第三，自主扩展专属命令，实现贴合自身场景的能力，规避复杂依赖。</strong>比如实现的 <code>LOCK</code>、<code>UNLOCK</code> 分布式锁命令。我们不依赖 Redis 的 Lua 脚本保证锁的原子性，而是直接复用已有命令语义：加锁等价于 <code>SET key value NX PX milliseconds</code>，利用 <code>NX</code> 保证只有锁不存在时才创建成功，<code>PX</code> 设置自动过期时间，防止锁长时间无法释放造成死锁；解锁逻辑简化为删除对应的锁 key。整套逻辑封装成 <code>LOCK</code>、<code>UNLOCK</code> 自定义命令，语义清晰、流程简短，不再需要引入 Lua 脚本沙箱、脚本缓存、脚本原子性校验这一套复杂机制。除了自身命令扩展，后续也可以提供HTTP访问接口用于查询键值，从而让接口更加具有“普适性”。</p>
+<p>&nbsp;</p>
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0.010416666666666666" data-date-updated="2026-12-18 11:19">2026-12-18 11:03</span>&nbsp;
+<a href="https://www.cnblogs.com/softlee">一只会铲史的猫</a>&nbsp;
+阅读(<span id="post_view_count">237</span>)&nbsp;
+评论(<span id="post_comment_count">6</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24010971);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fsoftlee%2Fp%2F24010971&amp;targetId=24010971&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
