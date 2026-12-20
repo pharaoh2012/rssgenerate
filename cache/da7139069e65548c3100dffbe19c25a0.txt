@@ -1,0 +1,681 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/hugogoos/p/23980795" title="发布于 2026-12-20 09:46">
+    
+
+    <span role="heading" aria-level="2">MQTT 订阅体系 | Retained 保留消息机制</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                    <div id="cnblogs_post_description" style="display: none">
+        
+        保留消息每个主题只留最新一条，清除要零字节加 RETAIN=1，补发由 RH 控制；跨重启只看 storage_type，ram 全丢、disc 全在；内存 0.5 KB/条，磁盘 427 B 加 1.01 倍 Payload。
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>一条 PUBLISH 把 RETAIN 置 1 之后，Broker 上多了什么、什么时候交给谁、什么时候消失、代价记在谁头上。四个动作由四个互不替代的开关决定：发布侧 RETAIN 位（存不存）、Retain Handling（补不补发）、Retain As Published（转发时带不带位）、<code>retainer.backend.storage_type</code>（重启后还在不在）。设备在线判定、会话队列属于本系列相邻篇章，这里只在对照时提一句。</p>
+<h1 id="一三个现象与五条排查">一、三个现象与五条排查</h1>
+<p>先看三个能复现的问题，它们对应后文三套不同的机制。</p>
+<p><strong>新服务一上线就收到不存在的设备。</strong> 主题 <code>factory/line3/robot7/state</code> 每次状态变化发 QoS 1 + RETAIN=1。设备三个月后报废，没人发清除消息；半年后新服务订阅，SUBACK 一到就收到「运行中、转速 1200、温度 47℃」。</p>
+<p><strong>发了空消息，快照还在。</strong> 运维发了一条空 Payload 就以为清干净了，新订阅者仍收到旧值——那条空消息 RETAIN=0，只是一次普通投递，保留记录没被碰。</p>
+<p><strong>重启之后一片空白。</strong> 滚动重启 EMQX，状态页全变「未知」。我们当时也以为 QoS 1 就等于持久存储，直到看到默认后端是 <code>ram</code>；改成 <code>disc</code> 后，QoS 0 与 QoS 1 的快照都能回来。</p>
+<h2 id="遇到问题先按这五条查">遇到问题先按这五条查</h2>
+<ol>
+<li>新订阅者收到旧值 → 先查该主题有没有保留消息，不要先怀疑发布端。</li>
+<li>清完还在 → 查清除报文的 RETAIN 是否为 1，抓包确认 PUBLISH 剩余长度是否为 0。空字符串编码后同样是 0 字节，换写法解决不了。</li>
+<li>重启后全没了 → 查 <code>storage_type</code> 是不是默认的 <code>ram</code>。</li>
+<li>订阅成功但没收到快照 → 查 RH 是否为 2、是否用了共享订阅、该主题是否本来没有保留消息、订阅是否被 ACL 拒绝。</li>
+<li>收到时 RETAIN=0 但发布时设了 1 → 查 RAP 是否为默认的 0。</li>
+</ol>
+<h1 id="二机制全景">二、机制全景</h1>
+<p>一条 retained 只有两个关键时刻：写入和补发。其余时间它只是表里的一行。</p>
+<h2 id="21-它是什么">2.1 它是什么</h2>
+<p>保留消息是 Broker 为<strong>每个主题名</strong>额外留存的<strong>最新一条</strong>报文副本。发布侧 RETAIN=1 写入或覆盖；新订阅者的主题过滤器命中该主题时，Broker 立刻补发这份副本并把 RETAIN 置 1。它和普通消息一样只投递一次：不排队、不重试、不进会话队列。</p>
+<h2 id="22-生命周期图从置位到重启之后">2.2 生命周期图：从置位到重启之后</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261215162037672-1621125875.png" alt="" loading="lazy"></p>
+<p>图里只有两个时间点决定行为：<strong>写入发生在带 RETAIN=1 的 PUBLISH 到达时，补发发生在新订阅建立时</strong>。发布者是否在线、设备是否还活着，都不参与这两个决策。最容易误判的是最后一个分支：<strong>跨重启的存亡由 <code>storage_type</code> 决定，不由 QoS 决定</strong>。</p>
+<h2 id="23-四个开关的职责边界">2.3 四个开关的职责边界</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261215162040392-706576476.png" alt="" loading="lazy"></p>
+<p>前三行是 MQTT 5.0 的协议默认值，最后一行是 Broker 的配置默认值，两类不要混着引用：协议默认值由客户端选项决定，存储默认值只由 Broker 配置决定。</p>
+<h2 id="24-每一步由谁执行会在哪一层被拦下">2.4 每一步由谁执行、会在哪一层被拦下</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261215162043805-1452149055.png" alt="" loading="lazy"></p>
+<p>权限分两个方向，不能互换：<strong>发布 ACL 决定能不能写入或清除，订阅 ACL 决定能不能收到补发</strong>。发布成功但订阅收不到，先查订阅 ACL 与过滤器，不要先查 retainer。这些读写全在 Broker 侧，客户端重连、心跳、订阅保持都不会改变保留记录的条数。</p>
+<h1 id="三规则选项与客户端写法">三、规则、选项与客户端写法</h1>
+<p>协议位、配置项、客户端 API 三列并排放在 3.6，对不上的地方一眼能看出来。后面给的示例是完整程序，不是片段。</p>
+<h2 id="31-retain-位一个比特两个方向">3.1 RETAIN 位：一个比特，两个方向</h2>
+<p>RETAIN 是 PUBLISH 固定报头第 1 字节的 bit 0，方向不同含义不同。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261215162047051-990872827.png" alt="" loading="lazy"></p>
+<p>由此得到三条性质：</p>
+<ol>
+<li><strong>每个主题名只留最新一条</strong>，不是每订阅者一条、每 QoS 一条；第二条会整体覆盖第一条，旧值没有历史可查。</li>
+<li><strong>按精确主题名存、按过滤器命中</strong>：存 <code>v1/acme/heatpump/a1/up/status</code>，订阅 <code>+/up/status</code> 或 <code>#</code> 都能命中。QoS 只影响本次投递的握手强度，QoS 0 的照样能存能补发，补发按 min(发布 QoS, 订阅请求 QoS) 投递——别拿 QoS 当留存开关。</li>
+<li><strong>保留消息不进会话队列</strong>：全新会话重连照样补发；会话队列里的离线消息则可能已过期。</li>
+</ol>
+<h2 id="32-三种清除写法与结果对照">3.2 三种「清除」写法与结果对照</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261215162050385-1696731779.png" alt="" loading="lazy"></p>
+<p>第一行来自规范：OASIS MQTT v3.1.1 §3.3.1.3 与 v5.0 §3.3.1.3 都把零字节 Payload 视为普通发布，同时要求服务端删除该主题的保留消息。所以清除消息并非「不会投递」，在线订阅者会收到这条空报文。记住三件事：空 Payload 必须与 RETAIN=1 同时出现才算清除；清除本身是一次发布，走 ACL、受配额限制、可被 QoS 1 确认，没发布权限的账号「跑完没报错」其实什么都没清；已经被老订阅者拿到的旧值不会因为清除而消失，清除之后要让相关客户端重订一次。</p>
+<h2 id="33-retain-handling-与-retain-as-published">3.3 Retain Handling 与 Retain As Published</h2>
+<p>RH 编码在 SUBSCRIBE 选项 bits 4–5，RAP 编码在 bit 3，两者都仅 MQTT 5.0 有。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261215162053600-2006732338.png" alt="" loading="lazy"></p>
+<p>两个前提：<strong>RH=1 依赖会话被保留</strong>，用 Clean Start（3.1.1 的 Clean Session）每次重建会话时，订阅在 Broker 侧从不存在，RH=1 与 RH=0 一样每次都补发；<strong>共享订阅永远不补发</strong>，<code>$share/{组}/{过滤器}</code> 的新成员不会自动拿到快照，与 RH 取值无关。</p>
+<p>版本差异常被写错：<strong>3.1.1 的服务端向已有订阅转发实时消息时按规范置 0，只有新订阅触发的补发才置 1</strong>（v3.1.1 §3.3.1.3）。所以「3.1.1 会原样透传 RETAIN」不成立——透传是 RAP=1 才有的行为，而 RAP 是 5.0 才引入的订阅侧选项。反过来，「RETAIN=1 一定是快照」在 3.1.1 成立，在 5.0 上只要有人把 RAP 设成 1 就会被实时消息打穿；升级本身不带来这个现象，默认 RAP=0 与 3.1.1 的置 0 行为一致。</p>
+<h2 id="34-字段速查">3.4 字段速查</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261215162057214-201959813.png" alt="" loading="lazy"></p>
+<blockquote>
+<p>标「待验证」的默认值，以及 <code>retainer.max_payload_size</code>、<code>retainer.backend.index_specs</code> 的出厂取值，都要按本机 <code>&lt;EMQX_HOME&gt;/etc/emqx.conf</code> 与 EMQX 5.0.26 官方文档核对后再用。</p>
+</blockquote>
+<h2 id="35-rap--retain-handling-的-23-矩阵">3.5 RAP × Retain Handling 的 2×3 矩阵</h2>
+<p>前提：Broker 上已有该主题的保留记录，客户端发起一次全新订阅，过滤器命中该主题。六格均在 EMQX 5.0.26 + MQTTnet 5.2.0.1603 上验过。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261215162100486-254145644.png" alt="" loading="lazy"></p>
+<p>这张表最该记住的是两件事，其余可以现查：补发那条的 RETAIN 恒为 1，RAP 取 0 还是 1 都一样；RH 管收不收，RAP 管之后实时消息带不带位，想挡补发只能调 RH。顺带一个副作用——RAP=1 时实时消息也可能带 RETAIN=1，「RETAIN=1 就是快照」这个判断当场失效，得再加时间戳或到达时机。</p>
+<h2 id="36-规范条文与客户端写法">3.6 规范条文与客户端写法</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261215162103713-17601784.png" alt="" loading="lazy"></p>
+<blockquote>
+<p>订阅选项 bits 0–1 是请求 QoS；Maximum QoS 是 CONNACK 属性与 Broker 能力，不在订阅选项里，两者不要混用。</p>
+</blockquote>
+<p>下面这段覆盖「写快照、订阅、等补发、判授权、清除」五步，依赖 <code>MQTTnet</code> 5.2.0.1603、目标框架 <code>net10.0</code>。</p>
+<pre><code class="language-csharp">using System;
+using System.Text;
+using System.Threading.Tasks;
+using MQTTnet;
+using MQTTnet.Formatter;
+using MQTTnet.Protocol;
+
+class RetainedDemo
+{
+    static async Task Main()
+    {
+        // 5.x 只剩 MqttClientFactory，抄 4.x 的 MqttFactory 会直接编译不过
+        var factory = new MqttClientFactory();
+        var client = factory.CreateMqttClient();
+
+        // 显式写 5.0：5.x 默认就是 5.0，写出来便于核对连接参数
+        var options = new MqttClientOptionsBuilder()
+            .WithTcpServer("127.0.0.1", 1883)
+            .WithProtocolVersion(MqttProtocolVersion.V500)
+            .Build();
+
+        // 补发是异步的，不等就可能先清后收，现象不稳定
+        var snapshotReceived = new TaskCompletionSource&lt;bool&gt;(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // 补发与实时消息共用这个回调，靠 RETAIN 位与到达时机区分
+        client.ApplicationMessageReceivedAsync += e =&gt;
+        {
+            // 5.x 的 Payload 是序列类型，取内容前要先确认类型
+            Console.WriteLine($"topic={e.ApplicationMessage.Topic} retain={e.ApplicationMessage.Retain}");
+
+            // 补发那条的 RETAIN 一定为 1，用它标记快照已到手
+            if (e.ApplicationMessage.Retain)
+            {
+                snapshotReceived.TrySetResult(true);
+            }
+
+            return Task.CompletedTask;
+        };
+
+        // 连接失败会在这里抛异常，后面的 try 不会进入
+        await client.ConnectAsync(options);
+
+        try
+        {
+            // 置 RETAIN=1 并指定 QoS 1：Broker 会把这条存成该主题最新快照
+            var snapshot = new MqttApplicationMessageBuilder()
+                .WithTopic("dev/1001/state")
+                .WithPayload(Encoding.UTF8.GetBytes("{\"online\":true,\"ts\":1764067200}"))
+                .WithRetainFlag(true)
+                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+                .Build();
+
+            // 这一步没成功，后面订阅什么也收不到
+            await client.PublishAsync(snapshot);
+
+            // 先构造过滤器再交给订阅选项构造器，避免依赖 lambda 重载
+            var filter = new MqttTopicFilterBuilder()
+                .WithTopic("dev/+/state")
+                .WithAtLeastOnceQoS()
+                // RH=0：订阅建立即补发，对应 5.0 默认行为
+                .WithRetainHandling(MqttRetainHandling.SendAtSubscribe)
+                .Build();
+
+            // SubscribeAsync 只接受 MqttClientSubscribeOptions
+            var subOptions = new MqttClientSubscribeOptionsBuilder()
+                .WithTopicFilter(filter)
+                .Build();
+
+            var subResult = await client.SubscribeAsync(subOptions);
+
+            foreach (var item in subResult.Items)
+            {
+                // 授权结果在 ResultCode 上，不是 ReasonCode；非成功时不会补发
+                Console.WriteLine($"filter={item.TopicFilter.Topic} result={item.ResultCode}");
+            }
+
+            // 最多等 3 秒；等不到说明快照没写进去或被 RH 挡掉，清除仍可继续
+            await Task.WhenAny(snapshotReceived.Task, Task.Delay(TimeSpan.FromSeconds(3)));
+
+            // 零字节 + RETAIN=1 才是清除；RETAIN=0 的空消息不会删记录
+            var clear = new MqttApplicationMessageBuilder()
+                .WithTopic("dev/1001/state")
+                .WithPayload(Array.Empty&lt;byte&gt;())
+                .WithRetainFlag(true)
+                .Build();
+
+            await client.PublishAsync(clear);
+        }
+        finally
+        {
+            // 先断开再释放，顺序反了在重连场景会偶发 ObjectDisposedException
+            await client.DisconnectAsync();
+
+            if (client is IDisposable disposable)
+            {
+                disposable.Dispose();
+            }
+        }
+    }
+}
+</code></pre>
+<blockquote>
+<p>5.x 里工厂类是 <code>MqttClientFactory</code>，没有 <code>MqttFactory</code>；客户端类型在 <code>MQTTnet</code> 根命名空间，没有 <code>MQTTnet.Client</code>；<code>MqttProtocolVersion</code> 在 <code>MQTTnet.Formatter</code>；订阅结果用 <code>ResultCode</code> 不是 <code>ReasonCode</code>。若你用的包版本在 <code>MqttTopicFilterBuilder</code> 或 <code>WithTopicFilter</code> 签名上有差异，以包内声明为准（待验证）。</p>
+</blockquote>
+<h1 id="四一条记录占多少内存磁盘与重启">四、一条记录占多少：内存、磁盘与重启</h1>
+<p>先算两笔账：一条 retained 在内存里占多少、写到磁盘占多少。两个数不能互相推。</p>
+<h2 id="41-单条记录里有什么">4.1 单条记录里有什么</h2>
+<ul>
+<li><strong>主题名字符串</strong>：键，主题层级越深、段名越长越占地方。</li>
+<li><strong>Payload</strong>：原样保存的字节。</li>
+<li><strong>元数据</strong>：QoS、写入时间戳、内部索引项、容器与字节对齐开销。</li>
+</ul>
+<p>EMQX 用内置数据库存这张「主题名 → 报文副本」映射（底层 Mnesia 表），<code>retainer.backend.index_specs</code> 可配索引组合（出厂值常见为 <code>[[1,2,3],[1,3],[2,3],[3]]</code>，待验证），用于加速带通配符的订阅匹配，索引本身也占内存。索引只对分层过滤器有收益；<code>#</code> 命中全集、首层通配没有可用索引前缀，订阅它仍会扫过全部记录（机制推断，未做单因素实测）。运维上把「禁止业务订阅全局 <code>#</code>」当规则执行，比纠结索引能省多少更有效。</p>
+<h2 id="42-内存这本账">4.2 内存这本账</h2>
+<p>本机 EMQX 5.0.26、ram 后端，灌 1 万条 100 B 的 retained，进程常驻内存从 217 MB 涨到 222 MB，摊下来约 0.5 KB/条，写入 0.25 ms/条。</p>
+<p>100 B 的 Payload 只占约 0.1 KB，剩下约 0.4 KB 是主题名、索引与容器开销。这个 0.4 KB 由实测值反推得到，不是单独测量结果。估算式：</p>
+<pre><code class="language-text">内存增量(MB) ≈ 条数 × (0.4 KB 固定开销估算 + Payload 字节 / 1024) / 1024
+</code></pre>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261215162110167-1305889021.png" alt="" loading="lazy"></p>
+<p>外推成立的前提是主题名长度与 Payload 分布接近样本。把设备属性塞进主题层级、单条 Payload 上到几 KB，真实占用会明显高于表里的数。主题名里的随机后缀或时间戳会让「每主题一条」变成「每次上报一条」，这是条数失控最常见的原因。</p>
+<h2 id="43-磁盘这本账">4.3 磁盘这本账</h2>
+<p><code>storage_type = disc</code> 之后记录写入磁盘，占用与内存完全不是一回事。EMQX 5.0.26 实测：</p>
+<pre><code class="language-text">磁盘占用(字节/条) ≈ 427 B 固定开销 + 1.01 × Payload 字节
+</code></pre>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261215162113430-2024804597.png" alt="" loading="lazy"></p>
+<p><strong>禁止拿内存的 0.5 KB/条去推磁盘。</strong> 64 B 的 Payload 在磁盘上要占 491.6 B，量级看着接近内存，但成因完全不同，两把尺子的固定开销不同，必须各算各的。10 万条 64 B 按公式外推约 <strong>47 MB</strong>，10 万条 1 KB 约 <strong>140 MB</strong>；这两个数只用于容量预估，不能当实测值写进验收报告。</p>
+<h2 id="44-上限触顶与两层过期">4.4 上限、触顶与两层过期</h2>
+<p>单条成本不随规模非线性突变，真正的风险是<strong>总量</strong>。三条线可以直接落到配置里：</p>
+<ol>
+<li><strong>内存占用</strong>：<code>条数 × 单条内存开销</code> 控制在 Broker 可用内存的 30% 以内，超过就清理或把状态移出 Broker。</li>
+<li><strong>条数上限</strong>：<code>max_retained_messages</code> 必须设非零值，按「状态主题总数 × 1.5 倍冗余」估，预期值先从主题清单统计。默认 0 表示不限，等于把内存分配权交给发布方。</li>
+<li><strong>存留时间</strong>：<code>msg_expiry_interval</code> 默认 0（永不过期），需要自动减量时设有限值，7 天（604800 秒）是常见起点，仪表盘类可缩到 1 天。</li>
+</ol>
+<p><strong>设了上限还要知道触顶发生什么。</strong> 一种实现拒掉新写入、保留旧记录；另一种淘汰最旧记录给新写入腾位置。5.0.26 属于哪一种待验证，验证方法是写满后再发一条新主题，看新主题是否出现在 <code>retainer topics</code>、旧主题是否消失。两种行为风险不同：拒写时条数停在上限，发布端（QoS 1/2）能收到非成功原因码，风险是「新设备状态永远写不进来」；淘汰时条数恒等于上限，新主题进、老主题被挤掉，风险是「某批设备状态被静默替换」。</p>
+<p><strong>过期有两层。</strong> Broker 的 <code>retainer.msg_expiry_interval</code> 在写入时打时间戳、到期清理；MQTT 5.0 还有 PUBLISH 属性 Message Expiry Interval（§3.3.2.3.3），由发布方表达单条意愿，保留消息是否按该属性删除取决于 Broker 实现（5.0.26 待验证）。两者不冲突：Broker 配置决定存量寿命上限，客户端属性表达单条意愿；都不设就是永久保留。<strong>先撞顶的是存储，不是补发延迟</strong>——默认无上限、无过期、无自动清理，三个默认值叠加的结果就是只增不减。</p>
+<h2 id="45-跨节点切换顺序与强一致">4.5 跨节点、切换顺序与强一致</h2>
+<p>保留存储默认跟节点走，EMQX 内置数据库是节点本地的。客户端重连到另一节点能否拿到同一份快照，取决于部署方式与是否配置复制。验证：两个节点各执行 <code>emqx ctl retainer topics</code>，对比同一主题是否两边都有；再用两个客户端分别连不同节点订阅同一过滤器，看补发是否一致。集群复制行为要按实际部署验证，不能凭单机结论外推。</p>
+<p>切换后端按「先备份、后切换、再回填」。改 <code>storage_type</code> 要重启，重启后 Broker 从新后端加载，旧的内存表不会被迁移（机制推断）。步骤：<code>retainer topics</code> 导出清单留档 → 改 <code>emqx.conf</code> 重启 → 按清单逐条重发 RETAIN=1 → <code>retainer info</code> 核对条数。反过来先重发再重启，重发的记录随内存一起消失，等于白做，还容易被误认为已备份。回填可复用第七节的脚本，把「清除」换成「发布」，先加 <code>--dry-run</code> 核对清单。</p>
+<p>retained 保证不了「最新」。集群切节点、多节点同时写的时候，读到的可能是上一个值；要求强一致的数据直接读数据库或设备影子，不要放在 retained 上。判定标准很直接：读到旧值要赔钱、要停机、要发错货，就不该只靠它；只是展示晚一点、刷新一下就好，它够用。</p>
+<p><strong>升级与桥接。</strong> 从 EMQX 4.x 升到 5.x 时 retainer 的存储配置项经过迁移，升级后必须重新确认 <code>storage_type</code> 与上限项，否则升级前能跨重启的快照可能变成内存态；升级后按上面的第 1 步与第 4 步各做一次，能同时发现配置丢失与数据丢失。桥接转发的是消息，是否在对端生成保留记录取决于桥接有没有保留、改写 RETAIN 位：保留该位时对端按自己的 retainer 配置存一条，改写或丢弃时对端不生成快照。跨集群同步状态不要依赖桥接，最稳的做法是应用层重发 RETAIN=1，再用对端 <code>retainer topics</code> 核对。</p>
+<h2 id="46-观测与验证">4.6 观测与验证</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261215162117480-1147410003.png" alt="" loading="lazy"></p>
+<pre><code class="language-bash"># 进入 EMQX 安装目录的 bin；Windows 用 emqx.cmd，Linux/macOS 用 emqx
+cd "D:/Software/Portable/1500-MQTT/emqx-5.0.26-windows-amd64/bin"
+
+# 当前条数：输出里有一行 retained 统计，字段名随版本略有差异（待验证）
+./emqx.cmd ctl retainer info
+
+# 全部保留主题，每行一个，用于和业务清单对账
+./emqx.cmd ctl retainer topics
+
+# 清除单个精确主题；主题名不能含 + 或 #，带通配符会被拒绝
+./emqx.cmd ctl retainer clean "v1/acme/heatpump/a1/up/status"
+</code></pre>
+<p>预期输出：<code>info</code> 打印当前保留消息数量；<code>topics</code> 每行一个主题名，无保留消息时为空；<code>clean</code> 成功无额外输出，失败在控制台报错。帮助用 <code>./emqx.cmd ctl</code> 查看，子命令参数以本机版本为准。</p>
+<p>「快照还在 / 已消失」的结论要同时有客户端回执和 Broker 侧计数。验证写入：发布回 RETAIN=1 后另起客户端订阅，打印 <code>Topic</code>、<code>Retain</code>、Payload，收到 <code>Retain=True</code> 且内容一致即成立（Python 里字段是小写 <code>msg.retain</code>）。验证清除：发零字节 + RETAIN=1 后再起新客户端，10 秒内不应收到补发；仍收到就先抓包确认剩余长度为 0 且 RETAIN=1，再查是否在清除前已有客户端订阅过。验证跨重启：重启前后对比 <code>retainer info</code>，<code>ram</code> 归零属设计行为，<code>disc</code> 条数不变才算通过。</p>
+<h1 id="五业务决策什么时候该用-retained">五、业务决策：什么时候该用 retained</h1>
+<p>机制清楚了，接下来是选型：四问过一遍，再对场景表。</p>
+<h2 id="51-准入四问">5.1 准入四问</h2>
+<ol>
+<li><strong>状态还是事件。</strong> 当前在线、当前配置、当前档位适合；告警、指令、审计不适合——补发一次，消费方会当成新事件再处理一遍，告警系统里这类重复最容易传到值班手机上。</li>
+<li><strong>更新频率与 Payload 多大。</strong> 分钟级以上、单条几 KB 以内合适；秒级连续量、单条几十 KB 不适合，每次覆盖都是全量写加全量补发。</li>
+<li><strong>生命周期由谁清。</strong> 有下线流程、巡检、责任人的可以用；没人清的，三个月后一定长出旧数据。</li>
+<li><strong>重启后必须还在吗、一致性多高。</strong> 必须还在就上 <code>disc</code> 并核磁盘预算；要求强一致就读数据库，不要用 retained。</li>
+</ol>
+<h2 id="52-场景决策表">5.2 场景决策表</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261215162123750-437539634.png" alt="" loading="lazy"></p>
+<h2 id="53-与相邻机制的分工">5.3 与相邻机制的分工</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261215162126915-29558278.png" alt="" loading="lazy"></p>
+<p>分工可以这么记：保留消息管「新订阅者要最新值」，会话队列管「离线期间别丢消息」，影子管「要查询、要管理多字段」，数据库管「要历史和事务」。</p>
+<h2 id="54-规模账">5.4 规模账</h2>
+<ul>
+<li>10 万设备 × 3 个状态子主题 = 30 万条，按 0.5 KB/条约 <strong>150 MB 常驻内存</strong>（外推）。「3」只是示例系数，按各产品主题清单统计后替换。</li>
+<li>100 万设备同样 3 个子主题 = 300 万条，约 <strong>1.5 GB</strong>（外推），且不随订阅断开释放。</li>
+<li>同样 30 万条走 <code>disc</code>、Payload 64 B，磁盘约 <strong>147 MB</strong>（按 427 B + 1.01 × 64 B 外推）。</li>
+</ul>
+<p>把这三行贴进容量表；谁再说 retained 很轻，让他按自己产品的主题数重算一遍。口诀还是那句：<strong>状态用 RETAIN，事件用 QoS；在线看遗嘱，历史看影子。</strong></p>
+<h1 id="六五个落地场景">六、五个落地场景</h1>
+<p>下面五个场景，都是前面规则的具体用法；三段 C# 代码是完整程序，脚本按注释里的命令行跑。</p>
+<h2 id="61-设备上线即拿快照">6.1 设备上线即拿快照</h2>
+<p>App 打开详情页要立刻显示状态。做法：<code>v1/{tenant}/{product}/{deviceId}/up/status</code> 用 RETAIN=1 + QoS 1 发布，Payload 带 <code>online</code>、<code>ts</code>、<code>fw</code>、<code>reason</code>；订阅端 RH=0，收到 <code>Retain=True</code> 视为存量快照，之后 RETAIN=0 的才是实时更新。</p>
+<pre><code class="language-csharp">using System;
+using System.Text.Json;
+using System.Threading.Tasks;
+using MQTTnet;
+using MQTTnet.Formatter;
+using MQTTnet.Protocol;
+
+class SnapshotPublisher
+{
+    static async Task Main()
+    {
+        // 5.x 的工厂类；生产环境换成内网地址并补认证与 TLS
+        var factory = new MqttClientFactory();
+        var client = factory.CreateMqttClient();
+
+        var options = new MqttClientOptionsBuilder()
+            .WithTcpServer("127.0.0.1", 1883)
+            .WithProtocolVersion(MqttProtocolVersion.V500)
+            .Build();
+
+        await client.ConnectAsync(options);
+
+        try
+        {
+            // 设备号必须全局唯一，产品迭代时不能复用
+            string tenant = "acme";
+            string product = "heatpump";
+            string deviceId = "a1";
+
+            // 状态每变化一次覆盖一次快照；Payload 必须带时间戳供订阅端判新旧
+            var stateMsg = new MqttApplicationMessageBuilder()
+                .WithTopic($"v1/{tenant}/{product}/{deviceId}/up/status")
+                .WithPayload(JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    online = true,
+                    ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                    fw = "1.0.0"
+                }))
+                .WithRetainFlag(true)
+                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+                .Build();
+
+            await client.PublishAsync(stateMsg);
+
+            // PublishAsync 只代表报文已交给客户端，PUBACK 不在返回值里；
+            // 断开前留一个确认窗口，避免快照还没写进去就断链
+            await Task.Delay(200);
+        }
+        finally
+        {
+            // 收尾同 3.6：先断开再释放
+            await client.DisconnectAsync();
+
+            if (client is IDisposable disposable)
+            {
+                disposable.Dispose();
+            }
+        }
+    }
+}
+</code></pre>
+<p>200 毫秒是保守的确认窗口，内网设备侧可缩短，跨公网建议等到业务侧读到一次补发再断开。几个边界得写清楚：</p>
+<ul>
+<li><strong>离线期间的变化没被发布。</strong> 快照只代表最后一次发布的值，要判断「此刻在线」得靠遗嘱加心跳。</li>
+<li><strong>只给状态主题置 1。</strong> <code>up/telemetry</code>、<code>up/event</code>、<code>down/cmd</code> 一律不置，否则条数随上报频率上涨。</li>
+<li><strong>Payload 必须有时间戳。</strong> 订阅端按业务容忍度判新旧，比如超 24 小时视为过期并告警，而不是当现势数据用。</li>
+<li><strong>不要用 retained 承载待执行命令。</strong> 命令被补发会让下一个订阅者重复执行。</li>
+</ul>
+<h2 id="62-幽灵数据故障复盘">6.2 「幽灵数据」故障复盘</h2>
+<p><strong>现象</strong>：新上线的对账服务启动后，把三台一年半前已报废的热泵判为「在线且温度正常」，并据此生成工单。</p>
+<p><strong>环境前提</strong>：该环境在设备报废前已把 <code>storage_type</code> 切成 <code>disc</code>，中间经历过一次集群扩容重启。若仍是默认 <code>ram</code>，那次重启会清空所有快照，这个故障不会发生——出问题的往往是「配置过、扛过重启」的那一套。</p>
+<p><strong>时间线</strong>：两年前，运维脚本读取设备清单，按清单展开成精确主题逐条发布 RETAIN=1 快照，给老看板铺初始画面（通配符只出现在看板侧订阅过滤器，不会写进 PUBLISH 的 Topic Name）→ 一年半前设备陆续报废，下线流程只从设备管理平台删记录，没发零字节 + RETAIN=1 → 一年前集群扩容滚动重启，<code>disc</code> 后端让旧快照全部留下 → 两个月前新对账服务订阅，RH 默认 0，立刻收到三条 RETAIN=1 的旧快照，<code>ts</code> 停在一年半前 → 服务只判断 <code>online == true</code>，没校验 <code>ts</code>，生成错误工单。</p>
+<p><strong>根因</strong>：保留消息的生命周期与设备、业务记录的生命周期完全解耦。「删设备」不是协议动作，只要没人发零字节 + RETAIN=1，记录就一直留着：<code>ram</code> 后端等下次重启才消失，<code>disc</code> 后端跨重启存活。根因是生命周期无人管，不是过滤器匹配算错。</p>
+<p><strong>处理与防复发</strong>：<code>retainer topics</code> 导出清单留证，再对每个精确主题发零字节 + RETAIN=1（不要用带通配符的主题名发布，那是协议错误）；订阅侧加硬规则，RETAIN=1 的消息必须校验 <code>ts</code> 新鲜度，过期丢弃并告警；下线流程改成四步且顺序不能反——停发布 → 发清除 → 撤 ACL → 删设备记录；上线条数监控，按租户或产品看增量；产品迭代不复用主题名，设备 ID 全局唯一。</p>
+<p><strong>验证判据</strong>：清理前后各查一次条数；再起新客户端订阅，确认不再收到旧主题补发；业务侧观察新服务是否还把退役设备标在线。</p>
+<h2 id="63-重连频繁的终端如何避免重复补发">6.3 重连频繁的终端如何避免重复补发</h2>
+<p>车载终端网络抖动频繁重连，每次重订都把状态日志刷一遍。做法是订阅改 RH=1，并让会话真正保留。下面这段可独立编译，客户端由调用方传入。</p>
+<pre><code class="language-csharp">using System;
+using System.Threading.Tasks;
+using MQTTnet;
+using MQTTnet.Protocol;
+
+static class VehicleSubscriber
+{
+    // vehicleClient 必须已连接且会话被保留；会话不保留时 RH=1 等同 RH=0
+    public static async Task SubscribeAsync(IMqttClient vehicleClient)
+    {
+        // 先构造过滤器，再交给订阅选项构造器
+        var filter = new MqttTopicFilterBuilder()
+            .WithTopic("vehicle/+/state")
+            .WithAtLeastOnceQoS()
+            // RH=1：只有该订阅不存在时才补发，同一会话内重复订阅不再刷快照
+            .WithRetainHandling(MqttRetainHandling.SendAtSubscribeIfNew)
+            .Build();
+
+        var subOptions = new MqttClientSubscribeOptionsBuilder()
+            .WithTopicFilter(filter)
+            .Build();
+
+        var result = await vehicleClient.SubscribeAsync(subOptions);
+
+        foreach (var item in result.Items)
+        {
+            // 授权失败时不会补发，先看 ResultCode 再怀疑 RH
+            Console.WriteLine($"filter={item.TopicFilter.Topic} result={item.ResultCode}");
+        }
+    }
+}
+</code></pre>
+<p>只设 RH=1 不够。会话每次重建时订阅在 Broker 侧从不存在，RH=1 与 RH=0 没有区别；要让会话保留，必须在连接选项里显式设置会话过期时间，MQTTnet 5.x 的具体方法名与参数类型以包内 API 为准（待验证）。会话保留不住时只能在应用层去重，或接受每次重连收一遍快照。</p>
+<h2 id="64-把常驻内存压下来">6.4 把常驻内存压下来</h2>
+<p>条数涨到几十万、内存持续告警时，先把存储换到磁盘并设上限与过期：</p>
+<pre><code class="language-bash"># emqx.conf
+# 保留记录写入磁盘，跨重启保留；切换需要重启
+retainer.backend.storage_type = disc
+
+# 条数上限，0 表示不限；生产必须设非零值
+retainer.max_retained_messages = 1000000
+
+# 单条存留时间，单位秒；604800 为 7 天
+retainer.msg_expiry_interval = 604800
+</code></pre>
+<p>改完重启生效，顺序按 4.5：先导出清单留档，再改配置重启，重启后逐条重发 RETAIN=1，最后用 <code>retainer info</code> 核对。<strong>切换后端不会自动迁移存量记录</strong>，要在变更单里写明。</p>
+<p>切到 <code>disc</code> 后内存会下降但不会归零：索引与缓存仍常驻内存，写入路径也有缓冲。验收按进程 RSS 对比切换前后，而不是只看条数；下降幅度低于预期说明省下的主要是 Payload，主题名与索引仍占大块，需要继续减条数，或把状态迁到「影子 + 查询接口」，Broker 只留少量真正需要「订阅即推送」的轻量状态。磁盘 IO 若成为瓶颈（写入放大、启动加载变慢），同样说明该迁移到影子了。</p>
+<h2 id="65-遗嘱把离线状态写进快照">6.5 遗嘱把离线状态写进快照</h2>
+<p>设备正常上报时用 RETAIN=1 覆盖在线状态；掉线时 Broker 代发遗嘱，遗嘱也可以带 RETAIN=1，新订阅者不必等心跳超时就能看到「离线」。Payload 里用 <code>reason</code> 标明这是遗嘱写的：</p>
+<pre><code class="language-json">{"online":false,"ts":1764067200,"reason":"will"}
+</code></pre>
+<p>有两个陷阱。遗嘱也会留下保留记录：设备恢复上线会被新快照覆盖，但退役时不会自动消失，仍要按下线流程显式清除。遗嘱与会话过期还会叠加：设备长期不上线，状态一直停在「离线」，看起来像「刚刚掉线」，订阅端必须用 <code>ts</code> 把「离线」和「未知」分开。</p>
+<h1 id="七批量清存量统计清理预算">七、批量清存量：统计、清理、预算</h1>
+<p>清存量最怕两件事：漏采，和把在用的配置快照一起清掉。下面的顺序就是为这两件事排的。</p>
+<p>导出清单 → 与 <code>retainer info</code> 条数对账，确认没漏采 → 划白名单，标出业务必需的配置快照 → 干跑确认待清清单 → 限速执行 → 复核条数与业务状态。脚本默认只连实验环境，生产要补账号、TLS 与专用权限。</p>
+<h2 id="71-统计导出保留主题清单">7.1 统计：导出保留主题清单</h2>
+<pre><code class="language-python"># pip install paho-mqtt；2.x 必须显式传 CallbackAPIVersion，1.x 没这个枚举，下面的 build_client 两种都兜住
+# 用法: python retained_scan.py --host localhost --filter 'v1/acme/#' --out retained.csv
+import argparse
+import csv
+import sys
+import threading
+import time
+
+import paho.mqtt.client as mqtt
+
+def build_client(client_id):
+    # paho-mqtt 2.x 要求显式指定回调 API 版本；VERSION1 保留旧回调签名
+    try:
+        return mqtt.Client(
+            mqtt.CallbackAPIVersion.VERSION1,
+            client_id=client_id,
+            clean_session=True,
+        )
+    except AttributeError:
+        # paho-mqtt 1.x 没有 CallbackAPIVersion
+        return mqtt.Client(client_id=client_id, clean_session=True)
+
+def main():
+    parser = argparse.ArgumentParser()
+
+    # --filter 默认 # 只用于实验环境，生产必须收窄
+    parser.add_argument("--host", default="localhost")
+    parser.add_argument("--port", type=int, default=1883)
+    parser.add_argument("--filter", dest="flt", default="#")
+    parser.add_argument("--out", default="retained.csv")
+
+    # 收集窗口，十万级存量要调大
+    parser.add_argument("--wait", type=float, default=8.0)
+
+    # 生产不建议在命令行传明文密码
+    parser.add_argument("--username")
+    parser.add_argument("--password")
+    parser.add_argument("--tls", action="store_true")
+    args = parser.parse_args()
+
+    rows = []
+
+    # CONNACK 到达后才订阅
+    connected = threading.Event()
+    rejected = {}
+
+    def on_connect(client, userdata, flags, rc):
+        if rc == 0:
+            connected.set()
+        else:
+            print(f"connect refused rc={rc}", file=sys.stderr)
+
+    def on_subscribe(client, userdata, mid, granted_qos):
+        # VERSION1 回调：granted_qos 是整数列表，大于等于 128 表示订阅被拒
+        for code in granted_qos:
+            if code &gt;= 128:
+                rejected["code"] = code
+
+    def on_message(client, userdata, msg):
+        # 补发消息同样走这里；retain 为 True 说明是保留消息
+        rows.append({
+            "topic": msg.topic,
+            "payload_len": len(msg.payload),
+            "qos": msg.qos,
+            "retain": msg.retain,
+        })
+
+    client = build_client(f"retained-scan-{int(time.time())}")
+
+    if args.username:
+        client.username_pw_set(args.username, args.password)
+    if args.tls:
+        # 使用系统 CA；自签证书用 client.tls_set(ca_certs="ca.pem")
+        client.tls_set()
+
+    client.on_connect = on_connect
+    client.on_subscribe = on_subscribe
+    client.on_message = on_message
+
+    client.connect(args.host, args.port, 60)
+
+    # loop_start 启动后台网络线程，回调都在该线程执行
+    client.loop_start()
+
+    try:
+        if not connected.wait(10):
+            raise RuntimeError("CONNACK timeout")
+
+        # 订阅 QoS 0 即可，补发与订阅请求 QoS 无关
+        client.subscribe(args.flt, qos=0)
+        time.sleep(args.wait)
+
+        if "code" in rejected:
+            # 订阅被拒时不能输出 0 条，否则会被误判成没有保留消息
+            raise RuntimeError(f"subscribe rejected, reason={rejected['code']}")
+    finally:
+        client.loop_stop()
+        client.disconnect()
+
+    with open(args.out, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=["topic", "payload_len", "qos", "retain"])
+        writer.writeheader()
+        writer.writerows(rows)
+
+    total = len(rows)
+    payload_bytes = sum(r["payload_len"] for r in rows)
+
+    # 按 4.2 的公式粗估，只排量级，不替代实测
+    est_mb = (payload_bytes / 1024 + total * 0.4) / 1024
+    print(f"count={total} payload={payload_bytes}B est_mem={est_mb:.2f}MB")
+    print("复核: 与 `emqx ctl retainer info` 的条数比对，不一致就加大 --wait 重采")
+
+if __name__ == "__main__":
+    main()
+</code></pre>
+<p>用独立 client_id 加干净会话订阅，拿到的就是 retained 的补发集合；十万级存量不要停在默认 8 秒；采完必须与 <code>retainer info</code> 条数比对。SUBACK 授权失败时脚本直接报错退出，不产出「0 条」清单。输出形如 <code>count=3 payload=213B est_mem=0.01MB</code>。</p>
+<h2 id="72-清理先干跑再限速">7.2 清理：先干跑，再限速</h2>
+<pre><code class="language-python"># 用法: python retained_clear.py --host localhost --in retained.csv --dry-run
+# 去掉 --dry-run 才真正清除；生产请显式传入账号与 TLS 参数
+import argparse
+import csv
+import sys
+import threading
+import time
+
+import paho.mqtt.client as mqtt
+
+def build_client(client_id):
+    # 同 7.1：兼容 paho-mqtt 1.x 与 2.x
+    try:
+        return mqtt.Client(
+            mqtt.CallbackAPIVersion.VERSION1,
+            client_id=client_id,
+            clean_session=True,
+        )
+    except AttributeError:
+        return mqtt.Client(client_id=client_id, clean_session=True)
+
+def main():
+    parser = argparse.ArgumentParser()
+
+    # --in 是 7.1 产出的 CSV；--dry-run 只打印不发布
+    parser.add_argument("--host", default="localhost")
+    parser.add_argument("--port", type=int, default=1883)
+    parser.add_argument("--in", dest="inp", required=True)
+    parser.add_argument("--dry-run", action="store_true")
+
+    # 每条之间的间隔，防止批量写入推高 Broker 负载
+    parser.add_argument("--sleep", type=float, default=0.05)
+
+    parser.add_argument("--username")
+    parser.add_argument("--password")
+    parser.add_argument("--tls", action="store_true")
+    args = parser.parse_args()
+
+    with open(args.inp, encoding="utf-8") as f:
+        topics = [row["topic"] for row in csv.DictReader(f)]
+
+    client = build_client(f"retained-clear-{int(time.time())}")
+
+    if args.username:
+        client.username_pw_set(args.username, args.password)
+    if args.tls:
+        client.tls_set()
+
+    connected = threading.Event()
+
+    def on_connect(client, userdata, flags, rc):
+        if rc == 0:
+            connected.set()
+        else:
+            print(f"connect refused rc={rc}", file=sys.stderr)
+
+    client.on_connect = on_connect
+    client.connect(args.host, args.port, 60)
+    client.loop_start()
+
+    cleared = 0
+    failed = []
+    skipped = 0
+
+    try:
+        if not connected.wait(10):
+            raise RuntimeError("CONNACK timeout")
+
+        for topic in topics:
+            # 发布侧主题名不能含 + 或 #，遇到就跳过并计数
+            if "+" in topic or "#" in topic:
+                print(f"skip wildcard topic: {topic}")
+                skipped += 1
+                continue
+
+            if args.dry_run:
+                print(f"[dry-run] would clear {topic}")
+                continue
+
+            # 零字节 Payload + RETAIN=1 才是清除
+            try:
+                info = client.publish(topic, payload=b"", qos=1, retain=True)
+                info.wait_for_publish(timeout=5)
+
+                if info.is_published():
+                    cleared += 1
+                else:
+                    failed.append(topic)
+            except RuntimeError as exc:
+                # 超时会抛异常；记录后继续，不能半途中断
+                failed.append(topic)
+                print(f"publish timeout: {topic} ({exc})")
+
+            time.sleep(args.sleep)
+    finally:
+        client.loop_stop()
+        client.disconnect()
+
+    print(f"dry_run={args.dry_run} cleared={cleared} failed={len(failed)} skipped={skipped}")
+    if failed:
+        print("失败主题（可重跑同一命令）:", ", ".join(failed[:20]))
+
+if __name__ == "__main__":
+    main()
+</code></pre>
+<p>清理时这几件事不能省：先 <code>--dry-run</code> 看清单，确认没有业务必需的配置快照再执行，清除不可撤销；<code>--sleep</code> 不能太小，瞬间批量写入会推高 Broker 负载；清除本质是发布，ACL 必须放行目标主题的发布权限，否则脚本「跑完没报错」但什么都没清，清理账号只授予目标主题发布权限，不要复用管理员；清理前后各跑一次统计，留存两份 CSV 作为变更凭据。</p>
+<h2 id="73-预算与治理清单">7.3 预算与治理清单</h2>
+<pre><code class="language-python"># 内存：按 4.2 的实测锚点外推，fixed_KB 是反推出来的固定开销
+def memory_MB(topic_count, avg_payload_B, fixed_KB=0.4):
+    per_msg_KB = fixed_KB + avg_payload_B / 1024
+    return topic_count * per_msg_KB / 1024
+
+# 磁盘：按 4.3 的实测公式外推，不能与内存混用
+def disk_MB(topic_count, avg_payload_B, fixed_B=427, factor=1.01):
+    return topic_count * (fixed_B + factor * avg_payload_B) / 1024 / 1024
+
+if __name__ == "__main__":
+    # 三个规模 × 三种 Payload，覆盖常见设备台账
+    for n in (100_000, 300_000, 1_000_000):
+        for p in (64, 100, 1024):
+            print(f"n={n:&gt;8} payload={p:&gt;5}B "
+                  f"mem≈{memory_MB(n, p):8.2f}MB disk≈{disk_MB(n, p):8.2f}MB")
+</code></pre>
+<p>两列不能互相替代：内存列用于 Broker 容量规划，磁盘列用于 <code>disc</code> 后端存储预留。</p>
+<p>设备下线的标准四步，顺序不能反：<strong>停发布 → 逐主题发零字节 + RETAIN=1 → 撤 ACL → 删设备记录</strong>。可以直接进平台规范的八条：</p>
+<ol>
+<li>命名规范预留状态主题：<code>.../up/status</code>、<code>.../down/cfg</code> 默认允许 RETAIN；<code>.../up/event</code>、<code>.../down/cmd</code> 默认禁止。</li>
+<li>上线即设 <code>max_retained_messages</code> 非零值，按「状态主题总数 × 1.5 倍冗余」估。</li>
+<li>上线即设 <code>msg_expiry_interval</code>，按业务容忍度定，7 天是常见起点。</li>
+<li>下线工单最后一步固定为「发清除 + 留日志」，与设备台账一起走。</li>
+<li>监控三个量：条数、内存占用、写入被拒次数；条数周环比上涨超 20% 告警（20% 指周环比，对账偏差用 4.6 的 5%）。</li>
+<li>重连型终端默认 RH=1，并配持久会话。</li>
+<li>区分快照与实时不要只看 RETAIN 位，Payload 必须带 <code>ts</code>，订阅端做新鲜度校验。</li>
+<li>季度巡检：导出全量主题清单，人工确认是否有已下线设备、已废弃产品、遗留测试数据。</li>
+</ol>
+<h1 id="八十个高频坑点">八、十个高频坑点</h1>
+<p>排障时按现象反查，比从头读协议快。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261215162152120-1937707801.png" alt="" loading="lazy"></p>
+<h1 id="九版本差异与迁移">九、版本差异与迁移</h1>
+<p>3.1.1 与 5.0 的差别集中在订阅侧，客户端升级时最容易漏的就是这一块。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261215162155088-960793853.png" alt="" loading="lazy"></p>
+<p>迁移注意三点：</p>
+<ol>
+<li><strong>3.1.1 客户端连 5.0 Broker 仍照存照发</strong>，只是没有 RH 与 RAP，补发等同「总是补发」，转发时 RETAIN 按规范置 0。</li>
+<li><strong>升级不会自动改变判断风险</strong>：默认 RAP=0，转发与 3.1.1 一样置 0；只有把 RAP 设成 1，实时消息才携带发布时的 RETAIN=1，「RETAIN=1 就是快照」才会失效。</li>
+<li><strong>3.1.1 无法表达「订阅时不要补发」</strong>，老设备只能在业务层用时间戳或序号过滤旧快照；两版混用时服务端策略要统一，不要指望客户端自觉。</li>
+</ol>
+<h1 id="十结论与下一篇">十、结论与下一篇</h1>
+<p>把前面几节压成一句：retained 是每个主题名一份最新快照，不是队列也不是缓存；补发看 RH、转发看 RAP，跨重启只看 <code>storage_type</code>，成本是内存与磁盘两笔账。</p>
+<p>要跨重启：<code>storage_type</code> 改 <code>disc</code>，同时设条数上限与 <code>msg_expiry_interval</code>；只改后端不加这两个，只是把内存账换成磁盘账。</p>
+<p>要订阅即得：只给状态主题置 RETAIN=1，Payload 带上 <code>ts</code>；清除用零字节 + RETAIN=1，RETAIN=0 的空消息、退订、会话过期都不清。</p>
+<p>要「最新值有人保证」：别用 retained，RH 与 RAP 只管订阅侧，管不了别的写入者，读数据库或设备影子。</p>
+<p>最容易翻车的是清除这一步：RETAIN 忘写 1，脚本照样显示成功，三个月后新服务又把旧值当现势数据用。上线前把这一步写进下线工单，比事后排查便宜得多。</p>
+<p>下一篇从「补发」转向「分发」：同一个过滤器下多个订阅者为什么有的各收一份、有的组内只收一份，<code>$share/{组}/{过滤器}</code> 的语法与组内竞争、成员进出、集群下的归属漂移，以及共享订阅为什么不补发保留消息。过滤器匹配规则、订阅选项的完整维度、设备影子与请求-响应体系、Topic 生命周期治理，分别在本系列相邻篇章展开。</p>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-20 09:47">2026-12-20 09:46</span>&nbsp;
+<a href="https://www.cnblogs.com/hugogoos">IT规划师</a>&nbsp;
+阅读(<span id="post_view_count">26</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23980795);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fhugogoos%2Fp%2F23980795&amp;targetId=23980795&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
