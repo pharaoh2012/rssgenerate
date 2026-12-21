@@ -1,0 +1,215 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/Ray-liang/p/24028052" title="发布于 2026-12-21 19:24">
+    
+
+    <span role="heading" aria-level="2">Agent 上下文优化千万别用 Observation Masking！</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                    <div id="cnblogs_post_description" style="display: none">
+        <img src="https://img2024.cnblogs.com/blog/645016/202612/645016-20261220154906282-1889553387.png" alt="Agent 上下文优化千万别用 Observation Masking！" class="desc_img">
+        goagent 是一个纯 Go 编写的迷你 Agent 引擎，有效代码仅 10 个 go 文件，却能支撑多轮思考循环、工具执行、流式输出、多 Agent 协作与长任务后台运行。本文从架构设计讲起，依次拆解事件总线、流式对话、系统提示词、多轮上下文、图片输入、工具挂起续跑、运行实例控制平面、运行时上下文注入、SubAgent 派发、循环钩子、扩展工具与配置选项，并附大量实测 trace 与可复制代码，帮你快速把已有系统升级为原生 AI 应用。
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<blockquote>
+<p>作者注：2025年8月《The Complexity Trap》论文爆红，正好卡在<strong>128K/256K窗口为王</strong>的时代。当时大家的痛点只是「文本塞不进窗口」，几乎没人核算KV显存与Prefill成本。</p>
+<p>但到了<strong>1M+超长上下文时代，论文里的Observation Masking（事后遮蔽）就是巨坑，已经从所谓实用优化理论的神坛跌落，本质是伪科学；在现代Agent Harness工程学里，它属于明确的反模式。</strong></p>
+</blockquote>
+<h2 id="引言">引言</h2>
+<p>如果你正在做Agent Harness、长任务ReAct智能体，一定绕不开【上下文压缩】的问题，而这个问题又大概率会刷到<code>Observation Masking（观测遮蔽）</code>的概念。</p>
+<p>大量社区文章引用《The Complexity Trap》，把它包装成低成本神器：只替换久远工具返回的Observation，保留思考、Action、用户指令；号称零LLM开销、可逆、无摘要漂移，直接削减接近一半Token。</p>
+<p>很多脚手架、Agent模板直接照搬这套逻辑：<strong>完整工具输出先全部塞进对话、写入KV缓存；等会话变长，回头原地修改历史消息，把旧Observation替换成<code>[MASKED]</code>占位符</strong>。</p>
+<p>我在MindX的早期版本中就曾踩过这个坑，看过vLLM trace、核对过GPU账单，结论非常残酷：</p>
+<p><strong>这套方案在离线SWE-bench仿真里好看，一旦落地在线增量推理，它不是上下文优化，是KV缓存自杀。</strong></p>
+<p><strong><code>说人话：如果企图用 Observation Masking 来做上下文【微压缩】那你只会得到一张极其昂贵的消费账单，原本可能值￥0.5的任务它能硬 生生给你跑出￥5.00的消耗！</code></strong></p>
+<p>每次触发Mask，整条历史Token序列被篡改，原有KV全部作废，强制全量重Prefill。长会话场景，一次重Prefill消耗的算力、Token，远远超过Mask省下的观测Token。频繁触发，循环反复销毁重建KV，Token账单直接爆炸。</p>
+<p>很多人被论文的离线结论误导，忽略最核心前提：论文全程<strong>没有KV Cache、没有增量推理</strong>。它只是静态文本替换实验，根本不是给在线长会话Agent设计的工程方案。</p>
+<blockquote>
+<p>重点澄清名词污染：现在两个完全相反的架构共用同一个名字「Observation Masking」</p>
+<ol>
+<li>
+<p><strong>Retrospective OM｜论文事后遮蔽（本文证伪对象，反模式，禁止使用）</strong><br>
+Observation全量进上下文、写入KV；后续回头修改历史文本替换占位符。KV直接失效，Prefill成本暴涨。需要原始内容必须<strong>重新执行工具重读文件/命令，带来额外IO开销</strong>。仅适合离线bench静态评测。</p>
+</li>
+<li>
+<p><strong>Proactive OM｜工具前置观测准入（工程可用，建议改名，避免术语混淆）</strong><br>
+不属于事后压缩，是<strong>工具出口层的准入控制</strong>。数据在工具返回瞬间分片过滤；<strong>只放行本轮推理最小必需片段送入主上下文、参与KV构建；冗余原始观测存入外部会话缓存，从源头就不进入主KV。</strong><br>
+已经提交到模型的对话序列永久只读，绝不原地修改，KV全程稳定复用。后续需要历史内容优先读取分片缓存，避免重复调用工具。</p>
+</li>
+</ol>
+</blockquote>
+<p><img alt="fig-05-two-kinds-of-om" loading="lazy" data-src="https://img2024.cnblogs.com/blog/645016/202612/645016-20261220154458304-281680048.png" class="lazyload"></p>
+<blockquote>
+<p>图 1：名字相同，方向相反。左边在事后擦历史，右边在源头不放行，差别是有没有动 KV。</p>
+</blockquote>
+<h2 id="前置科普到底什么是kv-cache它是怎么工作的">前置科普：到底什么是KV Cache？它是怎么工作的？</h2>
+<blockquote>
+<p>写给普通开发者：这是理解全文论证的关键。不懂KV，就无法看懂为什么事后OM是负优化。</p>
+</blockquote>
+<p><img alt="fig-05-messages-tokens-kv" loading="lazy" data-src="https://img2024.cnblogs.com/blog/645016/202612/645016-20261220154542512-784862969.png" class="lazyload"></p>
+<blockquote>
+<p>图 2：你看到的几条消息、模型读的序列、显存里的 KV，是同一件事的三种视图；位置一旦被回头改写，后面的缓存就全废。</p>
+</blockquote>
+<p>大模型推理分为两个阶段：<strong>Prefill（预填充）</strong> 和 <strong>Decode（逐Token生成）</strong>。<br>
+假设你给模型一段很长的对话历史，然后让模型继续输出内容。</p>
+<ol>
+<li><strong>Prefill 阶段</strong><br>
+一次性把所有历史文本全部送入模型，并行计算每一个token对应的 Key（查询键）和 Value（取值）向量。</li>
+</ol>
+<ul>
+<li>Key：用来表达这个token要“去匹配哪些历史信息”</li>
+<li>Value：保存这个token携带的内容信息<br>
+计算出来的Key、Value向量，存入GPU高带宽显存（HBM），这就是<strong>KV Cache</strong>。</li>
+</ul>
+<blockquote>
+<p>Prefill 是最贵、最消耗算力的阶段。序列越长，Prefill开销越高，百万token场景下成本会超线性暴涨。</p>
+</blockquote>
+<ol start="2">
+<li><strong>Decode 阶段（增量生成，日常Agent循环主要阶段）</strong><br>
+模型每生成一个新token，<strong>不需要重新跑一遍全部历史文本</strong>。<br>
+它直接复用已经算好、存在显存里的KV Cache，只对最新的token做计算，生成下一个字。<br>
+每生成一个新token，顺带算出它对应的Key/Value，追加到KV缓存尾部。</li>
+</ol>
+<p>一句话通俗比喻：</p>
+<blockquote>
+<p>KV Cache就像你读长篇小说做的<strong>笔记摘要卡片</strong>。Prefill就是一次性读完前面所有章节，把要点写在卡片上。后续继续读新段落的时候，不需要重读整本书，只翻看卡片就能理解上下文。<br>
+一旦你回去修改前面已经读过的章节文字，笔记卡片全部作废，你必须从头重新读完整本书、重写一遍卡片。</p>
+</blockquote>
+<p><img alt="fig-05-kv-cache" loading="lazy" data-src="https://img2024.cnblogs.com/blog/645016/202612/645016-20261220154706554-235344209.png" class="lazyload"></p>
+<blockquote>
+<p>图 3：只往后追加，缓存一直好用；回头改写历史，整条缓存作废，只能全量重算。</p>
+</blockquote>
+<h3 id="kv-cache不可动摇的核心规则">KV Cache不可动摇的核心规则</h3>
+<p><strong>KV缓存严格绑定token序列的顺序和原文内容。</strong><br>
+只要历史对话中任何一段文字被改动、增删，整个token序列发生变化，之前算好的KV向量全部失效，缓存直接报废。<br>
+推理引擎只能丢弃旧KV，重新执行一次完整Prefill，从头计算全部历史的Key/Value。</p>
+<blockquote>
+<p>很多新手误区：模型支持1M上下文窗口 = 随便丢百万token进去。<br>
+窗口上限，只是模型<strong>能接受的最大文本长度</strong>；KV缓存才是吃掉显存、决定推理成本的核心。百万token会话，KV会占用巨量HBM显存，Prefill代价极高。<br>
+这也是为什么事后OM的伤害，在超长上下文场景会被无限放大。</p>
+</blockquote>
+<h2 id="一论文诞生的时代局限128k窗口焦虑催生的温室结论">一、论文诞生的时代局限：128K窗口焦虑催生的温室结论</h2>
+<p>论文arXiv:2508.21433提交于2025年8月。<br>
+那个年代，编码Agent社区的主流模型上限就是<strong>128K~256K上下文窗口</strong>。大家最头疼的问题：会话token容易顶满窗口上限，任务直接中断。<br>
+社区思考重心只有一件事：<strong>怎么把文本变短，塞进有限窗口</strong>，几乎没人去精细核算KV显存占用、Prefill成本、GPU推理账单。</p>
+<p>虽然当时Gemini已经推出2M超长上下文，但SWE-bench、SWE-Agent主流基线，全部跑在128K窗口模型上。论文的评估范式就是为这个场景设计：预先跑完完整Agent轨迹，做静态文本替换，一次性全量Prefill评估结果。<br>
+<strong>在这套离线仿真环境，不存在增量推理，自然不存在KV失效的代价。</strong></p>
+<p>但时代变了。<br>
+如今我们进入<strong>1M+超长上下文时代</strong>。模型能吃下百万token，不等于工程上可以无脑灌入百万token。<br>
+KV显存随上下文长度线性增长，百万token会话的KV缓存，会吃掉绝大部分HBM显存；Prefill成本随序列长度超线性放大。<strong>窗口越大，事后OM的负优化伤害越猛烈。</strong><br>
+128K场景下还只是小代价瑕疵；放到百万上下文长会话，反复销毁KV，就是毁灭性的成本灾难。</p>
+<blockquote>
+<p>很多开发者有一个巨大误区：模型支持1M上下文=随便把所有历史都丢进去。<br>
+真相：能读得下 ≠ 跑得动、扛得住成本。百万上下文时代，上下文工程的核心目标不再是“塞进去”，而是<strong>精细化管理KV显存，保护可复用的缓存，控制Prefill触发</strong>。</p>
+</blockquote>
+<h2 id="二致命缺陷事后om会反复摧毁kv缓存越压缩越烧token">二、致命缺陷：事后OM会反复摧毁KV缓存，越压缩越烧Token</h2>
+<p>KV缓存是大模型增量推理的基石。每一轮推理算出Key/Value向量，保存在显存。后续Decode阶段，直接复用KV，不需要重新计算前面全部历史，大幅降低算力与Token消耗。<br>
+KV缓存<strong>严格绑定token序列的顺序与内容</strong>。只要历史对话中任意一段文本发生修改，整条序列失效，旧KV全部丢弃，触发一次完整全量Prefill。</p>
+<p>论文OM的执行链路：</p>
+<ol>
+<li>read_file/bash返回完整观测，追加进对话，Prefill并写入KV；</li>
+<li>token水位告警；</li>
+<li><strong>原地修改已经提交给模型的历史消息，把旧Observation原文替换为占位符</strong>；</li>
+<li>对话序列变更 → KV全部作废，全量重Prefill。</li>
+</ol>
+<p>你省下来的只是被mask掉的观测token，代价是<strong>整条长会话完整重Prefill</strong>。<br>
+会话越长，百万token级别，重Prefill开销指数级上升，节省的token杯水车薪。多次触发压缩，反复重建KV，形成恶性循环。</p>
+<blockquote>
+<p>这就是为什么我称之为伪优化：只在静态文本统计上减少token，放到真实在线推理，完全反向。</p>
+</blockquote>
+<p><img alt="fig-05-cost-loop" loading="lazy" data-src="https://img2024.cnblogs.com/blog/645016/202612/645016-20261220154422602-621861832.png" class="lazyload"></p>
+<blockquote>
+<p>图 4：省下的是几百个观测 token，付出的是整条会话重算；越压缩，账单越高。</p>
+</blockquote>
+<h2 id="三1m超长上下文时代现代harness架构的上下文治理正确模式">三、1M+超长上下文时代，现代Harness架构的上下文治理正确模式</h2>
+<blockquote>
+<p>核心总原则：<strong>源头节流优先，保护KV缓存；绝不原地篡改已提交对话序列；分层治理，把“长期归档存储”和“模型活跃工作上下文”彻底分开。</strong><br>
+活跃上下文=模型当前正在工作的内存（进KV，尽量稳定不变）<br>
+归档存储=外部持久会话库，不常驻KV，按需检索、按需注入，用完不永久追加进历史。</p>
+</blockquote>
+<p><img alt="fig-05-governance-layers" loading="lazy" data-src="https://img2024.cnblogs.com/blog/645016/202612/645016-20261220154819799-1956886365.png" class="lazyload"></p>
+<blockquote>
+<p>图 5：顺序不能反——先节流、再压缩、后分叉、再隔离，最后才是检索注入。</p>
+</blockquote>
+<h3 id="第一层源头节流最高roi优先落地替代论文om">第一层：源头节流（最高ROI，优先落地，替代论文OM）</h3>
+<p>也就是前面所说<strong>工具层前置观测准入（Proactive OM，建议改名规避名词污染）</strong>，不属于会话事后压缩，是工具返回阶段的硬拦截。</p>
+<ol>
+<li>分片按需读取：读取大文件、日志时拒绝一次性全量加载。Agent当前只需要某个函数/代码片段，仅把目标分片送入主上下文；文件其余内容存入外部会话观测缓存<code>.agents/session-state/obs-cache</code>，<strong>不进入KV</strong>。</li>
+<li>最小必要数据放行：bash、rg搜索结果，保留头部尾部关键信息，超长中间内容落地外部缓存；上下文只保留引用标记，标记一旦写入对话序列，永不修改。</li>
+<li>缓存索引与防重读：所有观测建立索引（文件路径、行范围、命令hash、版本号）；后续Agent需要历史内容，优先读取分片缓存，<strong>避免重复执行工具IO</strong>；文件磁盘变更自动失效对应缓存，保证一致性。</li>
+<li>系统提示、工具定义做前缀缓存：静态系统指令、AGENTS.md红线、工具schema，利用vLLM/SGLang Prefix Caching（RadixAttention）做KV前缀复用，只计算一次Prefill，多次会话复用。</li>
+<li>延迟加载工具定义：不需要的工具schema不常驻上下文，只有当Agent调用对应工具时才注入，减少基础KV占用。</li>
+</ol>
+<p>✅ 关键约束：<strong>已经写入对话序列的Action、Thought、引用标记，永久只读，绝不原地修改，保护KV缓存完整性。</strong></p>
+<h3 id="第二层kv硬件层原生压缩推理引擎层面业务代码不碰对话文本">第二层：KV硬件层原生压缩（推理引擎层面，业务代码不碰对话文本）</h3>
+<p>这一层在vLLM、SGLang原生支持，是百万上下文标配，和应用层文本修改无关。</p>
+<ol>
+<li>KV量化：FP16 → INT8 / FP8，显存降低2~4倍，精度损失可控，现代长上下文推理标配。</li>
+<li>稀疏注意力 / StreamingLLM：保留前缀注意力sink + 最近窗口KV，久远KV直接在推理引擎层面淘汰，<strong>不修改上层对话消息</strong>。</li>
+<li>ChunkKV/MosaicKV语义感知KV压缩：在张量层面压缩不重要的KV向量，保留高语义权重分片；全部在推理引擎内部完成，<strong>上层应用不会改动对话文本，不会触发全量重Prefill</strong>。</li>
+</ol>
+<blockquote>
+<p>⚠️ 区分：推理引擎原生KV压缩，是张量层面显存优化；<strong>和论文那种在应用层修改历史文本的OM完全两码事，不要混淆。</strong></p>
+</blockquote>
+<h3 id="第三层会话快照分叉式结构化摘要仅水位达到阈值时兜底最后手段">第三层：会话快照分叉式结构化摘要（仅水位达到阈值时兜底，最后手段）</h3>
+<p><strong>禁止原地修改当前活跃会话！</strong> 采用会话分叉，是现代Agent Harness的主流方案。</p>
+<ol>
+<li>水位触发阈值：70%~75%窗口容量触发，不要等到95%+才紧急压缩，避免摘要质量崩坏；</li>
+<li>快照生成：复制当前完整会话，在副本上执行结构化摘要，提取：任务目标、AGENTS.md红线约束、已修改文件清单、关键决策、待办事项、风险清单；<strong>红线规则独立提取，不交给LLM摘要，防止丢失否定约束</strong>；</li>
+<li>新建分叉会话：新会话起始 = 结构化快照 + 最近N轮完整原始对话；旧会话完整封存归档，不再复用；</li>
+<li>原活跃会话保持原样、KV不改动，继续运行，直到切换到分叉会话；</li>
+<li>结构化模板，禁止自由文本摘要，减少摘要漂移。</li>
+</ol>
+<blockquote>
+<p>核心差异：不是修改正在跑的会话，而是<strong>开新分支</strong>。旧会话KV完整保留，不会被销毁。代价仅为一次快照分支Prefill，可控，不会反复循环破坏KV。<br>
+代表思路：ARC Addressable Recall Compaction，归档日志+可寻址引用，旧观测替换成可检索引用ID，<strong>会话分叉模式，不修改原有对话序列</strong>。</p>
+</blockquote>
+<h3 id="第四层任务拆分与子agent隔离超长任务终极方案">第四层：任务拆分与子Agent隔离（超长任务终极方案）</h3>
+<p>长任务拆分为独立子任务，每个子Agent拥有独立会话、独立KV；子任务完成后，只返回结构化结果摘要，<strong>原始完整轨迹不全部灌入主Agent上下文</strong>。<br>
+主Agent只保存子任务输出结论，不携带子Agent完整ReAct轨迹。从根源阻止上下文无限膨胀。</p>
+<h3 id="第五层外部长期记忆按需注入">第五层：外部长期记忆按需注入</h3>
+<p>工程上把项目代码库、历史会话归档、文档放到独立检索层；仅在需要时检索片段临时注入当前轮次，本轮结束后，不永久追加进主对话序列、不常驻KV。</p>
+<blockquote>
+<p>核心思想：区分<strong>工作内存（活跃上下文，进KV）</strong> 和<strong>归档存储（外部，按需拉取）</strong>。</p>
+</blockquote>
+<h2 id="四工程harness黑名单这些反模式绝对禁止">四、工程Harness黑名单：这些反模式绝对禁止</h2>
+<ol>
+<li>❌ 禁止论文版事后Observation Masking：原地修改已经提交给模型的历史消息，摧毁KV缓存；</li>
+<li>❌ 禁止在工具调用链路中途执行任何会话压缩/摘要，只能在任务边界触发；</li>
+<li>❌ 禁止自由文本大段摘要，必须强制结构化输出；</li>
+<li>❌ 禁止把项目红线、禁止操作、硬约束交给LLM摘要，极易丢失否定式规则；</li>
+<li>❌ 禁止无限滑动窗口直接丢弃历史，容易丢失关键任务状态；</li>
+</ol>
+<h2 id="五总结">五、总结</h2>
+<p>《The Complexity Trap》论文，<strong>在它限定的离线Bench静态评估边界内，结论成立，具备学术消融实验价值。</strong><br>
+但是大量社区内容剥离前提，直接将离线仿真结论包装成生产级优化方案，造成大规模工程踩坑。</p>
+<p><strong>事后Observation Masking不是优化，是KV杀手。</strong><br>
+1M+超长上下文时代，窗口足够大，但KV显存、Prefill成本才是真正瓶颈。事后OM会反复摧毁KV缓存，Prefill开销吞噬全部收益，疯狂消耗Token，拉高延迟。</p>
+<p>现代Harness上下文工程的底层逻辑，彻底反转思路：</p>
+<blockquote>
+<p>不要等数据进入上下文、写入KV之后，再擦除、修改历史。<br>
+而是在工具返回源头，只放行本轮最小必要信息；冗余观测外存、建立索引，按需读取；<strong>永远保护活跃会话序列只读，保住KV缓存。</strong></p>
+</blockquote>
+<p>想要压缩上下文做法极其简单，直接在当前上下文中追加一条用户消息命令的LLM直接将当前上下文中有价值的非重复性非错误性的数据进行一次摘要化然后直接落盘，完成后删除上下文或者调节的可用活动消息的窗口。MindX 由于有会话管理机制所以会采用后者进行处理，想深入了解具体原理可以去看<a href="https://www.github.com/DotNetAge/goharness" target="_blank" rel="noopener nofollow">MindX的Harness底座的核包goharness</a> 的上下文压缩源码。</p>
+<p>如果你有不同的见解非常欢迎你给我留言。</p>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-21 19:24">2026-12-21 19:24</span>&nbsp;
+<a href="https://www.cnblogs.com/Ray-liang">Ray Liang</a>&nbsp;
+阅读(<span id="post_view_count">0</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24028052);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2FRay-liang%2Fp%2F24028052&amp;targetId=24028052&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
