@@ -1,0 +1,441 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/hugogoos/p/23988080" title="发布于 2026-12-21 10:09">
+    
+
+    <span role="heading" aria-level="2">MQTT 订阅体系 | 共享订阅机制：一条消息最后落在谁手里</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                <div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<h1 id="本篇讲什么">本篇讲什么</h1>
+<p>共享订阅在 MQTT 5.0 里被标准化为 <code>$share/{ShareName}/{Topic Filter}</code>，但协议只规定了「同组只投一份、跨组各投一份」的骨架；组内怎么选人、成员离线怎么办、集群下怎么漂移，全部留给 Broker 实现。本篇只回答一个问题：一条消息发出去，最后落到谁手里。先看同组和跨组各收到什么，再看成员进出时投递怎么变，最后看换 Broker 或换策略后哪些结论不再成立。</p>
+<h1 id="一三个可复现的订阅现象">一、三个可复现的订阅现象</h1>
+<p><strong>现象一：该收一份，却收到两份。</strong> 一个客户端订阅 <code>$share/workers/orders/created</code>，另一个多敲了一个尾斜杠订阅 <code>$share/workers/orders/created/</code>，向 <code>orders/created</code> 发一条，两个都亮了：两条过滤器只差一个字符，Broker 当成两个组各投一份。反过来，<code>$share/groupA/orders/created</code> 与 <code>$share/groupB/orders/created</code> 各一个订阅者，只有 groupA 收到——多半是 groupB 的订阅没授权成功，或成员已离线（第十节坑点 2）。前者指向<strong>组边界靠完整过滤器逐字符全等判定，不靠 ShareName</strong>，后者先查订阅本身有没有成功。</p>
+<p><strong>现象二：不该多收的却多收了。</strong> 同一主题再加一个普通订阅者，发 10 条：普通订阅者收满 10 条，共享组内仍只分摊这 10 条（E-06）。普通订阅与共享订阅并存时两者都投；上线共享订阅后「总消费量翻倍」，多半是旧的普通订阅一直在全量收。</p>
+<p><strong>现象三：收不到，却查不出为什么。</strong> 某个成员进程被 <code>Ctrl+C</code> 掉，连接没走 DISCONNECT 就断了 TCP，Broker 侧会话还没过期，这个「人不在、会话还在」的成员继续被分到消息，消息进了它的会话队列没人取——组内实际吞吐掉了一半，监控上却只看到「组成员 2 个，一切正常」。这就是幽灵成员（E-06g）。</p>
+<p>两条误判先打掉：「订上了就能收到」——订阅成功只代表进了组，组内是竞争关系；「ShareName 相同就是同一个组」——ShareName 和过滤器两段都相同才算同组。另外 <code>$queue/...</code> 不是 MQTT 5.0 标准，是 EMQX 扩展。</p>
+<p>五个判据，每条都能自己验证：</p>
+<ol>
+<li>「同组都收到了」：查两条订阅的完整过滤器是否逐字符全等，不是查 ShareName。</li>
+<li>「组间只收到一份」：查另一个组的 SUBACK 是否授权成功、成员是否在线。</li>
+<li>「组内有人收不到但订阅回执正常」：查该成员的会话是不是没清（<code>clean_session=false</code> / <code>clean_start=false</code>）。</li>
+<li>「集群下分发不均」：查 Broker 的共享订阅分发策略，不是先改客户端。</li>
+<li>「共享订阅消息丢了」：先排除 QoS 0 + 订阅者离线，再查组成员是否全部离线。</li>
+</ol>
+<h1 id="二机制全景">二、机制全景</h1>
+<h2 id="21-一句话说清">2.1 一句话说清</h2>
+<p>共享订阅把「一条消息命中一个过滤器 → 投给所有匹配会话」的广播模型，改成「命中共享过滤器 → 按完整过滤器归组，组间各投一份，组内选一个会话投一份」。两件事容易说错：它不是「只投一份」，跨组会各投一份；也不是「随机挑一个」，选谁由 Broker 策略决定。</p>
+<h2 id="22-全景图与阻塞点">2.2 全景图与阻塞点</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111313025-1768366551.png" alt="" loading="lazy"></p>
+<p>共享订阅只影响匹配之后的分发。图中阻塞点 1 在 3.5 展开，阻塞点 2~4 在 4.2 展开，节点停机的空档在第五章；另有两处发生在 SUBSCRIBE 时：过滤器非法（3.1）与组边界误判（3.2）。</p>
+<h2 id="23-关键开关">2.3 关键开关</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111315879-1523815154.png" alt="" loading="lazy"></p>
+<p>发布侧没有任何协议标记区分普通消息和共享订阅消息，发布端完全不知道这条消息会被共享订阅消费。</p>
+<h1 id="三语法归属与分发规则">三、语法、归属与分发规则</h1>
+<h2 id="31-sharesharenametopic-filter-语法拆解表">3.1 <code>$share/{ShareName}/{Topic Filter}</code> 语法拆解表</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111318969-994384794.png" alt="" loading="lazy"></p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111322596-1011978441.png" alt="" loading="lazy"></p>
+<ul>
+<li>合法：<code>$share/task_worker/device/+/telemetry</code>（组名 <code>task_worker</code>，业务过滤器 <code>device/+/telemetry</code>）、<code>$share/monitor/factory/+/line/+/telemetry</code></li>
+<li><code>$share/worker/group/sensor/temp</code>：组名不能带 <code>/</code>，Broker 把 <code>worker</code> 当组名、<code>group/sensor/temp</code> 当过滤器，和发布主题 <code>sensor/temp</code> 匹配不上</li>
+<li><code>$share/worker#1/orders/created</code> 非法：组名含通配符；<code>$share/g1</code> 非法：缺过滤器</li>
+<li><code>$share/workers/orders/created/</code> 语法合法，但和 <code>$share/workers/orders/created</code> 是两个过滤器，因此是两个组</li>
+</ul>
+<p><strong><code>$queue/</code> 是 EMQX 扩展，不是 MQTT 标准。</strong> <code>$queue/{Topic Filter}</code> 等价于一个固定组名的共享订阅（组名是不是就是 <code>$queue</code> 没有核对过，可用 <code>emqx ctl subscriptions list</code> 看），所有写 <code>$queue/</code> 的订阅者自动进入同一个组；换到不认识它的 Broker 上就是普通主题过滤器，按广播投递。据 MQTT 5.0 规范 §4.8.2，标准只定义了 <code>$share</code>。存量迁移时把 <code>$queue/{过滤器}</code> 一一映射为 <code>$share/{组名}/{过滤器}</code>，例如 <code>$queue/orders/created</code> 迁为 <code>$share/queue/orders/created</code>；两种写法并存是两个组，各投一份。</p>
+<h2 id="32-组归属判定靠完整过滤器全等不靠-sharename">3.2 组归属判定：靠完整过滤器全等，不靠 ShareName</h2>
+<p>只有 <code>{ShareName}/{Topic Filter}</code> 两段都相同，才唯一地标识一个共享订阅组。下面四条订阅属于四个不同的组：</p>
+<pre><code class="language-text">$share/consumer1/sport/tennis/+
+$share/consumer2/sport/tennis/+
+$share/consumer1/sport/#
+$share/consumer1/finance/#
+</code></pre>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111329016-116506856.png" alt="" loading="lazy"></p>
+<p>判据只有一条：两条订阅的完整过滤器字符串逐字符比对，任何一段不同就是两个独立的组。共享过滤器只在一处拼装（封装成常量或函数），不要在各处手写字符串。</p>
+<h2 id="33-组内竞争与组间广播一条消息的时序">3.3 组内竞争与组间广播：一条消息的时序</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111332468-629432514.png" alt="" loading="lazy"></p>
+<p>普通订阅走广播路径，共享组走竞争路径，一条消息可以同时走两条路径。一条消息同时命中普通订阅、组 gA（两个成员）和组 gB（一个成员）时的时序：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111335707-1147742101.png" alt="" loading="lazy"></p>
+<p>我在 EMQX 5.0.26、默认策略、QoS 1、单发布者下测的结果（E-06）：组内 2 个成员连发 5 条，严格交替 3/2；10 条 5/5；20 条 10/10；同时在线的普通订阅者 10/10 全部收到。这组数据只支撑一个结论：EMQX 5.0.26 的默认 <code>round_robin</code> 在单发布者场景下表现为严格轮询。其他 Broker 要按同样方法自测，不能把轮询当成协议承诺。</p>
+<h2 id="34-组内分发策略emqx-5026">3.4 组内分发策略（EMQX 5.0.26）</h2>
+<p>EMQX 通过 <code>mqtt.shared_subscription_strategy</code> 配置组内选人算法。据 EMQX 官方文档的共享订阅章节，文档列出 7 种策略，其中 <code>local</code> 与 <code>round_robin_per_group</code> 标注为企业版功能，5.0.26 开源包上是否可用没有验证：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111339502-1553040988.png" alt="" loading="lazy"></p>
+<p>策略名、默认值和可用集合都不是 MQTT 协议的一部分。配了不存在的策略名，Broker 会在启动或运行时报配置错误；修改策略后是否需要重启，文档没有写明，变更时按需要重启处理。AWS IoT Core 也支持 <code>$share</code>，但分发策略与 EMQX 不同（具体选择方式没有核对过）；换 Broker 或升级大版本后，分发行为要重新实测。</p>
+<h2 id="35-成员进出与幽灵成员">3.5 成员进出与幽灵成员</h2>
+<p>判断一个成员还在不在组里，看的是它的会话，不是它的 TCP 连接。订阅记录挂在会话上，原本是为普通订阅的离线消息设计的（持久会话断线后入队、重连补投），共享订阅沿用同一套会话模型，幽灵成员由此而来。候选集里存的是会话引用，不是 TCP 连接；协议没有规定「有效成员」的精确定义。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111342336-674353950.png" alt="" loading="lazy"></p>
+<p>成员进出的四种情况：</p>
+<ol>
+<li>新成员加入：SUBACK 返回授权成功后立刻入组，之后的消息参与分发；没有位点，加入前已经过去的消息不会补发。</li>
+<li>TCP 断开但会话未过期：订阅记录仍留在成员列表，成为幽灵成员；Broker 仍分配消息给它，消息进入离线队列，队列满了直接丢弃。</li>
+<li>主动 UNSUBSCRIBE：退订成功后立刻移出成员列表。</li>
+<li>会话过期或以 <code>clean_start=true</code> 重连：旧会话被销毁，订阅记录清除。重连建立的是新会话，不带旧订阅——客户端必须在重连后重新 SUBSCRIBE 并检查结果码，否则它不在任何组里。</li>
+</ol>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111551375-2127098665.png" alt="" loading="lazy"></p>
+<p>我按 4.5 的方法复现过一次（E-06g）：组内 2 个成员，成员 B 以 <code>clean_start=false</code> 连接后断开（3.1.1 下对应 <code>clean_session=false</code>；不走 DISCONNECT）。发布 10 条，成员 A 收到 5 条，另外 5 条被投向 B 的会话队列——A 永远等不到那 5 条。从 A 的视角看，组内只有它一个在线消费者，吞吐却只有发布量的一半，没有任何报错。</p>
+<p><strong>处置</strong>：共享订阅成员用 <code>clean_session=true</code>（3.1.1）或 <code>clean_start=true</code>（5.0），不要与持久会话混用；业务确实需要离线消息时，用普通订阅 + 持久会话 + 单消费者。实例下线按「停止接新任务 → 处理完在途消息 → UNSUBSCRIBE → 确认 UNSUBACK → 断开」退出，不要假定进程被杀等于立即退组。<code>shared_dispatch_ack_enabled</code>（默认 <code>false</code>）打开后，选中的成员未在超时内 ACK 会改投组内其他成员，但它不能根治幽灵成员：幽灵成员的会话队列收到消息后，Broker 把入队视为已投递，不会触发改投（按 EMQX 投递逻辑判断，未单独实测）。</p>
+<h2 id="36-容易混淆的几项">3.6 容易混淆的几项</h2>
+<p>组名容易被当成队列。ShareName 只是组的标识，不代表持久化队列，也不保证顺序；按业务单号动态生成组名会让组数量跟着订单数涨，路由表内存随之膨胀。它也不是隔离边界：任何通过认证的客户端用相同的 ShareName 与过滤器订阅就会加入同一个组，租户隔离要靠 ACL 限制谁能订阅这条 <code>$share/...</code> 过滤器。</p>
+<p>还有几项规则容易记混。<code>$</code> 开头的主题有例外：<code>$SYS/...</code> 不会被首层为 <code>+</code> 或 <code>#</code> 的过滤器匹配，用 <code>#</code> 顺手匹配 <code>$share/...</code> 同样不成立。QoS 0 的成员照样参与组内竞争，只是丢了不补。共享订阅不接收保留消息（MQTT 5.0 规范 §4.8.2）：需要设备最新状态的快照用普通订阅 + retained，需要竞争处理实时事件用共享订阅，两条通道拆开。订阅标识符在共享订阅里会不会原样回带，没有测过；同一连接上挂多个组时，验证之前不要依赖标识符分流，改用两个连接。No Local / Retain As Published / Retain Handling 等订阅选项可以叠加在共享订阅上，语义与普通订阅相同。</p>
+<h2 id="37-mqttnet-5x-的-api-约束">3.7 MQTTnet 5.x 的 API 约束</h2>
+<p>工厂类是 <code>MqttClientFactory</code>，没有 <code>MqttFactory</code>；客户端类型都在 <code>MQTTnet</code> 根命名空间，没有 <code>MQTTnet.Client</code>；<code>MqttProtocolVersion</code> 在 <code>MQTTnet.Formatter</code> 而不是 <code>MQTTnet.Protocol</code>；<code>SubscribeAsync</code> 只接收 <code>MqttClientSubscribeOptions</code>，返回项的属性是 <code>ResultCode</code>，不是 <code>ReasonCode</code>；5.x 客户端默认协议版本是 5.0.0（4.x 默认 3.1.1），要连 3.1.1 必须显式 <code>.WithProtocolVersion(MqttProtocolVersion.V311)</code>；<code>MQTTnet.Extensions.ManagedClient</code> 在 5.x 已移除，重连与后台循环要自己写。</p>
+<h1 id="四执行原理与亲手验证">四、执行原理与亲手验证</h1>
+<h2 id="41-数据结构与执行流程">4.1 数据结构与执行流程</h2>
+<ul>
+<li>路由表（订阅树）：普通订阅与共享订阅条目挂在同一棵树的不同分支，共享条目额外带一个组键（ShareName）。</li>
+<li>共享订阅表：键是完整过滤器（含 <code>$share/{ShareName}/</code> 前缀），值是成员的会话引用列表加分发状态（轮询指针、sticky 绑定关系）。会话未清时，连接断了条目还在，成员列表里就多出一个谁也联系不上的会话。</li>
+<li>会话队列：成员离线且会话未过期时消息进入该队列，长度由 Broker 配置约束。</li>
+</ul>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111554644-1583807016.png" alt="" loading="lazy"></p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111558231-140282697.png" alt="" loading="lazy"></p>
+<p>耗时点在步骤 3~6：共享订阅比普通订阅多出一次「组内选择」，它随组数增长，不随组内成员数线性增长。</p>
+<h2 id="42-临界值与边界表">4.2 临界值与边界表</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111601641-1167847458.png" alt="" loading="lazy"></p>
+<h2 id="43-亲手验证客户端脚本">4.3 亲手验证：客户端脚本</h2>
+<p>完整程序（.NET 10 控制台项目，引用 MQTTnet 5.2.0.1603，该包的目标框架含 net10.0），一次跑出「组内竞争 + 组间广播 + 普通订阅并存」三种关系。.NET 10 SDK 建出的控制台项目默认目标框架就是 net10.0，先用 <code>dotnet --version</code> 确认 SDK 是 10.x：</p>
+<pre><code class="language-bash"># 确认 SDK 版本，10.x 才会默认生成 net10.0 项目
+dotnet --version
+# 新建 .NET 10 控制台项目
+dotnet new console -n SharedSubDemo
+# 进入项目目录
+cd SharedSubDemo
+# 引用 MQTTnet 5.2.0.1603
+dotnet add package MQTTnet --version 5.2.0.1603
+# 放好 Program.cs 后运行；Broker 需已监听 127.0.0.1:1883
+dotnet run
+</code></pre>
+<p>把下面的代码放进 <code>Program.cs</code>：</p>
+<pre><code class="language-csharp">using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using MQTTnet;
+using MQTTnet.Exceptions;
+using MQTTnet.Formatter;
+using MQTTnet.Protocol;
+
+// Windows 控制台默认编码不是 UTF-8，先切到 UTF-8 再打印中文
+Console.OutputEncoding = Encoding.UTF8;
+
+// 客户端工厂：MQTTnet 5.x 只有 MqttClientFactory，没有 MqttFactory
+var factory = new MqttClientFactory();
+
+// 统一的连接参数：共享订阅成员一律 clean start = true
+async Task&lt;IMqttClient&gt; ConnectAsync(string clientId)
+{
+    var client = factory.CreateMqttClient();
+    var options = new MqttClientOptionsBuilder()
+        .WithTcpServer("127.0.0.1", 1883)
+        .WithClientId(clientId)
+        // 5.x 默认协议版本就是 5.0.0，显式写出防止被改
+        .WithProtocolVersion(MqttProtocolVersion.V500)
+        // 干净会话：断线即出组，不留幽灵成员
+        .WithCleanStart(true)
+        .Build();
+    try
+    {
+        // 连不上 Broker 时抛 MqttCommunicationException，由外层捕获
+        await client.ConnectAsync(options);
+        return client;
+    }
+    catch
+    {
+        // 连接失败就释放这个客户端，不让半成品对象留到进程结束
+        client.Dispose();
+        throw;
+    }
+}
+
+// 统一的订阅方法：过滤器只在这里拼一次
+async Task SubscribeAsync(IMqttClient client, string topicFilter, string label)
+{
+    // 请求 QoS 1，便于在回执里看到授权结果
+    var options = new MqttClientSubscribeOptionsBuilder()
+        .WithTopicFilter(f =&gt; f.WithTopic(topicFilter).WithAtLeastOnceQoS())
+        .Build();
+    // 返回项的属性是 ResultCode，不是 ReasonCode
+    var ack = await client.SubscribeAsync(options);
+    var code = ack.Items.First().ResultCode;
+    Console.WriteLine($"{label} subscribe: {code}");
+    // 大于 GrantedQoS2 的都是失败码（NotAuthorized、TopicFilterInvalid 等），直接中止
+    if (code &gt; MqttClientSubscribeResultCode.GrantedQoS2)
+    {
+        throw new InvalidOperationException($"{label} 订阅被拒绝：{code}");
+    }
+}
+
+// 等到条件满足或超时，避免固定等待在负载高时少计
+async Task WaitUntilAsync(Func&lt;bool&gt; done, int timeoutMs)
+{
+    var deadline = Environment.TickCount64 + timeoutMs;
+    while (!done() &amp;&amp; Environment.TickCount64 &lt; deadline)
+    {
+        // 每 50 ms 看一次计数
+        await Task.Delay(50);
+    }
+}
+
+// 分别计数：组内两个成员、另一个组、普通订阅者
+var c1 = new Counter();
+var c2 = new Counter();
+var cLog = new Counter();
+var cPlain = new Counter();
+// 连接成功的客户端都放进这个列表，finally 里逐个断开
+var clients = new List&lt;IMqttClient&gt;();
+
+try
+{
+    // 组内竞争：两个成员用完全相同的过滤器
+    var m1 = await ConnectAsync("worker-1");
+    var m2 = await ConnectAsync("worker-2");
+    clients.Add(m1);
+    clients.Add(m2);
+    // 回调在后台线程执行，计数走线程安全的 Counter
+    m1.ApplicationMessageReceivedAsync += _ =&gt; { c1.Increment(); return Task.CompletedTask; };
+    m2.ApplicationMessageReceivedAsync += _ =&gt; { c2.Increment(); return Task.CompletedTask; };
+    await SubscribeAsync(m1, "$share/workers/orders/created", "worker-1");
+    await SubscribeAsync(m2, "$share/workers/orders/created", "worker-2");
+
+    // 组间广播：另一个组
+    var logger = await ConnectAsync("logger-1");
+    clients.Add(logger);
+    logger.ApplicationMessageReceivedAsync += _ =&gt; { cLog.Increment(); return Task.CompletedTask; };
+    await SubscribeAsync(logger, "$share/logger/orders/created", "logger-1");
+
+    // 普通订阅并存：不带 $share
+    var plain = await ConnectAsync("plain-1");
+    clients.Add(plain);
+    plain.ApplicationMessageReceivedAsync += _ =&gt; { cPlain.Increment(); return Task.CompletedTask; };
+    await SubscribeAsync(plain, "orders/created", "plain-1");
+
+    // 发布者：主题名不带 $share
+    var publisher = await ConnectAsync("publisher");
+    clients.Add(publisher);
+    for (var i = 1; i &lt;= 10; i++)
+    {
+        var message = new MqttApplicationMessageBuilder()
+            .WithTopic("orders/created")
+            .WithPayload($"order-{i}")
+            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+            .Build();
+        await publisher.PublishAsync(message);
+    }
+
+    // 四路计数都到齐才结束，最多等 5 秒
+    await WaitUntilAsync(
+        () =&gt; c1.Value + c2.Value &gt;= 10 &amp;&amp; cLog.Value &gt;= 10 &amp;&amp; cPlain.Value &gt;= 10,
+        5000);
+    // 超时仍未收齐时给出提示，避免把不足的计数当成实验结果
+    if (c1.Value + c2.Value &lt; 10 || cLog.Value &lt; 10 || cPlain.Value &lt; 10)
+    {
+        Console.WriteLine("5 秒内没有收齐，先确认 Broker 已启动、四条订阅都返回 GrantedQoS1。");
+    }
+    Console.WriteLine($"workers 组内: m1={c1.Value} m2={c2.Value}（合计应为 10）| logger 组={cLog.Value}（应为 10）| 普通订阅={cPlain.Value}（应为 10）");
+}
+catch (MqttCommunicationException ex)
+{
+    // 连不上 Broker 时给出明确提示，而不是抛出未处理异常
+    Console.WriteLine($"连接 Broker 失败：{ex.Message}。请先确认 EMQX 已在 127.0.0.1:1883 启动。");
+}
+catch (InvalidOperationException ex)
+{
+    // 订阅被拒绝（ACL、过滤器非法）时在这里提示，程序不再继续
+    Console.WriteLine(ex.Message);
+}
+finally
+{
+    // 逐个正常断开并释放
+    foreach (var client in clients)
+    {
+        try
+        {
+            await client.DisconnectAsync();
+        }
+        catch
+        {
+            // 断开失败不影响释放
+        }
+        finally
+        {
+            client.Dispose();
+        }
+    }
+}
+
+// 线程安全计数器：回调在后台线程执行，不能直接对局部变量做自增
+sealed class Counter
+{
+    private int _value;
+    public int Value =&gt; _value;
+    public void Increment() =&gt; Interlocked.Increment(ref _value);
+}
+</code></pre>
+<p>按 E-06 的实测，输出应当是：</p>
+<pre><code class="language-text">worker-1 subscribe: GrantedQoS1
+worker-2 subscribe: GrantedQoS1
+logger-1 subscribe: GrantedQoS1
+plain-1 subscribe: GrantedQoS1
+workers 组内: m1=5 m2=5（合计应为 10）| logger 组=10（应为 10）| 普通订阅=10（应为 10）
+</code></pre>
+<h2 id="44-亲手验证命令行对照与-broker-侧核对">4.4 亲手验证：命令行对照与 Broker 侧核对</h2>
+<p>用 mosquitto 2.x 客户端，<code>-V 5</code> 指定 MQTT 5.0，<code>-q 1</code> 是最大 QoS 等级，<code>-i</code> 是 Client ID，每个订阅各开一个终端。<code>-t</code> 后面必须用单引号：bash 和 PowerShell 都会把双引号里的 <code>$share</code> 当变量展开成空串，cmd.exe 不展开 <code>$</code>，用双引号即可。</p>
+<pre><code class="language-bash"># 订阅者 1（组 workers）
+mosquitto_sub -h 127.0.0.1 -p 1883 -V 5 -q 1 -t '$share/workers/orders/created' -i worker-1
+# 订阅者 2（同组 workers），另开一个终端
+mosquitto_sub -h 127.0.0.1 -p 1883 -V 5 -q 1 -t '$share/workers/orders/created' -i worker-2
+# 另一个组 logger，再开一个终端
+mosquitto_sub -h 127.0.0.1 -p 1883 -V 5 -q 1 -t '$share/logger/orders/created' -i logger-1
+# 普通订阅者，再开一个终端
+mosquitto_sub -h 127.0.0.1 -p 1883 -V 5 -q 1 -t 'orders/created' -i plain-1
+# 发布者：主题名不带 $share，连发 10 条，与 4.3 的判读对齐
+for i in $(seq 1 10); do mosquitto_pub -h 127.0.0.1 -p 1883 -V 5 -q 1 -t 'orders/created' -m "order-$i"; done
+</code></pre>
+<p>worker-1 与 worker-2 合计收到 10 条且交替打印，logger-1 与 plain-1 各收到 10 条，说明三种关系都成立。Broker 侧核对：Dashboard 默认监听 18083（EMQX 5.0 的默认配置，不是 4.x 的 9001），初始账号 <code>admin</code> / <code>public</code>，在「订阅」页按完整过滤器搜索，确认 <code>$share/workers/orders/created</code> 下挂了两个会话、<code>$share/logger/orders/created</code> 下挂了一个。命令行下在 EMQX 的 <code>bin</code> 目录执行：</p>
+<pre><code class="language-bash"># Linux / macOS：列出全部订阅，topic 列应显示完整的 $share/... 过滤器
+./emqx ctl subscriptions list
+# 列出在线客户端，与订阅列表按 ClientID 对照
+./emqx ctl clients list
+# Windows：进入 D:/Software/Portable/1500-MQTT/emqx-5.0.26-windows-amd64/bin 后用 emqx.cmd
+emqx.cmd ctl subscriptions list
+emqx.cmd ctl clients list
+# 忘了子命令名时不带参数执行，会列出全部可用子命令
+emqx.cmd ctl
+</code></pre>
+<p>两份列表按 ClientID 对照，订阅列表里看 topic 与 clientid 两列（列名以实际输出为准）。</p>
+<p>判读：workers 组合计 = 10 说明组内竞争生效，= 20 说明 <code>$share</code> 前缀没生效或两条过滤器不全等被当成了两个组；分布应严格交替，明显偏斜先按 4.5 查幽灵成员；logger 组与普通订阅者各收满 10 说明跨组广播与并存各投成立。合计不足 10 先查幽灵成员与发布主题是否匹配，不要下「QoS 1 必然不丢」的结论；订阅直接失败时看 ResultCode 是否为 TopicFilterInvalid，回到 3.1 核对写法，不要下「Broker 不支持共享订阅」的结论。</p>
+<h2 id="45-复现幽灵成员e-06g">4.5 复现幽灵成员（E-06g）</h2>
+<ol>
+<li>用 4.3 的程序起成员 A，连接参数 <code>clean_start=true</code>。</li>
+<li>在 4.3 的程序里加一个 <code>ConnectGhostAsync</code>，用它代替 <code>ConnectAsync</code> 起成员 B（<code>clean_start=false</code>、会话过期 300 秒），订阅同一个过滤器。<code>WithSessionExpiryInterval</code> 的参数类型以 5.2.0.1603 的实际签名为准。</li>
+<li>订阅成功后直接结束 B 的进程（Ctrl+C 或 kill，不发 DISCONNECT）。</li>
+<li>发布 10 条，统计 A 的计数。</li>
+</ol>
+<pre><code class="language-csharp">// 成员 B 的连接方法：持久会话 + 300 秒过期，仅用于复现幽灵成员
+async Task&lt;IMqttClient&gt; ConnectGhostAsync()
+{
+    var client = factory.CreateMqttClient();
+    var ghostOptions = new MqttClientOptionsBuilder()
+        .WithTcpServer("127.0.0.1", 1883)
+        .WithClientId("worker-ghost")
+        .WithProtocolVersion(MqttProtocolVersion.V500)
+        // 持久会话：断线后会话保留，继续占组内位置
+        .WithCleanStart(false)
+        // 会话过期 300 秒，过期后自动出组
+        .WithSessionExpiryInterval(300)
+        .Build();
+    // 连接后用 4.3 的 SubscribeAsync 订阅同一个过滤器
+    await client.ConnectAsync(ghostOptions);
+    return client;
+}
+</code></pre>
+<p>预期：A 只收到 5 条，另外 5 条进入 B 的会话队列（E-06g）。Dashboard 里该组的会话数比在线连接数多 1；<code>emqx ctl subscriptions list</code> 里仍能看到 B 的订阅条目。要清理这个幽灵成员，用同一个 ClientID 以 <code>clean_start=true</code> 重连一次，或者等会话过期。</p>
+<h1 id="五集群下的共享订阅节点路由与漂移">五、集群下的共享订阅：节点路由与漂移</h1>
+<h2 id="51-组是全局的进度不一定是全局的">5.1 组是全局的，进度不一定是全局的</h2>
+<p>EMQX 集群里，共享组的路由对所有节点可见：成员分散在两个节点上仍然是一个组，发布到任何一个节点的消息都在全局成员中选人。但每个节点的连接、会话和分发进度是本地维护的：按 EMQX 文档描述，<code>round_robin</code> 的轮询进度按发布客户端维护，不跨节点同步（按文档推断，验证方法见 7.2）；目标成员在另一节点时消息经集群通道转发，延迟增加，语义不变。节点停机时存活节点继续分发，该节点本地的会话队列随节点一起不可用——这是集群下多出来的一类丢失，丢的是排队中的离线消息，不是路由中的消息。节点重启后凭集群里保存的拓扑自动回到集群，不需要重新加入。</p>
+<h2 id="52-实测对照表与时间线e-14">5.2 实测对照表与时间线（E-14）</h2>
+<p>这组数据来自我在两节点 EMQX 5.0.26 集群上的测试（E-14）：共享组 <code>$share/workers/orders/created</code>，QoS 1，客户端 MQTTnet 5.2.0.1603。回组实验里成员客户端的会话参数（<code>clean_start</code> 取值、重连后是否由测试程序重新订阅）当时没有单独记录；按 3.5 的会话规则，<code>clean_start=true</code> 的成员必须在重连后重新订阅才会回到组里，下表「恢复 10/10」以成员已回到组里为前提。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111624462-951522934.png" alt="" loading="lazy"></p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111627720-780173437.png" alt="" loading="lazy"></p>
+<p>这组数字有四条前提：</p>
+<ol>
+<li>96 ms 是停机前就观测到的最大相邻到达空档，它只能证明停机时没有出现比这更长的投递中断，不能反推「漂移窗口 = 96 ms」。</li>
+<li>0 丢失指路由中的消息；节点 2 本地会话队列里尚未送达的离线消息随节点不可用，不计入这 150 条。</li>
+<li>「自动回组」指的是节点重新加入集群，不需要人工操作；<code>clean_start=true</code> 的成员重连后必须重新订阅才会回到组里。</li>
+<li>这是两节点、单发布者、QoS 1 的结果；节点数、发布速率、策略变化后要重新实测。</li>
+</ol>
+<h2 id="53-策略怎么选">5.3 策略怎么选</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111631128-1989212118.png" alt="" loading="lazy"></p>
+<h1 id="六生产落地实战">六、生产落地实战</h1>
+<h2 id="61-决策框架先回答四个问题">6.1 决策框架：先回答四个问题</h2>
+<p>共享订阅的收益是消费者水平扩展：N 个成员分担 M 条/秒，单成员压力约为 M/N（<code>round_robin</code> 且没有幽灵成员的前提下），扩容只是多起几个同组订阅者，发布端不改一行代码。风险有两个：幽灵成员会让组内有效吞吐悄悄下降，一个 <code>clean_start=false</code> 的断线成员就能让吞吐减半（E-06g），订阅回执和在线成员数都看不出来；投递是「任选其一」，没有位点、没有重放，当队列用会在成员进出的瞬间丢消息。上线前先回答四个问题：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111634301-1429491005.png" alt="" loading="lazy"></p>
+<h2 id="62-四个线上场景">6.2 四个线上场景</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111638158-25445279.png" alt="" loading="lazy"></p>
+<h2 id="63-什么时候不该用共享订阅">6.3 什么时候不该用共享订阅</h2>
+<ul>
+<li>每条消息都要被所有消费者处理（广播）：用普通订阅。</li>
+<li>需要严格顺序：默认策略不保证，<code>hash_clientid</code> / <code>sticky</code> 只在成员不变时有条件成立——发布者 P1 的消息一直落到成员 A，A 下线后 P1 的下一条落到 B，A 上尚未处理完的消息与 B 刚收到的消息之间顺序就乱了。需要顺序时在消息里带序列号，消费侧检测乱序与间隙。检测代码放进 4.3 的程序即可：在文件顶部补一行 <code>using System.Collections.Concurrent;</code>，把下面的片段放在 <code>var factory = ...</code> 之后，在接收回调里解析出业务键与序号后调用 <code>CheckOrder</code>：</li>
+</ul>
+<pre><code class="language-csharp">// 接收回调在后台线程执行，上一条序号用并发字典保存，键是业务键
+var lastSeq = new ConcurrentDictionary&lt;string, long&gt;();
+
+// 收到一条消息时调用：序号不是上一条加一，就是乱序或间隙
+void CheckOrder(string deviceKey, long seq)
+{
+    // 该业务键第一次出现时 GetValueOrDefault 返回 0
+    var last = lastSeq.GetValueOrDefault(deviceKey);
+    // 首条消息 last 为 0、seq 为 1 时视为正常
+    if (seq != last + 1)
+    {
+        Console.WriteLine($"乱序或间隙：{deviceKey} last={last} seq={seq}");
+    }
+    // 记录本条序号，供下一条比较
+    lastSeq[deviceKey] = seq;
+}
+</code></pre>
+<ul>
+<li>需要离线消息不丢、位点回放：共享订阅没有位点，把 MQTT 当上行通道，下游接带位点的队列。</li>
+<li>消费者只有一个且不会扩：普通订阅更简单。</li>
+<li>按业务单号动态生成组名：组数量跟着订单数涨，每个组都要在路由表里占一条订阅记录，内存跟着涨。</li>
+<li>多租户共用一个 Broker 且没有按 <code>$share/...</code> 过滤器配 ACL：别的租户可以订阅同一个组名分走消息。</li>
+<li>目标 Broker 不是 EMQX 且未实测：先按 4.3 的方法自测分发行为，再写业务假设。</li>
+</ul>
+<h2 id="64-上线前逐项确认">6.4 上线前逐项确认</h2>
+<p>上线前把下面八项逐条确认：① 所有成员的连接参数显式 <code>clean_start=true</code> / <code>clean_session=true</code>，重连逻辑里重新 SUBSCRIBE 并检查结果码，只重连不重订阅的成员会悄悄离开组；② 共享订阅的 QoS 不低于 1；③ 所有成员的完整过滤器逐字符一致（含组名大小写、尾斜杠），由常量函数统一拼装，组名不含 <code>/</code>、<code>+</code>、<code>#</code>，不同业务用不同组名，组名不当隔离边界用；④ ACL 规则按完整 <code>$share/...</code> 过滤器验证（匹配方式没有验证），限制谁能订阅这个组；⑤ Broker 的 <code>shared_subscription_strategy</code> 与业务语义匹配，不把「均匀」当 SLA，只配当前版本与版本类型支持的策略，修改后是否需要重启文档没有写明，变更时按需要重启处理；⑥ 没有 <code>$queue/</code> 与 <code>$share/</code> 混用，存量 <code>$queue</code> 已迁移，需要保留消息快照的走普通订阅；⑦ 监控已配置：组内会话数与在线连接数的差值、各成员收包分布、SUBACK 失败率、组内全离线告警；⑧ 缩容、重启时的退订与会话清退流程已定义，并在目标集群上做过成员退出、节点停机、滚动升级的测试。</p>
+<h1 id="七性能与开销量化">七、性能与开销量化</h1>
+<h2 id="71-开销构成">7.1 开销构成</h2>
+<ul>
+<li>CPU：匹配成本与普通订阅相同，多出一次「按组归集 + 选一个成员」：<code>round_robin</code> 是一次指针推进，<code>hash_clientid</code> / <code>hash_topic</code> 是一次哈希计算，<code>sticky</code> 要维护绑定状态。「开销随组数增长、不随组内成员数线性增长」是按实现推断的结论，验证方法见 7.2 的对照组。</li>
+<li>内存：共享过滤器同样占路由表；额外的是每组的成员表，幽灵成员会让成员表虚高；离线成员的会话队列随离线时长增长。</li>
+<li>网络：消息副本数 = 命中的普通订阅会话数 + 命中的共享组数。N 个客户端进同一个组只生成 1 份副本，比 N 个普通订阅省 N-1 份下行流量；跨节点选中的成员要经集群通道转发。</li>
+<li>集群：两节点实测的最大延迟为 12 ms（E-14），没有做跨节点投递与本地投递的对照，不能据此判断跨节点有没有延迟劣化。</li>
+</ul>
+<h2 id="72-观测与压测方法">7.2 观测与压测方法</h2>
+<ul>
+<li>组内均匀性（E-06 方法）：2 个成员、单发布者、连发 N 条 QoS 1，统计各成员收到条数。EMQX 5.0.26 默认策略下 N=5 时 3/2，N=10 时 5/5，N=20 时 10/10。</li>
+<li>幽灵成员与改投开关（E-06g 方法）：按 4.5 构造，发 10 条，统计在线成员收到条数；开启改投开关后再跑一遍，统计在线成员收包量与重复数。</li>
+<li>集群漂移（E-14 方法）：成员分布在两节点，连发 150 条，中途停一个节点，统计丢失、相邻到达空档、端到端延迟。</li>
+<li>对照组：同一主题，A 组 N 个普通订阅，B 组 N 个同组成员，等速率发布，比较下行字节数与端到端延迟。多发布者分布也在这一组里测（两节点各接入一个发布者，各发 20 条，统计四个成员的分布），它对应 3.4 与 5.1 里没有测过的部分。压测消息带唯一序号 <code>run_id + seq + event_id + publish_time</code>，接收侧统计首次接收、重复、缺失、乱序、延迟，只看「收到总数」会把缺失和重复互相抵消。记录结果时把这几项一起写上：Broker 版本与版本类型、协议版本、客户端库版本、成员数、发布条数、重复次数。</li>
+</ul>
+<h2 id="73-实测汇总">7.3 实测汇总</h2>
+<p>以下实验全部在 MQTT 5.0（<code>MqttProtocolVersion.V500</code>）下进行。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111850209-2132894540.png" alt="" loading="lazy"></p>
+<h2 id="74-容量红线与监控">7.4 容量红线与监控</h2>
+<p>共享订阅不引入每条消息的额外放大（同组恒为 1 份），组内成员数也没有独立硬上限，受连接数、订阅数配额和会话队列长度约束。先撞顶的是两处：「组数 × 组内成员」带来的成员表规模与选人开销，以及幽灵成员或 ACK 超时导致的会话队列积压内存；配置错误（幽灵成员、组名撞车）造成的隐性多投和漏投，比性能问题更早出现。本篇没有做单因素的拐点实验，容量结论应写成可验证条件，例如「1 KB 消息、QoS 1、20 个在线成员、三节点集群，持续 10,000 条/秒 10 分钟，p99 延迟不超过 200 ms，无持续增长的队列」。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111853604-1445898399.png" alt="" loading="lazy"></p>
+<h1 id="八横向对比共享订阅普通订阅与-kafka-消费组">八、横向对比：共享订阅、普通订阅与 Kafka 消费组</h1>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111857117-1270639511.png" alt="" loading="lazy"></p>
+<p>三点最容易混淆：Kafka 把并行单位钉在分区上、靠位点记录进度、成员变化触发 rebalance 并短暂暂停消费；共享订阅的并行单位是「组内任选」、没有位点、成员进出即时生效且没有集体暂停，但幽灵成员照样参与分发。两者的差别可以压成一句：共享订阅是「无位点的竞争消费」，Kafka 消费组是「有位点的分区消费」；把共享订阅当队列用，丢消息时没有任何进度可以回查。</p>
+<h1 id="九版本演进与兼容差异">九、版本演进与兼容差异</h1>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111900420-242971415.png" alt="" loading="lazy"></p>
+<p>即使客户端是 MQTT 5.0，Broker 版本过低不支持共享订阅时，<code>$share/xxx</code> 会被当成普通主题过滤器，全部消息广播下发，不会报错。从普通订阅迁到共享订阅分阶段做：保留普通订阅跑出指标基线 → 新增独立共享组只做影子消费，不执行扣款、发货等副作用 → 比对命中、延迟、重复与业务结果 → 分批切换部分实例 → 关闭不再需要的普通订阅。</p>
+<h1 id="十高频线上坑点">十、高频线上坑点</h1>
+<p>表中「验证」一栏都是可以直接执行的动作。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111903982-1996025437.png" alt="" loading="lazy"></p>
+<h1 id="十一本篇小结">十一、本篇小结</h1>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261216111906943-1215212783.png" alt="" loading="lazy"></p>
+<p>出了问题按这个顺序查：先比对完整过滤器，它决定谁和谁一组；再看 Broker 的策略配置，它决定谁被选中；最后查会话，它决定谁还占着组里的位置。上表的故障都能落到这三步里。</p>
+<h1 id="十二下一篇预告">十二、下一篇预告</h1>
+<p><strong>推荐标题：一个连接订阅 100 个 Topic，怎么知道消息来自哪个订阅？</strong> 下一篇讲订阅选项四维（Maximum QoS / No Local / Retain As Published / Retain Handling）的默认值与「看起来设了却不生效」的条件、订阅标识符（取值 1~268435455）怎么把同一连接上的消息分流进不同回调、一个连接挂 100 个重叠过滤器时 Broker 是各发一份还是去重合并，以及客户端侧的自检。与本篇的分界：本篇讲「多个订阅者怎么分一条消息」，下一篇讲「一个订阅者怎么管自己的多条订阅」。</p>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-21 10:10">2026-12-21 10:09</span>&nbsp;
+<a href="https://www.cnblogs.com/hugogoos">IT规划师</a>&nbsp;
+阅读(<span id="post_view_count">33</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23988080);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fhugogoos%2Fp%2F23988080&amp;targetId=23988080&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
