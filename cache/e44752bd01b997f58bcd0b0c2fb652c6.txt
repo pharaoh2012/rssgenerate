@@ -1,0 +1,509 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/hugogoos/p/24001337" title="发布于 2026-12-22 11:03">
+    
+
+    <span role="heading" aria-level="2">MQTT 订阅体系 | 订阅选项四维与标识符：订阅成功，消息却不对</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                <div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p><strong>「四维」是四项订阅选项</strong>：Maximum QoS、No Local、Retain As Published（RAP）、Retain Handling，它们挤在 SUBSCRIBE 报文里每条主题过滤器后面的同一个选项字节中。<strong>Subscription Identifier（订阅标识符）不是第五维</strong>：它是 SUBSCRIBE 报文的属性，不在选项字节里，作用是让同一条连接上的多条订阅在同一个回调里被区分开。选项决定这条消息会不会、以什么姿态送到你手里；标识符决定送到之后按哪条订阅分流。</p>
+<p>这一篇只回答「怎么配、怎么用」：每个开关的默认值、生效时机、失效条件，一份可编译的单连接多标识符分流实现，以及一套从现象反查开关的排查方法。报文逐位精读、保留消息的存储与清理、<code>$share</code> 组内分发，分别属于本系列的报文精读、保留消息、共享订阅三篇。</p>
+<h1 id="一开篇订阅成功消息却不对">一、开篇：订阅成功，消息却不对</h1>
+<p>MQTT 是通的，SUBACK 也授予了 QoS 1，出问题的是订阅这一侧的行为约定。下面五类现象长得都像 Bug，实际上都是开关没拨对：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261217124147075-275618222.png" alt="" loading="lazy"></p>
+<p>现场最常见的版本：网关进程用同一个 ClientID 既上送遥测，又订阅同主题做转发，自己发出的遥测转一圈回到自己的回调里，被当成「来自设备」的输入重新入库，数据翻了一倍。SUBACK 全部 <code>GrantedQoS1</code>，订阅没有任何报错，问题要到运行期才暴露。</p>
+<h1 id="二机制全景一条消息在订阅选项下的流转">二、机制全景：一条消息在订阅选项下的流转</h1>
+<p>先看一条消息从发布到回调要经过哪几步，四个开关分别在哪一步起作用。</p>
+<h2 id="21-全景图">2.1 全景图</h2>
+<p>一条 PUBLISH 进到 Broker，Broker 拿它的<strong>主题名</strong>（不含通配符）去匹配路由表里所有的<strong>主题过滤器</strong>（可含通配符）；命中的每条订阅按自己的四项选项，加上消息的发布 QoS 与 RETAIN 位，算一遍「投不投、投什么 QoS、带不带 RETAIN」，再复制成 N 份写进各会话。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261217124150514-560781005.png" alt="" loading="lazy"></p>
+<h2 id="22-开关执行主体与阻塞点">2.2 开关、执行主体与阻塞点</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261217124153595-870945699.png" alt="" loading="lazy"></p>
+<p>差别记一句话：Maximum QoS、No Local、RAP 是「每次投递都算一笔」，Retain Handling 是「订阅写入路由表那一刻算一笔」，标识符是「订阅时贴标签、投递时跟着走」。所以排查补发问题翻订阅那一刻的记录，排查降级、回环、RETAIN 位问题翻每一条投递。另外两个边界也记一下：消息没命中任何过滤器时直接丢弃；ACL 拒绝的订阅在 SUBACK 里回失败原因码。</p>
+<h1 id="三规则全集四维开关与订阅标识符">三、规则全集：四维开关与订阅标识符</h1>
+<h2 id="31-四维开关逐项">3.1 四维开关逐项</h2>
+<p>先约定：下文的「默认」指客户端库在该选项不写时填的值。MQTT 5.0 的每次 SUBSCRIBE 都显式携带整个选项字节，协议本身没有「默认」。</p>
+<p><strong>Maximum QoS（bits 0~1）</strong>：取值 0 / 1 / 2，3 非法；「2 = 不降级」。它只约束这一条订阅的下行投递上限，<strong>不会</strong>把发布端的发布 QoS 压低，也不影响别的订阅；Broker 还可能按策略授权一个更低的 QoS，SUBACK 的 <code>ResultCode</code> 返回的就是降级后的值。MQTTnet 的过滤器构建器不写 QoS 时落在 QoS 0（待验证），要 1 或 2 必须显式写出来。常见误用是把它当成全局降级开关。</p>
+<p><strong>No Local（bit 2）</strong>：取值 0 / 1。每次投递前比对发布连接与订阅连接的 ClientID，相同则不投。按 ClientID 而不是按连接比对（按规范设计推断）：连接断了可以重建而身份不变，重连后「不回投给自己」依然成立。它也有分不出的时候：同一个 Broker 上一个 ClientID 只能有一条活动连接，所以真正会漏掉的回环是「发布一条连接、订阅另一条连接」的拓扑——要让它生效，发布和订阅必须落在同一条连接上。No Local 绑定在单条过滤器上，同一条连接上没设 NL 的过滤器照常收到自己发的消息。还有一个没验证过的边界：订阅那一刻补发的保留消息是否受 No Local 约束，取决于 Broker 是否在保留消息里记录发布者 ClientID（验证方式：自发一条保留消息，再用 NL=1 重新订阅，看是否补发）。</p>
+<p><strong>Retain As Published（RAP，bit 3）</strong>：取值 0 / 1。每次转发<strong>普通消息</strong>时决定 RETAIN 位：0 置 0，1 保留发布时的值；因新订阅补发的保留消息 RETAIN 一律为 1。Broker 声明不支持保留消息（<code>retain_available=0</code>）时，RAP 与 RH 的所有取值结果相同：不补发，RETAIN 置 0。</p>
+<p><strong>Retain Handling（RH，bits 4~5）</strong>：取值 0 / 1 / 2，3 是协议错误。0 = 订阅建立即补发该过滤器匹配的全部保留消息；1 = 仅当该过滤器在当前会话中此前不存在时才补发；2 = 不补发。只在 SUBSCRIBE 写入路由表那一刻生效，之后任何投递都与它无关。它只管订阅那一刻补不补发，别的客户端后来新发布的保留消息照常送达；客户端每次都用 clean start=true 建新会话时，订阅在 Broker 侧不存在，档 1 每次都被判定为「新订阅」，效果等同档 0。</p>
+<h2 id="32-订阅标识符subscription-identifier">3.2 订阅标识符（Subscription Identifier）</h2>
+<p>订阅标识符是 SUBSCRIBE 报文的属性（Property 0x0B），不在选项字节里。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261217124156805-1337265082.png" alt="" loading="lazy"></p>
+<p>两个要点：标识符是<strong>订阅级</strong>的，同一个主题被两条订阅命中时，一条消息可能带两个标识符，这正是「看上去像重复投递」的现场证据；标识符是<strong>连接本地</strong>的，不随消息跨 Broker、不跨客户端。</p>
+<h2 id="33-311-与-50-的选项字节位编码">3.3 3.1.1 与 5.0 的选项字节位编码</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261217124159824-491070835.png" alt="" loading="lazy"></p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261217124203303-2082039405.png" alt="" loading="lazy"></p>
+<p>算两个字节：QoS 1、NL=1、RAP=0、RH=1 → bits 0~1=<code>01</code>、bit 2=<code>1</code>、bit 3=<code>0</code>、bits 4~5=<code>01</code>，合成 <code>00010101</code> = <code>0x15</code>（21）；QoS 2、NL=0、RAP=1、RH=2 → 合成 <code>00101010</code> = <code>0x2A</code>（42）。抓包看到 <code>0x2A</code>，就能直接读出这组取值。</p>
+<h2 id="34-容易混淆的三对">3.4 容易混淆的三对</h2>
+<ul>
+<li><strong>RAP 与 Retain Handling</strong>：前者管转发普通消息时 RETAIN 位取什么，后者管订阅那一刻补不补发。「RAP=0 就收不到保留消息」是错的。</li>
+<li><strong>Maximum QoS 与请求 / 授予 QoS</strong>：3.1.1 的请求 QoS 既是授权依据又是投递上限；5.0 把两者分开，排查时分别看 SUBACK 的 <code>ResultCode</code> 与回调实收 QoS。</li>
+<li><strong>No Local 与共享订阅</strong>：No Local 是同一 ClientID 自过滤，共享订阅是组内竞争消费，目标冲突。OASIS MQTT v5.0 §3.8.3.1 明确写着「It is a Protocol Error to set the No Local bit to 1 on a Shared Subscription」，没有例外。</li>
+</ul>
+<h2 id="35-订阅选项与订阅标识符-8-列速查表">3.5 订阅选项与订阅标识符 8 列速查表</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261217124206903-1035891275.png" alt="" loading="lazy"></p>
+<h2 id="36-协议条文与-mqttnet-写法对照">3.6 协议条文与 MQTTnet 写法对照</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261217124210078-1907507741.png" alt="" loading="lazy"></p>
+<p>四维选项挂在<strong>每条过滤器</strong>（<code>MqttTopicFilter</code>）上，<code>SubscriptionIdentifier</code> 挂在<strong>整个 SUBSCRIBE 选项</strong>（<code>MqttClientSubscribeOptions</code>）上，与协议一致：标识符是报文级属性，一个报文一个值。想要一条连接上 N 个不同标识符，就发 N 次 SUBSCRIBE。以上方法名沿用 MQTTnet 4.x 的公开 API 命名，在 5.2.0.1603 下待编译验证（<code>net10.0</code> 控制台项目引用该版本后直接编译 4.2 的程序）；若 <code>WithSubscriptionIdentifier</code> 不存在，改为先 <code>Build()</code> 得到 <code>MqttClientSubscribeOptions</code>，再直接给 <code>SubscriptionIdentifier</code> 属性赋值，语义相同。</p>
+<h1 id="四亲手验证单连接多路订阅用标识符分流">四、亲手验证：单连接多路订阅用标识符分流</h1>
+<h2 id="41-数据结构与边界">4.1 数据结构与边界</h2>
+<p>Broker 侧路由表是一棵订阅树，每个过滤器叶子节点挂一份订阅集合，每条订阅记着会话引用、选项字节和可选的标识符；客户端侧 MQTTnet 在 <code>MqttApplicationMessage</code> 上暴露 <code>SubscriptionIdentifiers</code>（<code>uint</code> 集合），回调里直接读取，业务侧维护一张「标识符 → 处理器」的对照表。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261217124213335-2064736384.png" alt="" loading="lazy"></p>
+<h2 id="42-验证程序">4.2 验证程序</h2>
+<p>程序按 .NET 10（<code>net10.0</code>）、MQTTnet 5.2.0.1603、EMQX 5.0.26（MQTT 端口 1883，Dashboard 端口 18083）编写：一条连接、三次 SUBSCRIBE，各带一个标识符（1 / 2 / 3），一个回调按标识符分流。命名空间：客户端类型（<code>MqttClientFactory</code>、<code>IMqttClient</code>、两个 <code>OptionsBuilder</code>、<code>MqttApplicationMessage</code>）全在 <code>MQTTnet</code> 根命名空间，没有 4.x 的 <code>MQTTnet.Client</code>；<code>MqttProtocolVersion</code> 在 <code>MQTTnet.Formatter</code>；<code>MqttQualityOfServiceLevel</code>、<code>MqttRetainHandling</code>、<code>MqttClientSubscribeResultCode</code> 在 <code>MQTTnet.Protocol</code>。下面的命令在 PowerShell 里把项目、包和 Broker 一次准备好：</p>
+<pre><code class="language-powershell"># 新建 net10.0 控制台项目
+dotnet new console -n SubRouter
+# 进入项目目录，后续命令都在这个目录里执行
+cd SubRouter
+# 引用 MQTTnet 5.2.0.1603（目标框架 net10.0/net8.0）
+dotnet add package MQTTnet --version 5.2.0.1603
+# 启动 EMQX 5.0.26（纯 ASCII 路径副本），MQTT 监听 1883，Dashboard 监听 18083
+&amp; "D:/Software/Portable/1500-MQTT/emqx-5.0.26-windows-amd64/bin/emqx.cmd" start
+# 确认 Broker 已就绪，返回 pong 即正常
+&amp; "D:/Software/Portable/1500-MQTT/emqx-5.0.26-windows-amd64/bin/emqx.cmd" ping
+# 确认 1883 已在本机监听
+Get-NetTCPConnection -LocalPort 1883 -State Listen
+# 把下文的 Program.cs 覆盖进项目后编译运行
+dotnet run
+# 不确定 emqx 子命令的参数时，用 ctl 自带的帮助自查
+&amp; "D:/Software/Portable/1500-MQTT/emqx-5.0.26-windows-amd64/bin/emqx.cmd" ctl
+</code></pre>
+<pre><code class="language-csharp">using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using MQTTnet;
+using MQTTnet.Formatter;
+using MQTTnet.Protocol;
+
+// 订阅契约常量：标识符一旦启用，就不能再分配给别的订阅
+public static class SubIds
+{
+    // 遥测实时流
+    public const uint Telemetry = 1;
+
+    // 设备状态快照，订阅即补发
+    public const uint DeviceState = 2;
+
+    // 告警事件，仅新订阅补发
+    public const uint AlarmEvent = 3;
+}
+
+// 一条订阅的全部选项与它的业务含义，评审时按行对照
+public sealed record SubscriptionPlan(
+    string TopicFilter,
+    MqttQualityOfServiceLevel MaxQoS,
+    bool NoLocal,
+    bool RetainAsPublished,
+    MqttRetainHandling RetainHandling,
+    uint SubscriptionIdentifier,
+    string Contract);
+
+public static class Program
+{
+    // 标识符 → 业务处理器
+    private static readonly ConcurrentDictionary&lt;uint, Action&lt;MqttApplicationMessage&gt;&gt; Routes = new();
+
+    public static async Task Main()
+    {
+        // 5.x 没有 MqttFactory，客户端统一从 MqttClientFactory 创建
+        var factory = new MqttClientFactory();
+        // using 保证进程退出前释放客户端资源
+        using var client = factory.CreateMqttClient();
+
+        // 唯一的接收回调：按标识符分流，回调里不做阻塞操作
+        client.ApplicationMessageReceivedAsync += e =&gt;
+        {
+            Dispatch(e.ApplicationMessage);
+            return Task.CompletedTask;
+        };
+
+        // 显式写 V500：MQTTnet 5.x 默认就是 5.0，写出来是为了阅读和评审
+        var connectOptions = new MqttClientOptionsBuilder()
+            .WithTcpServer("127.0.0.1", 1883)
+            .WithProtocolVersion(MqttProtocolVersion.V500)
+            .WithClientId("router-01")
+            .Build();
+
+        try
+        {
+            // 连接失败（Broker 未启动、端口不对）会在这里抛异常，直接暴露原因
+            await client.ConnectAsync(connectOptions);
+
+            // 三条路由分别对应三个业务处理器
+            Routes[SubIds.Telemetry] = m =&gt; Console.WriteLine("  → 遥测业务：写入时序库");
+            Routes[SubIds.DeviceState] = m =&gt; Console.WriteLine("  → 状态业务：更新本地缓存");
+            Routes[SubIds.AlarmEvent] = m =&gt; Console.WriteLine("  → 告警业务：去重后触发通知");
+
+            // 订阅契约：每条订阅的选项与业务含义写在一起
+            var plans = new List&lt;SubscriptionPlan&gt;
+            {
+                // 遥测：RH=2，订阅时不补发历史快照
+                new("dev/+/telemetry", MqttQualityOfServiceLevel.AtLeastOnce,
+                    NoLocal: false, RetainAsPublished: false,
+                    MqttRetainHandling.DoNotSend, SubIds.Telemetry,
+                    "遥测实时流：不要历史快照"),
+                // 设备状态：RH=0，订阅即拿最新值
+                new("dev/+/state", MqttQualityOfServiceLevel.AtLeastOnce,
+                    NoLocal: false, RetainAsPublished: false,
+                    MqttRetainHandling.SendAtSubscribe, SubIds.DeviceState,
+                    "设备状态：订阅即拿最新值，靠 RETAIN 位区分快照与实时"),
+                // 告警：RH=1，仅新订阅补发，重连不重灌
+                new("dev/+/alarm", MqttQualityOfServiceLevel.AtLeastOnce,
+                    NoLocal: false, RetainAsPublished: false,
+                    MqttRetainHandling.SendIfSubscriptionIsNew, SubIds.AlarmEvent,
+                    "告警事件：仅新订阅补发，重连不重灌"),
+            };
+
+            // 一个 SUBSCRIBE 报文只能带一个标识符，所以三条订阅分三次发
+            foreach (var plan in plans)
+            {
+                // 标识符挂在报文级选项上，四维选项挂在过滤器上
+                var options = new MqttClientSubscribeOptionsBuilder()
+                    .WithSubscriptionIdentifier(plan.SubscriptionIdentifier)
+                    .WithTopicFilter(f =&gt; f
+                        .WithTopic(plan.TopicFilter)
+                        .WithQualityOfServiceLevel(plan.MaxQoS)
+                        .WithNoLocal(plan.NoLocal)
+                        .WithRetainAsPublished(plan.RetainAsPublished)
+                        .WithRetainHandling(plan.RetainHandling))
+                    .Build();
+
+                // SubscribeAsync 只收 MqttClientSubscribeOptions；标识符为 0 等协议错误会在这里抛异常
+                var ack = await client.SubscribeAsync(options);
+                // 逐条读 SUBACK，判授权用 ResultCode，不是 ReasonCode
+                foreach (var item in ack.Items)
+                {
+                    Console.WriteLine($"[SUB] id={plan.SubscriptionIdentifier} {item.TopicFilter.Topic} → {item.ResultCode}");
+                }
+            }
+
+            // 自测：同连接往遥测主题发一条 QoS 1 消息。三条订阅都没开 No Local，所以自己能收到
+            await client.PublishStringAsync("dev/001/telemetry", "{\"temp\":25}",
+                MqttQualityOfServiceLevel.AtLeastOnce);
+            // 等待投递到达，回调在后台线程触发
+            await Task.Delay(1000);
+        }
+        finally
+        {
+            // 无论中间是否出错，只要连接还在就主动断开，Broker 侧会话按会话过期时间清理
+            if (client.IsConnected)
+            {
+                await client.DisconnectAsync();
+            }
+        }
+    }
+
+    private static void Dispatch(MqttApplicationMessage message)
+    {
+        // 读投递 PUBLISH 上携带的全部标识符
+        var ids = message.SubscriptionIdentifiers;
+        Console.WriteLine($"[RECV] topic={message.Topic} retain={message.Retain} qos={message.QualityOfServiceLevel}");
+
+        // 没带标识符：协议协商成了 3.1.1，或通道上有 3.1.1 桥接，回退到按主题名分流
+        if (ids is null || ids.Count == 0)
+        {
+            Console.WriteLine("  未读到订阅标识符，走主题名分流");
+            return;
+        }
+
+        // 一条消息可能命中多条订阅，必须遍历整个集合
+        foreach (var id in ids)
+        {
+            Console.WriteLine($"  命中订阅标识符={id}");
+            // 标识符不在路由表里说明订阅表与代码不一致，跳过而不是抛异常
+            if (Routes.TryGetValue(id, out var handler))
+            {
+                try
+                {
+                    // 调用业务处理器
+                    handler(message);
+                }
+                catch (Exception ex)
+                {
+                    // 单条处理失败不影响其他路由
+                    Console.WriteLine($"  处理失败 id={id}: {ex.Message}");
+                }
+            }
+        }
+    }
+}
+</code></pre>
+<p>三个处理器在示例里只打印一行，真实项目里把这一行换成写时序库、更新缓存、去重后触发通知的调用。<strong>预期输出</strong>（Broker 上尚无设备状态的保留消息时）：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261217124223113-1986347049.png" alt="" loading="lazy"></p>
+<p>如果 Broker 上已有 <code>dev/001/state</code> 的保留消息，第二行订阅之后会先多出一条 <code>[RECV] topic=dev/001/state retain=True</code>，命中的标识符是 2——这就是 RH=0 在订阅写入路由表那一刻补发的快照。</p>
+<p>4.2 这份程序的实测结论（记录号 E-12）：标识符 1 / 2 / 3 与三条订阅一一对应，回调里读得到各自的标识符；往 <code>dev/001/telemetry</code> 发消息，回调只命中标识符 1。再加一条 <code>dev/001/#</code> 的订阅并给它标识符 4，同一条遥测消息会同时命中两条订阅，回调里的 <code>SubscriptionIdentifiers</code> 就是 <code>[1, 4]</code>。</p>
+<p><strong>判读</strong>：我判读这份输出时按这个顺序。先看 SUBACK——三条全部 <code>GrantedQoS1</code>，订阅都被接受。再看回调：标识符为 1，说明标识符随 PUBLISH 下发且回调可读；标识符为空，先查连接协商的是不是 5.0，再查订阅时有没有调用 <code>WithSubscriptionIdentifier</code>，最后查通道上有没有一段 3.1.1 桥接把属性丢了。一条消息带回多个标识符，说明它命中了同一连接上的多条订阅，这是正常现象，不是重复投递。最后两种情况：同连接发布后完全收不到 <code>[RECV]</code>，检查是否误开了 <code>WithNoLocal(true)</code>，或过滤器层级写错；授权 QoS 比请求低，读 SUBACK 的 <code>ResultCode</code>，是 Broker 按策略降了 Maximum QoS。</p>
+<h2 id="43-单连接多订阅的规模底数">4.3 单连接多订阅的规模底数</h2>
+<p>单连接一次订阅 100 个 <code>dev/{i}/telemetry</code> 主题（i = 0..99），全部 QoS 1：SUBACK 100/100 全部授予 <code>GrantedQoS1</code>，耗时 30.9 ms，客户端进程内存增量 896,240 B（约 0.85 MB）。这是单连接多订阅的一次实测（记录号 E-19），量的是<strong>客户端侧</strong>——MQTTnet 客户端为每条订阅付出的会话与缓冲开销；Broker 侧每条订阅的路由表开销是另一笔账，见 7.2。客户端侧容量估算按 1 万条档的 1.34 KB/条 计算，<strong>不要拿 100 条样本折算出的 8.75 KB/条去反推单条开销</strong>——小样本下内存分配器与路由表的预分配都摊在这 100 条上，折算出来的单条数字是虚高的。</p>
+<h2 id="44-上线前断言验证表">4.4 上线前断言验证表</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261217124226906-333150803.png" alt="" loading="lazy"></p>
+<h1 id="五生产落地8-种典型组合与四个场景">五、生产落地：8 种典型组合与四个场景</h1>
+<p>开关怎么选，取决于业务要不要首次快照、会不会自发自收、是否在转发链上。先看常见组合，再看四个典型场景。</p>
+<h2 id="51-8-种典型组合与适用场景">5.1 8 种典型组合与适用场景</h2>
+<p>组合按 <code>No Local / RAP / Retain Handling / Maximum QoS</code> 书写：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261217124230309-396867944.png" alt="" loading="lazy"></p>
+<p>三条配置纪律。第一，凡带 <code>$share</code> 的共享订阅 NL 必须为 0：协议把「共享订阅 + No Local=1」定义为协议错误，Broker 会拒绝订阅或断开连接（EMQX 5.0.26 下具体是哪种表现待验证）；共享订阅也不补发保留消息（待验证），所以组合 2 / 3 / 4 不能直接套到 <code>$share</code> 上。第二，RAP=1 只在「你是转发链的一环」时才需要，普通业务客户端设 1 的典型后果是下游把实时消息误当成状态快照存进缓存。第三，RH 选哪一档是「业务要不要首次快照」的判断题，选错不会报错，只会「该有的没有」或「不该有的来了」。</p>
+<h2 id="52-场景一自回环与桥接回环">5.2 场景一：自回环与桥接回环</h2>
+<ul>
+<li><strong>现象 A（单连接自回环）</strong>：网关用同一个 ClientID 既发布遥测又订阅同主题，回调把自发的数据当成外部输入重新入库，数据翻倍。</li>
+<li><strong>现象 B（桥接回环）</strong>：两个 Broker 桥接互联，A 的桥接订阅 B 的 <code>plant/#</code> 转发到 A，B 的桥接订阅 A 的 <code>plant/#</code> 转发到 B，一条消息在 A 发布后 A → B → A 无限循环，流量线性放大；多对桥接互联时才会指数放大。</li>
+<li><strong>归因</strong>：A 是同一条连接既发又订，No Local 未设，自己发布的消息被回投给自己；B 是两组桥接连接互相转发，ClientID 各不相同，No Local 比对不上。</li>
+<li><strong>配置 A（单连接自回环）</strong>：在对应过滤器上设 NL=1。<code>client</code> 是 4.2 中已连接的 <code>IMqttClient</code>：</li>
+</ul>
+<pre><code class="language-csharp">using System.Threading.Tasks;
+using MQTTnet;
+using MQTTnet.Protocol;
+
+// 单连接自回环：四维选项挂在过滤器上，标识符挂在这个报文级构建器上
+var sub = new MqttClientSubscribeOptionsBuilder()
+    .WithTopicFilter(f =&gt; f
+        // 网关自己上送遥测的主题，自己同时也订阅它
+        .WithTopic("dev/gw-01/telemetry")
+        // 投递按 QoS 1，与 4.2 的遥测订阅保持一致
+        .WithAtLeastOnceQoS()
+        // 同一条连接既发又订同主题时，打开 No Local 断掉自回环
+        .WithNoLocal(true))
+    .Build();
+
+// 发出 SUBSCRIBE；回调里读到 ResultCode 为 GrantedQoS1 即表示过滤器已带上 NL=1 落库
+var ack = await client.SubscribeAsync(sub);
+</code></pre>
+<ul>
+<li><strong>配置 B（桥接回环，两个方向都要做）</strong>：NL=1 对 B 不起作用，断环靠主题前缀改写：① B 侧的桥接把 A 的消息搬进 B 时加来源前缀，例如把 <code>plant/line1/temp</code> 改写成 <code>from-a/plant/line1/temp</code>，这条消息在 B 上不再匹配 <code>plant/#</code>；② A 侧从 B 拉回的桥接只订阅 <code>plant/#</code>，不订阅 <code>from-a/#</code>，B 侧改写过的消息不会被原路搬回 A；③ 反方向对称做一遍：A 侧加 <code>from-b/</code> 前缀，B 侧只订阅 <code>plant/#</code>。只改一个方向，另一个方向的回环照旧。更简单的做法是桥接只做单向，由业务层决定哪一侧是主站。</li>
+<li><strong>边界</strong>：No Local 只在同一 ClientID 的同一条连接上生效（3.1 已说明）。桥接两端若误用相同 ClientID，新连接会把旧连接踢下线，必须保证每条桥接连接使用唯一 ClientID。EMQX 的 MQTT 桥接订阅自带一组订阅选项，<code>auto_subscribe</code>（客户端上线时的自动订阅，与桥接无关）每条主题带 <code>qos</code> / <code>rh</code> / <code>rap</code> / <code>nl</code> 四个字段，字段名以 5.0.26 配置手册为准（待验证）。</li>
+</ul>
+<h2 id="53-场景二至四重连旧值指令通道透传-retain">5.3 场景二至四：重连旧值、指令通道、透传 RETAIN</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261217124237077-355322909.png" alt="" loading="lazy"></p>
+<h2 id="54-什么时候不该用以及评审三问">5.4 什么时候不该用，以及评审三问</h2>
+<p>不该用这条路径的情况：3.1.1 连接（后三维选项和标识符全不可用，MQTTnet 在 V311 连接下设置这些选项的行为见 9.2，待验证）；共享订阅 + No Local（协议禁止）；只需要实时消息时，RH=2 比 RH=1 更直接，不必依赖「订阅是否已存在」的会话状态；单订阅单回调或只有 2~3 条固定订阅时，标识符收益很低；「同一批消息在多个订阅者之间只投一份」是共享订阅的事，不是订阅选项能解决的；发布与订阅在两条不同 ClientID 的连接上时 No Local 无能为力，按 5.2 配置 B 处理；部分云厂商 Broker 会忽略部分订阅选项，上线前必须按 4.4 的表验证一遍。</p>
+<p>每条订阅在评审阶段回答三个问题，答案写进 <code>SubscriptionPlan.Contract</code> 字段（4.2 的程序已给）。这条字段连同四个选项值，就是一条订阅的「订阅契约」，评审时我按它逐条核对：</p>
+<ol>
+<li><strong>建立那一刻要不要保留消息快照？</strong> 要 → RH=0，且回调里按 <code>message.Retain</code> 分叉；只要第一次 → RH=1，前提是 clean start=false 的持久会话；不要 → RH=2，并明确「旧值由别的通道给」（如主动读影子）。</li>
+<li><strong>会不会收到本连接自己发布的消息？</strong> 会且不需要 → No Local=1（<code>$share</code> 除外）；需要自发自收 → No Local=0，并说明用途。</li>
+<li><strong>在转发链上吗？</strong> 在 → RAP=1，两端取值一致；不在 → RAP=0。</li>
+</ol>
+<p>三条反模式：<strong>全用默认值</strong>（QoS 0 / NL 0 / RAP 0 / RH 0，把「要不要快照」「会不会自收」全部推给运行期）；<strong>标识符当业务主键用</strong>（它是连接内的路由标签，不是业务主键，上限只有 268,435,455）；<strong>改 QoS 就直接重订阅</strong>（重订阅会触发 RH=1 的「是否新建订阅」判断，可能意外丢掉或重灌快照；四维选项绑定在单条过滤器上，重复下发同一过滤器的 SUBSCRIBE 会直接覆盖旧的选项配置，要改就整条订阅重新给全四个值）。</p>
+<h1 id="六三类订阅成功但不符合预期的故障归因">六、三类「订阅成功但不符合预期」的故障归因</h1>
+<p>订阅成功之后出的问题都落到三种表现：收不到、收重复、收到旧值。下面三类都按「现象 → 归因 → 规避 → 验证」走一遍，验证步骤的编号对应 4.4 的表。三类都排查完，再去怀疑 Broker。</p>
+<h2 id="61-收不到该来的没来">6.1 收不到：该来的没来</h2>
+<ul>
+<li><strong>现象</strong>：SUBACK 授予了 QoS，回调里却没有该来的消息。三种形态：(a) 同一连接往自己订阅的主题发消息，自己收不到；(b) 新连接上线后什么都没有，要等设备下一次上报才有数据；(c) 请求并授予的 QoS 高于消费者实际处理能力，消费者按 QoS 0 的语义写处理逻辑，重传与重复消息把流程卡住，看起来像收不到。</li>
+<li><strong>归因</strong>：(a) 该过滤器开了 No Local=1——网关单连接自收自发是设计意图，自测连接就是误配。(b) RH 设成了 2，首次快照被关掉，而设备上报周期又很长。(c) Maximum QoS 与消费者能力不匹配——授予的 QoS 永远不会高于请求值，问题不在 Broker 多给了，而在订阅要得太多。过滤器层级写错是另一个同样高发的原因。</li>
+<li><strong>规避</strong>：自测连接显式 <code>WithNoLocal(false)</code>，只有同一条连接自收自发的场景才设 true；需要快照的订阅不要用 RH=2；Maximum QoS 按消费者真实处理能力设。</li>
+<li><strong>验证</strong>：同连接发布一条后打印回调，没有输出即命中 No Local（第 1 项）；先手动发一条保留消息再订阅，看是否立刻收到（第 2、3 项）；对比 SUBACK 授权值与回调实收 QoS（第 5 项）。</li>
+</ul>
+<h2 id="62-收重复同一条消息来了两次">6.2 收重复：同一条消息来了两次</h2>
+<ul>
+<li><strong>现象</strong>：同一条消息在回调里出现两次，Payload 一模一样。</li>
+<li><strong>归因</strong>：(a) 同一连接上两条过滤器同时命中同一主题（例如同时订阅 <code>v1/a/+/telemetry</code> 与 <code>v1/a/#</code>），这是两条订阅各投一份的正常结果，<code>SubscriptionIdentifiers</code> 里有两个值就是「多路命中」的证据；(b) QoS 1 的正常重传——网络抖动导致 PUBACK 超时，Broker 重发；(c) 会话恢复后的离线队列重放。</li>
+<li><strong>规避</strong>：订阅表里登记重叠的过滤器，明确哪一条负责落库、哪一条只做辅助计算；业务按消息 ID 做幂等，不要依赖「只投一份」。</li>
+<li><strong>验证</strong>：打印 <code>SubscriptionIdentifiers</code>，两个值即两条订阅命中；退订其中一条后再发一次，看是否只剩一份。</li>
+</ul>
+<h2 id="63-收到旧值三天前的状态当成当前值">6.3 收到旧值：三天前的状态当成当前值</h2>
+<ul>
+<li><strong>现象</strong>：订阅成功后收到一条很早之前的值，被当成当前状态处理；或重连之后涌入一批旧值。</li>
+<li><strong>归因</strong>：先看回调里这条旧值的 <code>Retain</code> 位。是 True，多半是 RH=0 补发的保留快照，而回调没有区分快照与实时。是 False 却仍然旧，查订阅侧是不是开了 RAP=1——转发消息的 RETAIN 位被原样保留，下游把一条带 RETAIN 的实时消息误当成新的状态快照覆盖了本地缓存。两种都不是，再看保留消息本身有没有清干净。</li>
+<li><strong>规避</strong>：回调里按 <code>message.Retain</code> 分叉——True 当快照处理（只更新缓存，不触发告警），False 当实时事件处理；RAP=0 时这个判断是可靠的，这也是我建议大多数业务采用的配置。RAP=1 时 RETAIN 位不能再当「快照」的判据，改用到达时机区分（订阅成功后首秒内到达的当快照），或在 payload 里带发布时间戳按时间戳判断新旧。要不要快照按 5.4 的第一问决定。</li>
+<li><strong>验证</strong>：订阅成功后统计第一秒内 <code>Retain=True</code> 的条数（第 3 项）；抓包看补发 PUBLISH 的 RETAIN 位；把 RH 改成 2 后重订阅，确认不再出现旧值（第 2 项）。</li>
+</ul>
+<h2 id="64-从现象反查开关">6.4 从现象反查开关</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261217124239935-1799745528.png" alt="" loading="lazy"></p>
+<h2 id="65-其余高频坑点">6.5 其余高频坑点</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261217124243551-1407452933.png" alt="" loading="lazy"></p>
+<h1 id="七性能与开销">七、性能与开销</h1>
+<h2 id="71-开销构成与观测方法">7.1 开销构成与观测方法</h2>
+<ul>
+<li><strong>选项字节</strong>：每条订阅多 1 字节，万级订阅多 10 KB 级订阅报文，可以忽略。</li>
+<li><strong>订阅标识符</strong>：每条订阅多一个变长整数属性（1~4 字节），万级订阅多 10~40 KB 级会话状态。</li>
+<li><strong>CPU</strong>：每条命中订阅多几次位判断，加上 No Local 的 ClientID 比对、Maximum QoS 取 min、消息克隆。按机制推断，这部分相对路由匹配可以忽略（待实测：EMQX 5.0.26 下 NL=0 与 NL=1 各压一轮同主题投递，比较 Broker CPU 占用）。</li>
+<li><strong>网络</strong>：PUBLISH 报文随命中的订阅数增加标识符，一条消息命中越多订阅，报文越大。</li>
+<li><strong>补发成本</strong>：RH=0 的保留消息补发才是 RH 的主要成本——匹配大量保留消息时，订阅建立瞬间的投递量可能瞬间打满客户端接收队列。</li>
+</ul>
+<p>观测手段有四个：读 SUBACK 的 <code>ResultCode</code> 确认授权 QoS；回调日志打印 <code>SubscriptionIdentifiers</code> 与 <code>Retain</code> 位；EMQX Dashboard（本机端口 18083）的客户端详情页查看单条订阅的 NL / RAP / RH 值（5.0.26 的具体菜单路径待验证）；对照组撇清变量——带与不带标识符看投递份数是否变化，1 条与 100 条订阅看客户端内存的贡献，RH=0 与 RH=2 看首秒消息量。文中引用的客户端侧数字（E-19）来自一次本机回环实测：MQTT 5.0 连接、MQTTnet 5.2.0.1603（<code>net10.0</code>）、EMQX 5.0.26，内存按进程 total 的增量计。下面的阶梯脚本用进程工作集复现，只用于观察随订阅条数变化的趋势，档位本身不代表平台上限：</p>
+<pre><code class="language-csharp">using System;
+using System.Diagnostics;
+using System.Linq;
+using System.Threading.Tasks;
+using MQTTnet;
+using MQTTnet.Formatter;
+using MQTTnet.Protocol;
+
+// 5.x 没有 MqttFactory，客户端统一从 MqttClientFactory 创建
+var factory = new MqttClientFactory();
+// using 保证进程退出前释放客户端资源
+using var client = factory.CreateMqttClient();
+
+try
+{
+    // 显式按 5.0 连接本机 EMQX，不依赖 5.x 的默认协议版本，便于阅读
+    await client.ConnectAsync(new MqttClientOptionsBuilder()
+        .WithTcpServer("127.0.0.1", 1883)
+        .WithProtocolVersion(MqttProtocolVersion.V500)
+        .WithClientId("bench-sub-01")
+        .Build());
+
+    // 阶梯订阅：1 / 10 / 100 / 1000 条 dev/{i}/telemetry，全部请求 QoS 1
+    foreach (var n in new[] { 1, 10, 100, 1000 })
+    {
+        // 每档新建一个构建器，只装本档的过滤器
+        var builder = new MqttClientSubscribeOptionsBuilder();
+        for (var i = 0; i &lt; n; i++)
+        {
+            // 每条过滤器单独请求 QoS 1
+            builder.WithTopicFilter(f =&gt; f
+                .WithTopic($"dev/{i}/telemetry")
+                .WithAtLeastOnceQoS());
+        }
+
+        // 订阅前记录工作集，与订阅后相减得到本档的内存增量
+        var memBefore = Process.GetCurrentProcess().WorkingSet64;
+        // 计时只包住 SubscribeAsync，不含构建报文的时间
+        var sw = Stopwatch.StartNew();
+        var ack = await client.SubscribeAsync(builder.Build());
+        sw.Stop();
+        var memAfter = Process.GetCurrentProcess().WorkingSet64;
+
+        // 判授权用 ResultCode，不是 ReasonCode
+        var granted = ack.Items.Count(x =&gt; x.ResultCode == MqttClientSubscribeResultCode.GrantedQoS1);
+        var delta = memAfter - memBefore;
+        // 工作集增量只反映趋势，不作为登记值
+        Console.WriteLine($"{n} 条订阅 → 授予 {granted}/{n}，耗时 {sw.ElapsedMilliseconds} ms，"
+            + $"工作集增量 {delta} B（{delta / 1024.0 / 1024.0:F2} MB）");
+    }
+}
+finally
+{
+    // 只要连接还在就主动断开，Broker 侧会话按会话过期时间清理
+    if (client.IsConnected)
+    {
+        await client.DisconnectAsync();
+    }
+}
+</code></pre>
+<h2 id="72-实测数据与容量红线">7.2 实测数据与容量红线</h2>
+<p>客户端侧与 Broker 侧是两笔账，分开算：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261217124249934-1134702793.png" alt="" loading="lazy"></p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261217124253164-1747234656.png" alt="" loading="lazy"></p>
+<p>实测只覆盖 100 条档一个样本，10 条与 1000 条档没有记录数字，拐点是否出现、出现在哪一档，目前没有数据（待验证）。容量红线按已有的数字给：</p>
+<ul>
+<li><strong>客户端进程内存预算 = 该连接订阅条数 × 1.34 KB/条</strong>（E-19，1 万条档）：订 100 条约增加 0.13 MB，订 1 万条约 13.4 MB。</li>
+<li><strong>Broker 侧内存预算 = 总订阅数 × 约 1.7 KB/条</strong>（按 E-16 的 1,000,001 订阅与 1683.1 MB 折算），这是全 Broker 订阅总数，不是单个连接的数字。</li>
+<li><strong>内存警戒线按内存设，不按延迟设</strong>：百万订阅档的 P99 仍只有 5.99 ms（E-16），「延迟没坏」不能当成「容量还够」，估算值逼近可用内存上限时先扩容或压订阅数，不要等到 OOM。</li>
+<li>单个 SUBSCRIBE 报文不能超过 Broker 的最大报文长度，大批量主题分批订阅；一条消息命中上千订阅时会携带上千个标识符，业务上要避免单条消息命中大量过滤器。</li>
+<li>8.75 KB/条是分配器与预分配摊在 100 条上的假象，不要反推单条开销。选项开关本身对吞吐的影响（RAP=0 与 RAP=1 的投递成本差、No Local 每次投递做 ClientID 比对的开销）尚未实测，按机制推断写，专项实测待补。</li>
+</ul>
+<h2 id="73-监控指标与告警">7.3 监控指标与告警</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261217124256951-1302886146.png" alt="" loading="lazy"></p>
+<h1 id="八横向对比单连接分流的三条路">八、横向对比：单连接分流的三条路</h1>
+<p>「一条连接订阅 100 个 Topic，怎么知道消息来自哪条订阅」有三种解法，各有适用面：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261217124300198-1673756099.png" alt="" loading="lazy"></p>
+<p>换成业务代码来做同样两件事——按主题名分流、自己过滤自回环——不受协议版本限制，但边界场景容易写漏。协议层做法（标识符分流、No Local）必须 MQTT 5.0，逻辑由 Broker 与 SDK 保证，代价只是标识符让 PUBLISH 多几个字节，No Local 不增加报文开销。过滤器数量少、又必须兼容 3.1.1 时用方案 A；过滤器数量多、层级还会演进时用方案 C；方案 B 只适合层级短、过滤器少的过渡期——它的每一次层级变更都是一次「静默错投」的机会，而方案 C 把分流判据从「主题名长什么样」换成了「订阅时发的那个数字」，层级再改也不用动回调。</p>
+<h1 id="九版本演进与兼容差异">九、版本演进与兼容差异</h1>
+<p>从 3.1.1 到 5.0，订阅从一个 QoS 长成四维开关加一个标识符；MQTTnet 4.x→5.x 又把默认协议版本换了。四个版本点的差异、对现网的影响与升级注意：</p>
+<h2 id="91-版本差异">9.1 版本差异</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261217124303758-349220767.png" alt="" loading="lazy"></p>
+<p>一个常见困惑：「为什么同一份代码，连 3.1.1 时一切正常，切到 5.0 后收不到旧状态了？」因为 3.1.1 本来就永远补发保留消息，而切到 5.0 后有人在客户端库里把 RH 显式设成了 2。</p>
+<h2 id="92-mqttnet-在-v311-连接下的硬约束待验证">9.2 MQTTnet 在 V311 连接下的硬约束（待验证）</h2>
+<p>按 MQTTnet 5.2 的订阅选项校验器实现，V311 连接下若设置了 <code>SubscriptionIdentifier</code> 不为 0、任一过滤器的 <code>NoLocal</code> / <code>RetainAsPublished</code> 为 true、或 <code>RetainHandling</code> 不等于 <code>SendAtSubscribe</code>，校验器会直接抛出 <code>NotSupportedException</code>，而不是静默忽略。这一条未在 5.2.0.1603 上实际运行验证，验证程序如下（API 写法沿用 4.x 命名，编译与运行结果待验证）：</p>
+<pre><code class="language-csharp">using System;
+using System.Threading.Tasks;
+using MQTTnet;
+using MQTTnet.Formatter;
+
+// 验证 MQTTnet 在 V311 连接下如何处理 5.0 才有的订阅选项
+public static class V311Probe
+{
+    public static async Task Main()
+    {
+        // 5.x 没有 MqttFactory，客户端统一从 MqttClientFactory 创建
+        var factory = new MqttClientFactory();
+        // using 保证进程退出前释放客户端资源
+        using var client = factory.CreateMqttClient();
+
+        try
+        {
+            // 显式按 3.1.1 连接：5.x 默认协商 5.0，不写这一行就测不到 V311 分支
+            await client.ConnectAsync(new MqttClientOptionsBuilder()
+                .WithTcpServer("127.0.0.1", 1883)
+                .WithProtocolVersion(MqttProtocolVersion.V311)
+                .WithClientId("v311-probe")
+                .Build());
+
+            // 在 3.1.1 连接上设置 No Local，观察是抛异常、静默忽略还是被 Broker 拒绝
+            // 构建与订阅都放在 try 里：校验器可能在 Build() 或 SubscribeAsync 任一处抛出
+            var options = new MqttClientSubscribeOptionsBuilder()
+                .WithTopicFilter(f =&gt; f
+                    .WithTopic("probe/t")
+                    .WithNoLocal(true))
+                .Build();
+            var ack = await client.SubscribeAsync(options);
+
+            // 没抛异常则逐条打印授权结果，ResultCode 说明 Broker 实际怎么处理
+            foreach (var item in ack.Items)
+            {
+                Console.WriteLine($"{item.TopicFilter.Topic} → {item.ResultCode}");
+            }
+        }
+        catch (NotSupportedException ex)
+        {
+            // 校验器拒绝：5.0 选项不能用于 V311 连接
+            Console.WriteLine($"NotSupportedException: {ex.Message}");
+        }
+        catch (Exception ex)
+        {
+            // 其他异常同样记录，作为判断依据
+            Console.WriteLine($"{ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            // 只要连接还在就主动断开
+            if (client.IsConnected)
+            {
+                await client.DisconnectAsync();
+            }
+        }
+    }
+}
+</code></pre>
+<p>若运行结果确为抛出异常，这类代码在 3.1.1 分支上会直接崩，升级客户端 SDK 前先把协议版本分支理清楚。</p>
+<h2 id="93-集群下的订阅标识符机制推断与升级路径">9.3 集群下的订阅标识符（机制推断）与升级路径</h2>
+<p>单节点上，标识符随订阅记录写在路由表里，投递时自然带上。集群下订阅可能落在节点 A、消息由节点 B 收到并路由。按 EMQX 的路由模型推断，节点间同步的是订阅关系（过滤器、选项、ClientID、所在节点），跨节点转发时由最终投递节点按接收端的订阅填入标识符，所以同一条消息在不同客户端连接上带的是各自的标识符；节点故障导致订阅迁移时，标识符随订阅一起迁移。这一项在 EMQX 5.0.26 集群上没有做过单因素实测，上线前应在目标集群上按 4.4 第 6 项验证一遍。能确定的是：标识符是连接本地的，别的客户端看不到，也不该依赖它。</p>
+<p>升级路径的最小改动分两步：把「请求 QoS」一列升级成「选项字节四列」，逐条订阅按订阅契约填值；分流逻辑从「按主题名判断」换成「给每条订阅发标识符、回调按标识符查表」。先补标识符做分流，再补开关治理回环与补发，各自的验证判据见 4.4。</p>
+<h1 id="十小结与下一篇">十、小结与下一篇</h1>
+<ol>
+<li>四项开关的「默认行为」都是最兼容旧行为的取值（Maximum QoS 2 表示不降级、NL=0、RAP=0、RH=0），协议没有替你填默认值，是客户端库在填（MQTTnet 的构建器不写 QoS 时是 0，待验证），生产环境必须按订阅契约逐条显式写出来。</li>
+<li>只有 Retain Handling 是「订阅写入路由表那一刻一次性生效」，Maximum QoS、No Local、RAP 每次投递都要重算：怀疑补发翻 SUBSCRIBE 那一刻的记录，怀疑降级、回环、RETAIN 位翻每一条投递。</li>
+<li>No Local 按 ClientID 比对，只在同一条连接上生效；桥接回环要靠主题前缀改写来断，且两个方向都要改；共享订阅上 No Local 必须为 0。</li>
+<li>Retain Handling=1 是持久会话重连场景的正确选择，前提是 clean start=false；补发的保留消息 RETAIN 恒为 1，不受 RAP 控制。</li>
+<li>Subscription Identifier 不是第五个开关，是回调分流工具：一条消息命中多条订阅时会带回多个标识符，必须遍历整个集合。</li>
+<li>Maximum QoS 只约束这一条订阅的下行投递 QoS，投递 QoS = min(发布 QoS, Maximum QoS)；授予值不会高于请求值，也不会反向压低发布端。</li>
+<li>客户端进程内存按「该连接订阅数 × 1.34 KB/条」估，Broker 侧按「总订阅数 × 约 1.7 KB/条」估，警戒线按内存设，不按延迟设。</li>
+<li>MQTT 3.1.1 不支持 No Local / RAP / Retain Handling 与订阅标识符，回环过滤、快照控制、消息分流全部要在业务层实现；MQTTnet 在 V311 连接下设置这些选项会直接抛异常（待验证）。</li>
+</ol>
+<p><strong>下一篇：百万订阅下 Broker 为什么内存先炸：订阅风暴的成因与治理</strong></p>
+<p>这一篇讲的是「一条订阅怎么配」，下一篇把视角放大到「一万条订阅同时进来时 Broker 怎么扛」：订阅数、层级、通配符如何一起放大路由表的内存占用；设备重连抖动如何演变成一次订阅风暴；百万订阅的内存数字与容量估算公式；以及配额、退订、重连去抖三类治理手段。这一篇的客户端侧 1.34 KB/条 与 Broker 侧百万订阅的内存数字都是下一篇估算公式的输入项。</p>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-22 11:03">2026-12-22 11:03</span>&nbsp;
+<a href="https://www.cnblogs.com/hugogoos">IT规划师</a>&nbsp;
+阅读(<span id="post_view_count">74</span>)&nbsp;
+评论(<span id="post_comment_count">1</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24001337);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fhugogoos%2Fp%2F24001337&amp;targetId=24001337&amp;targetType=0" target="_blank">举报</a>
+</div>
+        

@@ -1,0 +1,369 @@
+
+	<h1 class="postTitle"><a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/yinjia/p/24032091" title="发布于 2026-12-22 11:19">
+    
+
+    <span role="heading" aria-level="2">【高阶语法篇11-面向对象与魔法方法】动态属性拦截：`__getattr__` 与 `__setattr__` 的巧妙应用</span>
+    
+
+</a>
+</h1>
+	<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>上一篇把「对象怎么出生」讲完了。这一篇往下走一步：对象出生之后，每一次 <code>obj.x</code> 的读、每一次 <code>obj.x = v</code> 的写，都要先过一道闸门。</p>
+<p>很多人对这两个方法的第一印象是「拦截所有属性访问」——<strong>这个印象是错的</strong>。<code>__getattr__</code> 不拦任何已存在的属性，它只是在「查无此属性」之后被叫来的兜底回调；<code>__setattr__</code> 才是每一次赋值都拦。先把这件事搞清，后面那些「<code>hasattr</code> 永远是 True」「property 的校验突然失效」「为什么一赋值就 <code>RecursionError</code>」就都能解释了。</p>
+<hr>
+<h2 id="引言给响应对象加了个别名hasattr-全乱了">引言：给响应对象加了个「别名」，<code>hasattr</code> 全乱了</h2>
+<p>一个真实需求：老代码里字段叫 <code>caseId</code>，新模型改成了 <code>case_id</code>。为了不改调用方，有人给模型加了个 <code>__getattr__</code> 做兼容：</p>
+<pre><code class="language-python">class ApiResponse:
+    def __init__(self, data: dict):
+        self._data = data
+
+    def __getattr__(self, name):
+        return self._data.get(name)      # 想省事：没有就返回 None
+</code></pre>
+<p>看着挺顺，直到某天：</p>
+<pre><code class="language-python">if hasattr(resp, "next_page"):        # 永远为 True
+    ...
+resp.note                             # 拼错了，不报错，静静返回 None
+</code></pre>
+<p>问题出在：<code>__getattr__</code> 里找不到时返回了 <code>None</code>，而不是抛 <code>AttributeError</code>。<strong>解释器判断「属性不存在」的唯一依据就是 <code>AttributeError</code></strong>——你不抛，它就当「这个属性真的存在，值就是 <code>None</code>」。于是 <code>hasattr</code> 永远为真、<code>getattr(resp, "x", default)</code> 永远拿不到 default、拼错字段名永远不会暴露。</p>
+<p>这个坑在第五节「坑 3」展开。先从头看一次 <code>obj.x</code> 到底是怎么被找到的。</p>
+<h2 id="一objx-的完整查找链">一、<code>obj.x</code> 的完整查找链</h2>
+<p>读一次属性，走的是 <code>type(obj).__getattribute__(obj, "x")</code>。默认实现按固定顺序找四个地方：</p>
+<ol>
+<li><strong>类型上的数据描述符</strong>（定义了 <code>__set__</code> 的描述符）：带 setter 的 <code>property</code>、<code>__slots__</code> 的成员描述符；</li>
+<li><strong>实例字典</strong> <code>obj.__dict__</code>：普通赋值写进去的字段；</li>
+<li><strong>类型上的类属性 / 非数据描述符</strong>：方法、类变量、只读 <code>property</code>；</li>
+<li>以上都没命中 → 抛 <code>AttributeError</code> → <strong>这时才调用 <code>__getattr__(self, "x")</code></strong>（如果类里定义了的话）。<br>
+<img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261221092521175-1436592351.png" alt="image" loading="lazy"><br>
+三个由此得来的结论，值得单独记住：</li>
+</ol>
+<ul>
+<li><strong><code>__getattr__</code> 对已存在的属性不生效</strong>。实例字典里有、类属性上有、property 能取到，它都轮不上。它是「异常后的回调」，<strong>不在查找链上</strong>；</li>
+<li><strong>数据描述符优先级最高</strong>。带 setter 的 property 会盖住实例字典里的同名值；只读 property（无 setter）属于第三档，挡不住 <code>obj.__dict__</code> 里的同名值；</li>
+<li><strong>property 里抛 <code>AttributeError</code> 会静默落到 <code>__getattr__</code></strong>。因为 <code>__getattribute__</code> 收到 <code>AttributeError</code> 后同样会去调 <code>__getattr__</code>——property 的「内部错误」就这样被兜底吃掉了（坑 6）。</li>
+</ul>
+<blockquote>
+<p>顺便澄清一个常见误传：在 <code>__getattr__</code> 里写 <code>self.__dict__</code> <strong>不会</strong>递归。<code>__dict__</code> 是类型上的 getset 描述符，第 1 步就命中了。真正会递归的是访问「实例字典没有、类型上也没有」的那个属性，见坑 2。</p>
+</blockquote>
+<hr>
+<h2 id="二一个只兜底一个每次都拦">二、一个只兜底，一个每次都拦</h2>
+<p>把四个钩子放在一起对照：</p>
+<table>
+<thead>
+<tr>
+<th>钩子</th>
+<th>触发时机</th>
+<th>默认实现做什么</th>
+<th>建议</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>__getattribute__</code></td>
+<td><strong>每一次</strong>读 <code>obj.x</code></td>
+<td>按上面四步查找</td>
+<td>别重写，写框架才用</td>
+</tr>
+<tr>
+<td><code>__getattr__</code></td>
+<td>读<strong>失败</strong>（<code>AttributeError</code>）之后</td>
+<td>没有默认实现，不定义就继续抛</td>
+<td>兜底 / 懒加载 / 兼容旧名</td>
+</tr>
+<tr>
+<td><code>__setattr__</code></td>
+<td><strong>每一次</strong>写 <code>obj.x = v</code>（含 <code>__init__</code> 里）</td>
+<td>先查描述符（property setter），否则写 <code>__dict__</code></td>
+<td>校验 / 追踪 / 规范化</td>
+</tr>
+<tr>
+<td><code>__delattr__</code></td>
+<td>每一次 <code>del obj.x</code></td>
+<td>从 <code>__dict__</code> 删</td>
+<td>很少重写</td>
+</tr>
+</tbody>
+</table>
+<p><img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261221092551409-530185798.png" alt="image" loading="lazy"><br>
+一句话：<strong>读是「先查，失败才兜底」，写是「先拦，拦完再落库」</strong>。</p>
+<p><code>__setattr__</code> 的默认实现（<code>object.__setattr__</code>）本身已经包含了一步描述符判断——这正是模板里永远写 <code>super().__setattr__(name, value)</code> 的原因：它会先看类型上有没有数据描述符（property setter 就调它），没有才写 <code>self.__dict__[name]</code>。直接写 <code>self.__dict__[name] = value</code> 等于把这一步扔了，坑 4 讲。</p>
+<hr>
+<h2 id="三__getattr__-的四个巧妙应用">三、<code>__getattr__</code> 的四个巧妙应用</h2>
+<h3 id="用法-1懒解析代理">用法 1：懒解析代理</h3>
+<p>对象创建时只存原始数据，第一次取值才解析：</p>
+<pre><code class="language-python">import json
+
+class LazyResponse:
+    def __init__(self, raw: str):
+        self._raw = raw
+        self._parsed = None
+        self._parse_times = 0
+
+    def _ensure_parsed(self) -&gt; dict:
+        if self._parsed is None:
+            self._parsed = json.loads(self._raw)
+            self._parse_times += 1
+        return self._parsed
+
+    def __getattr__(self, name):
+        data = self._ensure_parsed()
+        if name in data:
+            return data[name]
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+</code></pre>
+<p>要点：字段不在实例字典里，读它才会触发 <code>__getattr__</code>，所以叫「用到了才解析」；解析结果缓存后，第二次访问不再解析。<code>__init__</code> 里算的东西，应该是「一定会用到」的——大报文、大配置文件都适合把解析推迟到这里。</p>
+<h3 id="用法-2旧字段名兼容别名">用法 2：旧字段名兼容别名</h3>
+<pre><code class="language-python">import warnings
+
+class TestCaseCompat:
+    _ALIASES = {"caseId": "case_id", "caseName": "name"}
+
+    def __init__(self, case_id, name):
+        self.case_id = case_id
+        self.name = name
+
+    def __getattr__(self, name):
+        real = type(self)._ALIASES.get(name)
+        if real is None:
+            raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+        warnings.warn(f"{name!r} 已弃用，请改用 {real!r}", DeprecationWarning, stacklevel=2)
+        return getattr(self, real)
+</code></pre>
+<p>要点：旧名<strong>必须进白名单</strong>；读旧名时顺手打一条 <code>DeprecationWarning</code>，调用方迟早能看见。这是过渡期手段，不是长期方案。</p>
+<h3 id="用法-3给-dict-一个点号视图">用法 3：给 dict 一个「点号视图」</h3>
+<p>把 JSON / 字典包成 <code>row.case_id</code> 这种写法，比 <code>row["case_id"]</code> 好读，也方便在断言和日志里用：</p>
+<pre><code class="language-python">class CaseRow:
+    def __init__(self, fields: dict):
+        self._fields = dict(fields)
+
+    def __getattr__(self, name):
+        if name in self._fields:
+            return self._fields[name]
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+</code></pre>
+<p>注意：<code>row.method = "GET"</code> 这种赋值会写进实例 <code>__dict__</code>，之后读 <code>row.method</code> 就不再走 <code>_fields</code>——<strong>这个视图只是「读的时候兜底」，并不禁止你往上写东西</strong>。要严格只读，再加一个 <code>__setattr__</code> 白名单（第四节）。</p>
+<h3 id="用法-4模块级-__getattr__pep-562">用法 4：模块级 <code>__getattr__</code>（PEP 562）</h3>
+<p>不只是类，模块也能定义 <code>__getattr__</code>。在包的 <code>__init__.py</code> 里写：</p>
+<pre><code class="language-python"># mypkg/__init__.py
+def __getattr__(name):
+    if name == "heavy":
+        from . import heavy          # 真正用到时才导入
+        return heavy
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+</code></pre>
+<p>用途：延迟导入重子模块（加快 <code>import mypkg</code>）、把老名字重定向到新位置并打警告。<code>from mypkg import heavy</code> 会走模块 <code>__getattr__</code>，而 <code>__name__</code>、<code>__file__</code> 这类普通属性不会。</p>
+<hr>
+<h2 id="四__setattr__-的三个巧妙应用">四、<code>__setattr__</code> 的三个巧妙应用</h2>
+<h3 id="用法-1赋值校验--字段白名单">用法 1：赋值校验 + 字段白名单</h3>
+<pre><code class="language-python">class StrictConfig:
+    _ALLOWED = {
+        "timeout": (int, 1, 600),
+        "retry": (int, 0, 10),
+        "base_url": (str, None, None),
+    }
+
+    def __init__(self, **kwargs):
+        for key, value in kwargs.items():
+            setattr(self, key, value)      # 构造期也走 __setattr__，一样被校验
+
+    def __setattr__(self, name, value):
+        rule = type(self)._ALLOWED.get(name)
+        if rule is None:
+            raise AttributeError(f"{type(self).__name__} 不接受字段 {name!r}")
+        expected, low, high = rule
+        if not isinstance(value, expected):
+            raise TypeError(f"{name} 需要 {expected.__name__}，收到 {type(value).__name__}")
+        if low is not None and not (low &lt;= value &lt;= high):
+            raise ValueError(f"{name} 必须在 {low}~{high} 之间，收到 {value}")
+        super().__setattr__(name, value)
+</code></pre>
+<p>要点：构造与后续修改共用同一个入口，不会出现「构造时漏检」；规则表用 <code>type(self)._ALLOWED</code> 从类上取，不在实例上取属性，避免自己触发自己。</p>
+<h3 id="用法-2变更追踪dirty-tracking">用法 2：变更追踪（dirty tracking）</h3>
+<pre><code class="language-python">class TrackedPlan:
+    def __init__(self, **kwargs):
+        object.__setattr__(self, "_changes", {})     # 直接写入，避免「记录变更」自己被追踪
+        for key, value in kwargs.items():
+            setattr(self, key, value)
+
+    def __setattr__(self, name, value):
+        if name.startswith("_"):
+            super().__setattr__(name, value)
+            return
+        changes = object.__getattribute__(self, "_changes")
+        old = getattr(self, name, None)
+        if old != value:
+            changes[name] = (old, value)
+        super().__setattr__(name, value)
+</code></pre>
+<p>要点：<code>_changes</code> 自己必须用 <code>object.__setattr__</code> 写入，否则「记录变更」这件事也会被自己追踪；值没变不记。ORM 的 dirty tracking、审计日志的 before/after，都是这个套路。</p>
+<h3 id="用法-3和-property-共存">用法 3：和 property 共存</h3>
+<pre><code class="language-python">class UserInput:
+    def __setattr__(self, name, value):
+        if name == "name" and isinstance(value, str):
+            value = value.strip()
+        super().__setattr__(name, value)
+
+    @property
+    def name(self):
+        return self._name
+
+    @name.setter
+    def name(self, value):
+        if not value:
+            raise ValueError("name 不能为空")
+        self._name = value
+</code></pre>
+<p><code>__setattr__</code> 做预处理（去空格），<code>super().__setattr__</code> 按描述符协议找到 property setter 做校验和落库。<strong>两者不是二选一，可以叠加</strong>。</p>
+<h3 id="顺带只想拦住拼错的字段用-__slots__">顺带：只想拦住拼错的字段？用 <code>__slots__</code></h3>
+<p>字段固定、只是不想让人写错名字时，不必手写 <code>__setattr__</code>：</p>
+<pre><code class="language-python">class SlottedCase:
+    __slots__ = ("case_id", "priority")
+
+    def __init__(self, case_id, priority="P1"):
+        self.case_id = case_id
+        self.priority = priority
+
+case = SlottedCase("TC-001")
+case.priority_level = "P0"   # AttributeError: ... has no attribute 'priority_level'
+</code></pre>
+<p><code>__slots__</code> 的类没有 <code>__dict__</code>，属性槽位在类创建时就定死，写错名字直接 <code>AttributeError</code>，内存还更省（第 12 篇详讲）。选型上：<strong>防拼错用 <code>__slots__</code>；要校验值、要记变更才上 <code>__setattr__</code></strong>。</p>
+<h2 id="五六个高频坑">五、六个高频坑</h2>
+<h3 id="坑-1__setattr__-里自我赋值--recursionerror">坑 1：<code>__setattr__</code> 里自我赋值 → <code>RecursionError</code></h3>
+<pre><code class="language-python"># BAD
+class RecursiveSetter:
+    def __setattr__(self, name, value):
+        if isinstance(value, str):
+            value = value.strip()
+        setattr(self, name, value)      # 又回到 __setattr__，无限递归
+</code></pre>
+<p><code>self.x = v</code>、<code>setattr(self, ...)</code> 都会再次进入 <code>__setattr__</code>，直到 <code>RecursionError: maximum recursion depth exceeded</code>。修法：</p>
+<pre><code class="language-python"># GOOD
+super().__setattr__(name, value)        # 或 object.__setattr__(self, name, value)
+</code></pre>
+<h3 id="坑-2__getattr__-代理递归__init__-被绕过时必现">坑 2：<code>__getattr__</code> 代理递归（<code>__init__</code> 被绕过时必现）</h3>
+<pre><code class="language-python"># BAD
+class Proxy:
+    def __init__(self, target):
+        self._target = target
+
+    def __getattr__(self, name):
+        return getattr(self._target, name)
+</code></pre>
+<p>平时没问题，<code>_target</code> 已经在实例字典里。但 <strong>pickle / copy 会用 <code>object.__new__(cls)</code> 造对象、不执行 <code>__init__</code></strong>（反序列化时先造空对象，再恢复状态），这时访问任何属性都会进入 <code>__getattr__</code> → 读 <code>self._target</code> 找不到 → 又进入 <code>__getattr__("_target")</code> → …… <code>RecursionError</code>。</p>
+<p>修法：取自身状态时绕过整条查找链。</p>
+<pre><code># GOOD
+def __getattr__(self, name):
+    try:
+        target = object.__getattribute__(self, "_target")
+    except AttributeError:
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}") from None
+    return getattr(target, name)
+</code></pre>
+<p><img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261221092827574-577814799.png" alt="image" loading="lazy"></p>
+<h3 id="坑-3__getattr__-什么名字都返回--hasattr--deepcopy-一起废">坑 3：<code>__getattr__</code> 什么名字都返回 → <code>hasattr</code> / <code>deepcopy</code> 一起废</h3>
+<pre><code class="language-python"># BAD
+class AutoStub:
+    def __getattr__(self, name):
+        return _Stub()      # 任何名字都给一个占位对象
+</code></pre>
+<p>实跑后果：</p>
+<pre><code class="language-text">hasattr(auto, "statuz_code")                 -&gt; True        # 拼错了也是 True
+getattr(auto, "无此字段", "DEFAULT")         -&gt; &lt;Stub&gt;      # 默认值永远拿不到
+copy.deepcopy(auto)                          -&gt; 返回 _Stub，不是 AutoStub
+</code></pre>
+<p>第三条最隐蔽：<code>copy.deepcopy</code> 会查 <code>__deepcopy__</code>、<code>pickle</code> 会查 <code>__reduce_ex__</code> 这类<strong>协议方法</strong>，你的 <code>__getattr__</code> 把「不存在」劫持成了 <code>_Stub</code>，协议就被带偏了。修法很简单：<strong>只处理白名单名字，其余一律 <code>raise AttributeError</code></strong>。</p>
+<h3 id="坑-4__setattr__-里写-__dict__--property-校验静默失效">坑 4：<code>__setattr__</code> 里写 <code>__dict__</code> → property 校验静默失效</h3>
+<pre><code class="language-python"># BAD
+class BypassValidated:
+    def __init__(self, score=0):
+        self._score = score
+
+    @property
+    def score(self):
+        return self._score
+
+    @score.setter
+    def score(self, value):
+        if value &lt; 0:
+            raise ValueError("score 不能为负")
+        self._score = value
+
+    def __setattr__(self, name, value):
+        self.__dict__[name] = value      # 绕过描述符协议
+</code></pre>
+<p>实跑：</p>
+<pre><code class="language-python">bad = BypassValidated()
+bad.score = -5
+bad.score                  # 0      ← 读还是走 property getter，拿到 _score
+bad.__dict__["score"]      # -5     ← 负值写进了字典，setter 一次都没跑
+</code></pre>
+<p>数据描述符的优先级最高：<code>__dict__["score"]</code> 被写进去了，但读 <code>bad.score</code> 仍然走 property getter。<strong>校验没报错，值也没生效——最难查的一类 bug</strong>。修法同坑 1：走 <code>super().__setattr__</code>。</p>
+<h3 id="坑-5抛错类型不对--hasattr--getattrdefault-一起崩">坑 5：抛错类型不对 → <code>hasattr</code> / <code>getattr(default)</code> 一起崩</h3>
+<pre><code class="language-python"># BAD
+class KeyMiss:
+    def __getattr__(self, name):
+        raise KeyError(name)      # 抛的是 KeyError，不是 AttributeError
+</code></pre>
+<pre><code class="language-python">hasattr(km, "timeout")                 # 抛 KeyError，不是返回 False
+getattr(km, "timeout", "DEFAULT")      # 同样抛 KeyError，默认值兜不住
+</code></pre>
+<p><code>hasattr</code> 的实现就是「调 <code>getattr</code>，捕获 <code>AttributeError</code> 返回 False」；你抛别的类型，它就原样往上炸。<strong><code>__getattr__</code> 里「查无此属性」一律 <code>raise AttributeError</code></strong>，其它异常说明是真 bug，让它继续抛。</p>
+<h3 id="坑-6property-抛-attributeerror--被-__getattr__-静默接走">坑 6：property 抛 <code>AttributeError</code> → 被 <code>__getattr__</code> 静默接走</h3>
+<pre><code class="language-python"># BAD
+class SwallowProperty:
+    @property
+    def price(self):
+        raise AttributeError("内部缺少 _price")
+
+    def __getattr__(self, name):
+        return f"&lt;fallback:{name}&gt;"
+
+SwallowProperty().price      # '&lt;fallback:price&gt;' —— 本该报错，却拿到了兜底值
+</code></pre>
+<p>回到第一节那条规则：<code>__getattribute__</code> 收到 <code>AttributeError</code> 也会去调 <code>__getattr__</code>。所以 property 内部的故障若用 <code>AttributeError</code> 表达，会被兜底悄无声息吃掉。修法：property 里抛 <code>ValueError</code> / 自定义异常；<code>__getattr__</code> 只处理白名单名字、其余直接抛。</p>
+<h2 id="六面试速答">六、面试速答</h2>
+<p><strong>Q1：<code>__getattr__</code> 和 <code>__getattribute__</code> 有什么区别？</strong><br>
+<code>__getattribute__</code> 拦截<strong>每一次</strong>读，是查找链的入口；<code>__getattr__</code> 只在常规查找抛 <code>AttributeError</code> 之后被调，是兜底回调。日常只写 <code>__getattr__</code>——<code>__getattribute__</code> 极易递归、连 dunder 一起拦，只有写框架才用。</p>
+<p><strong>Q2：同时定义了 <code>__getattr__</code> 和 <code>__setattr__</code>，<code>obj.x = 1</code> 会经过谁？</strong><br>
+只经过 <code>__setattr__</code>。<code>__getattr__</code> 是读路径的兜底，写的时候不会被调用。写完之后 <code>x</code> 进了实例字典，下一次读 <code>obj.x</code> 在查找链第 2 步就命中，也不会再进 <code>__getattr__</code>。</p>
+<p><strong>Q3：<code>__getattr__</code> 里访问 <code>self.__dict__</code> 会递归吗？</strong><br>
+不会。<code>__dict__</code> 是类型上的 getset 描述符，第 1 步就命中。会递归的是访问「实例字典没有、类型上也没有」的属性（如还没就绪的 <code>_target</code>），改用 <code>object.__getattribute__(self, "_target")</code> 取。</p>
+<p><strong>Q4：<code>__setattr__</code> 里为什么一定要调 <code>super().__setattr__</code>？</strong><br>
+它等价于 <code>object.__setattr__</code>：先查类型上有没有数据描述符（有就走 property setter），没有才写 <code>self.__dict__</code>。直接写 <code>__dict__</code> 会跳过 property，直接 <code>self.x = v</code> 会递归。</p>
+<p><strong>Q5：<code>__getattr__</code> 和 property 什么时候用哪个？</strong><br>
+属性<strong>一定存在、只是要计算或校验</strong> → <code>property</code>；属性<strong>可能不存在、缺失时才需要兜底</strong>（懒加载、旧名兼容、dict 视图）→ <code>__getattr__</code>。两者可以合作，但 property 里别抛 <code>AttributeError</code>。</p>
+<p><strong>Q6：怎么阻止别人给对象乱加属性？</strong><br>
+<code>__slots__</code>（固定槽位，最轻）或 <code>__setattr__</code> 白名单（还能带校验和提示）。要跟踪「改了什么」，就在 <code>__setattr__</code> 里记 before/after。</p>
+<p><img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261221092912926-958321478.png" alt="image" loading="lazy"><br>
+一句话总结：<strong><code>__getattr__</code> 只兜「真没有」的，<code>__setattr__</code> 只拦「真在写」的；取自己用 <code>object.__getattribute__</code>，写自己用 <code>super().__setattr__</code>。</strong></p>
+<hr>
+<h2 id="下一篇">下一篇</h2>
+<p><strong>第 12 篇 · <code>__slots__</code> 内存优化：一个类的对象从 200 字节砍到 64 字节</strong></p>
+<p>这一篇里 <code>__slots__</code> 只露了个脸——它凭什么既拦住拼错、又省内存？10 万个对象，加不加 <code>__slots__</code> 真实差多少？继承 <code>__slots__</code> 父类会出什么事？下一篇用 <code>tracemalloc</code> 和 <code>sys.getsizeof</code> 把账算清楚。</p>
+<blockquote>
+<p>系列共 40 篇，本篇是模块二「面向对象与魔法方法」第 6 篇。</p>
+</blockquote>
+<hr>
+<h2 id="写在系列之后">写在系列之后</h2>
+<p>本篇的2个 Demo 均可直接运行，完整源码获取方式：</p>
+<p>Gitee仓库源码 → <a href="https://gitee.com/jasoncode-aitest/python-advanced" target="_blank" rel="noopener nofollow">https://gitee.com/jasoncode-aitest/python-advanced</a></p>
+<p>示例仓库地址，本篇对应 <code>02_oop_magic/demo_11_getattr_setattr_basic.py</code>、<code>demo_12_getattr_setattr_pitfalls.py</code></p>
+
+
+</div>
+<div id="MySignature" role="contentinfo">
+    <div>作者：<a href="http://www.cnblogs.com/yinjia/" target="_blank">Jason</a></div>
+<div>出处：<a href="http://www.cnblogs.com/yinjia/" target="_blank">http://www.cnblogs.com/yinjia/</a></div>
+<div>本文版权归作者和博客园共有，欢迎转载，但未经作者同意必须保留此段声明，且在文章页面明显位置给出原文连接，否则保留追究法律责任的权利。 </div>
+</div>
+<div class="clear"></div>
+
+	<div class="postDesc">posted on 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-22 11:20">2026-12-22 11:19</span>&nbsp;
+<a href="https://www.cnblogs.com/yinjia">JasonCode编程</a>&nbsp;
+阅读(<span id="post_view_count">67</span>)&nbsp;
+评论(<span id="post_comment_count">1</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24032091);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fyinjia%2Fp%2F24032091&amp;targetId=24032091&amp;targetType=0" target="_blank">举报</a>
+</div>

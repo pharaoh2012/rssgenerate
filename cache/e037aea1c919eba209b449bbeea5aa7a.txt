@@ -1,0 +1,407 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/mengyingblog/p/24046715" title="发布于 2026-12-22 15:50">
+    
+
+    <span role="heading" aria-level="2">Redis进阶学习（五）—— 集群 Cluster</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                    <div id="cnblogs_post_description" style="display: none">
+        <img src="https://img2024.cnblogs.com/blog/3677342/202612/3677342-20261204141905257-465169314.png" alt="Redis进阶学习（五）—— 集群 Cluster" class="desc_img">
+        本文从 Redis 单机存储瓶颈切入，介绍集群 Cluster 的基本概念与分片思想，对比哈希求余、一致性哈希、哈希槽分区三种数据分片算法，并基于 Docker 完整演示集群搭建、主节点宕机后的故障判定与 Raft 选举恢复流程，最后给出集群扩容与缩容的实操命令，帮助读者系统掌握 Redis Cluster 的原理与落地实践。
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>@</p><div class="toc"><div class="toc-container-header">目录</div><ul><li><a href="#前言" rel="noopener nofollow">前言</a></li><li><a href="#一基础概念" rel="noopener nofollow">一、基础概念</a></li><li><a href="#二数据分片算法" rel="noopener nofollow">二、数据分片算法</a><ul><li><a href="#一哈希求余" rel="noopener nofollow">（一）哈希求余</a></li><li><a href="#二一致性哈希" rel="noopener nofollow">（二）一致性哈希</a></li><li><a href="#三-哈希槽分区" rel="noopener nofollow">（三） 哈希槽分区</a></li></ul></li><li><a href="#三集群搭建演示" rel="noopener nofollow">三、集群搭建演示</a></li><li><a href="#四主节点宕机与故障处理" rel="noopener nofollow">四、主节点宕机与故障处理</a><ul><li><a href="#一演示" rel="noopener nofollow">（一）演示</a></li><li><a href="#二故障处理流程" rel="noopener nofollow">（二）故障处理流程</a><ul><li><a href="#1故障判定" rel="noopener nofollow">1、故障判定</a></li><li><a href="#2故障恢复" rel="noopener nofollow">2、故障恢复</a></li></ul></li></ul></li><li><a href="#五集群扩容缩容操作" rel="noopener nofollow">五、集群扩容缩容操作</a><ul><li><a href="#一扩容" rel="noopener nofollow">（一）扩容</a><ul><li><a href="#1新加主节点" rel="noopener nofollow">1、新加主节点</a></li><li><a href="#2重新分配-slots" rel="noopener nofollow">2、重新分配 slots</a></li><li><a href="#3给新的主节点添加从节点" rel="noopener nofollow">3、给新的主节点添加从节点</a></li></ul></li><li><a href="#二缩容" rel="noopener nofollow">（二）缩容</a><ul><li><a href="#1删除从节点" rel="noopener nofollow">1、删除从节点</a></li><li><a href="#2重新分配-slots-1" rel="noopener nofollow">2、重新分配 slots</a></li><li><a href="#3删除主节点" rel="noopener nofollow">3、删除主节点</a></li></ul></li></ul></li><li><a href="#结语" rel="noopener nofollow">结语</a></li></ul></div><p></p>
+<h1 id="前言">前言</h1>
+<p>在往期我们介绍了Redis的哨兵Sentinel机制，该机制有效提高了Redis的可用性，但存储方面仍存在着缺陷。因真正用来存储数据的仍是 master 和 slave 节点，所有的数据都需要存储在单个 master 和 slave 节点中。但是如果数据量很大，达到一定量接近超出了 master / slave 所在机器的物理内存时，就需要更多的存储空间了。而Redis集群Cluster的引用就是来解决这个问题的。</p>
+<h1 id="一基础概念">一、基础概念</h1>
+<p><strong>集群（Cluster） 简单说就是：把多台服务器（或多个容器/进程）组合起来，对外像一个整体一样提供服务。单台机器挂了或忙不过来，其他节点可以顶上或分担</strong>。而Redis的集群就是引入多组 Master / Slave，每一组 Master / Slave 存储数据全集的一部分，从而构成一个更大的整体。</p>
+<pre><code class="language-text">节点编号 = hash(key) % N
+</code></pre>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://i-blog.csdnimg.cn/direct/dcf7ac5cae0d4f63be8742d01a21a7bf.png" class="lazyload"><br>
+如图示，一个 1TB 的数据全集就是引入三组 Master / Slave 构成的集群来存储。并且三组机器存储的数据都是不同的，同时每个 Slave 都是对应 Master 的备份（当 Master 挂了，对应的 Slave 会补位成 Master）。</p>
+<p>而上面每个红框部分我们都可以称为是一个个 分片 (Sharding)。当数据继续增加，我们就可以也增加这样的分片 Sharding来扩容解决。</p>
+<h1 id="二数据分片算法">二、数据分片算法</h1>
+<p>接下来我们要来介绍如何将数据划分给各个分片，也就是数据分片的内容。</p>
+<h2 id="一哈希求余">（一）哈希求余</h2>
+<p>设有 N 个分片，使用 [0, N-1] 这样的序号编号，  针对某个给定的 key，先计算 hash 值（如md5算法），再把得到的结果 % N，所得到的结果即为分片的编号。后面如果要对这个key值进行查询等操作，一样先进行计算hash值后再求余来找其在分片中的编号。下图是个简单的例子：<br>
+<img alt="在这里插入图片描述" loading="lazy" data-src="https://i-blog.csdnimg.cn/direct/af49c1ab7c6347d7acbf1a5be5e0f4d5.png" class="lazyload"><br>
+这种办法虽然<strong>实现简单且能有效实现数据分布均匀，但是节点数 N 一旦变化，几乎所有 key 的归属都会改变，此时就要根据新的结点数 N 进行hash与求余运算，并且要将原有编号数据进行搬运，移至新的编号处，消耗一定性能</strong>。如下图例子：<br>
+<img alt="在这里插入图片描述" loading="lazy" data-src="https://i-blog.csdnimg.cn/direct/157754852c454302ac11cea62ea70db9.png" class="lazyload"><br>
+可以看到当整个扩容一共 21 个 key，但只有 3 个 key 没有经过搬运，其他的 key 都是搬运过的。</p>
+<h2 id="二一致性哈希">（二）一致性哈希</h2>
+<p>为了解决“哈希求余在扩容/缩容时几乎所有数据都要迁移”这个问题，所以有了一致性哈希（Consistent Hashing）算法。<strong>其核心思想是：不再对节点数量取模，而是把哈希值空间组织成一个环，节点和 key 都映射到环上，然后 key 顺时针找到第一个节点</strong>。如下图示：<br>
+<img alt="在这里插入图片描述" loading="lazy" data-src="https://i-blog.csdnimg.cn/direct/f8994f1455fd434b9b55652d8ba16ae5.png" class="lazyload"><br>
+简答来说N 个分片的位置，把整个圆环分成了 N 个管辖区间。Key 的 hash 值落在某个区间内, 就归对应区间管理。</p>
+<p>当我们要进行扩容分片时，原有分片在环上的位置不动，只要在环上新安排一个分片位置即可。如下图示：<br>
+<img alt="在这里插入图片描述" loading="lazy" data-src="https://i-blog.csdnimg.cn/direct/afacd09df1934ca6b5f4a3cb7507ac33.png" class="lazyload"><br>
+此时，只需要把 0 号分片上的部分数据搬运给 3 号分片即可。 1 号分片和 2 号分片管理的区间都不需要改变。</p>
+<p><strong>一致性哈希有效降低了扩容时数据搬运的规模，提高了扩容操作的效率，但也存在着数据分配不均匀（有的多有的少，数据倾斜）的问题。</strong></p>
+<h2 id="三-哈希槽分区">（三） 哈希槽分区</h2>
+<p>哈希槽分区算法（Hash Slot）是我们Redis Cluster 所采用的数据分片方案。它<strong>吸收了“一致性哈希扩缩容只迁移局部数据”的优点，同时用固定槽位数与槽到节点的映射替代动态哈希环</strong>。</p>
+<pre><code class="language-text">slot = CRC16(key) % 16384
+</code></pre>
+<p>上面的 crc16 也是一种 hash 算法，该过程相当于是把整个哈希值，映射到固定<strong>总槽数为 16384（2<sup>14</sup>）</strong> 的槽位上, 也就是 [0, 16383]的标号位置上。然后再把这些槽位较为均匀的分配给每个分片，其中每个片的节点都需要记录自己持有哪些分片，而每个分片的节点使用<strong>位图</strong>来表示持有哪些槽位， 且每个分片持有的槽位也不一定连续。而这个 16384 个槽位，则需要 2048 个字节(2KB) 大小的内存空间表示。流程如下面图表与例子：</p>
+<table>
+<thead>
+<tr>
+<th>节点</th>
+<th>负责槽位范围</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>节点 A</td>
+<td>0 ~ 5460</td>
+</tr>
+<tr>
+<td>节点 B</td>
+<td>5461 ~ 10922</td>
+</tr>
+<tr>
+<td>节点 C</td>
+<td>10923 ~ 16383</td>
+</tr>
+</tbody>
+</table>
+<p>当客户端要读写某个 key 时：</p>
+<pre><code class="language-text">key = "user:1001"
+CRC16("user:1001") % 16384 = 12345
+</code></pre>
+<p>此时12345 落在节点 C 的槽位范围，因此这个 key 由节点 C 处理。</p>
+<p>要进行扩容时，如原来 A、B、C 三个主节点，要新增节点 D。只需从 A、B、C 各拿一部分槽位分给 D；每个重新被分配的槽位内的 key 迁移到 D即可。此时只有被移动的槽位里的数据需要迁移，其他槽位不受影响。</p>
+<ul>
+<li>A 节点分片：[0, 5461] 共 5462 个槽位</li>
+<li>B 节点分片：[5462, 10923] 共 5462 个槽位</li>
+<li>C 节点分片：[10924, 16383] 共 5460 个槽位</li>
+</ul>
+<p>扩容后一种可能的分配方式：</p>
+<ul>
+<li>A 节点分片：[0, 4095] 共 4096 个槽位</li>
+<li>B 节点分片：[5462, 9557] 共 4096 个槽位</li>
+<li>C 节点分片：[10924, 15019] 共 4096 个槽位</li>
+<li>D 节点分片：[4096, 5461] + [9558, 10923] + [15019, 16383] 共 4096 个槽位</li>
+</ul>
+<p>如果要进行缩容时，如下线节点 D 时，把它负责的槽位迁回其他节点即可。并且迁移期间 Redis Cluster 支持 MOVED、ASK 重定向。</p>
+<ul>
+<li>MOVED：槽已经稳定归属新节点，客户端应更新路由表；</li>
+<li>ASK：槽正在迁移，临时把请求转到目标节点。</li>
+</ul>
+<h1 id="三集群搭建演示">三、集群搭建演示</h1>
+<p>我们仍是使用docker容器来进行模拟演示。集群的拓扑结构如下图：<br>
+<img alt="在这里插入图片描述" loading="lazy" data-src="https://i-blog.csdnimg.cn/direct/bc67a76f44984aa7a439086d93812889.png" class="lazyload"><br>
+在正式演示开始之前，如果有宿主机的Redis服务或者docker容器上的Redis以及哨兵在运行，为防止端口号冲突，我们要对它们进行关闭。</p>
+<pre><code class="language-bash">sudo systemctl stop redis-server
+</code></pre>
+<p>先关停哨兵，进入对应哨兵所在的目录，再进入主从Redis的目录关闭Redis，运行下面命令来关闭docker容器。</p>
+<pre><code class="language-bash">docker compose stop
+</code></pre>
+<p>然后再创建一个新的目录来进行集群演示，该目录下我们创建两个文件，分别为 docker-compose.yml 与 generate.sh。我们用generate.sh 脚本来生成 Redis Cluster 的节点配置。其内容如下：</p>
+<pre><code class="language-bash">#!/bin/bash
+set -euo pipefail
+
+for i in $(seq 1 11); do
+  ip="172.30.0.$((100 + i))"
+  mkdir -p "redis${i}"
+
+  cat &gt; "redis${i}/redis.conf" &lt;&lt;EOF
+port 6379
+bind 0.0.0.0
+protected-mode no
+appendonly yes
+cluster-enabled yes
+cluster-config-file nodes.conf
+cluster-node-timeout 5000
+cluster-announce-ip ${ip}
+cluster-announce-port 6379
+cluster-announce-bus-port 16379
+dir /etc/redis
+EOF
+done
+
+echo "生成结果："
+grep -H "cluster-announce-ip" redis*/redis.conf
+</code></pre>
+<p>然后执行命令。</p>
+<pre><code class="language-bash">bash generate.sh
+</code></pre>
+<p>然后再编写docker-compose.yml。</p>
+<pre><code class="language-yaml">services:
+  redis1:
+    image: 'redis:8.8'
+    container_name: redis1
+    restart: always
+    volumes:
+      - ./redis1/:/etc/redis/
+    ports:
+      - "7001:6379"
+      - "17001:16379"
+    command: redis-server /etc/redis/redis.conf
+    networks:
+      mynet:
+        ipv4_address: 172.30.0.101
+
+  redis2:
+    image: 'redis:8.8'
+    container_name: redis2
+    restart: always
+    volumes:
+      - ./redis2/:/etc/redis/
+    ports:
+      - "7002:6379"
+      - "17002:16379"
+    command: redis-server /etc/redis/redis.conf
+    networks:
+      mynet:
+        ipv4_address: 172.30.0.102
+
+  redis3:
+    image: 'redis:8.8'
+    container_name: redis3
+    restart: always
+    volumes:
+      - ./redis3/:/etc/redis/
+    ports:
+      - "7003:6379"
+      - "17003:16379"
+    command: redis-server /etc/redis/redis.conf
+    networks:
+      mynet:
+        ipv4_address: 172.30.0.103
+
+  redis4:
+    image: 'redis:8.8'
+    container_name: redis4
+    restart: always
+    volumes:
+      - ./redis4/:/etc/redis/
+    ports:
+      - "7004:6379"
+      - "17004:16379"
+    command: redis-server /etc/redis/redis.conf
+    networks:
+      mynet:
+        ipv4_address: 172.30.0.104
+
+  redis5:
+    image: 'redis:8.8'
+    container_name: redis5
+    restart: always
+    volumes:
+      - ./redis5/:/etc/redis/
+    ports:
+      - "7005:6379"
+      - "17005:16379"
+    command: redis-server /etc/redis/redis.conf
+    networks:
+      mynet:
+        ipv4_address: 172.30.0.105
+
+  redis6:
+    image: 'redis:8.8'
+    container_name: redis6
+    restart: always
+    volumes:
+      - ./redis6/:/etc/redis/
+    ports:
+      - "7006:6379"
+      - "17006:16379"
+    command: redis-server /etc/redis/redis.conf
+    networks:
+      mynet:
+        ipv4_address: 172.30.0.106
+
+  redis7:
+    image: 'redis:8.8'
+    container_name: redis7
+    restart: always
+    volumes:
+      - ./redis7/:/etc/redis/
+    ports:
+      - "7007:6379"
+      - "17007:16379"
+    command: redis-server /etc/redis/redis.conf
+    networks:
+      mynet:
+        ipv4_address: 172.30.0.107
+
+  redis8:
+    image: 'redis:8.8'
+    container_name: redis8
+    restart: always
+    volumes:
+      - ./redis8/:/etc/redis/
+    ports:
+      - "7008:6379"
+      - "17008:16379"
+    command: redis-server /etc/redis/redis.conf
+    networks:
+      mynet:
+        ipv4_address: 172.30.0.108
+
+  redis9:
+    image: 'redis:8.8'
+    container_name: redis9
+    restart: always
+    volumes:
+      - ./redis9/:/etc/redis/
+    ports:
+      - "7009:6379"
+      - "17009:16379"
+    command: redis-server /etc/redis/redis.conf
+    networks:
+      mynet:
+        ipv4_address: 172.30.0.109
+
+  redis10:
+    image: 'redis:8.8'
+    container_name: redis10
+    restart: always
+    volumes:
+      - ./redis10/:/etc/redis/
+    ports:
+      - "7010:6379"
+      - "17010:16379"
+    command: redis-server /etc/redis/redis.conf
+    networks:
+      mynet:
+        ipv4_address: 172.30.0.110
+
+  redis11:
+    image: 'redis:8.8'
+    container_name: redis11
+    restart: always
+    volumes:
+      - ./redis11/:/etc/redis/
+    ports:
+      - "7011:6379"
+      - "17011:16379"
+    command: redis-server /etc/redis/redis.conf
+    networks:
+      mynet:
+        ipv4_address: 172.30.0.111
+
+networks:
+  mynet:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+</code></pre>
+<p>启动容器。</p>
+<pre><code class="language-bash">docker compose up -d
+</code></pre>
+<p>然后进行集群构建。先给予挂载目录足够的权限。</p>
+<pre><code class="language-bash">chown -R 999:999 redis{1..11}
+</code></pre>
+<pre><code class="language-bash">docker exec -it redis1 redis-cli --cluster create \
+  172.30.0.101:6379 \
+  172.30.0.102:6379 \
+  172.30.0.103:6379 \
+  172.30.0.104:6379 \
+  172.30.0.105:6379 \
+  172.30.0.106:6379 \
+  172.30.0.107:6379 \
+  172.30.0.108:6379 \
+  172.30.0.109:6379 \
+  --cluster-replicas 2
+</code></pre>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://i-blog.csdnimg.cn/direct/d7af88a26dc8408794327f0c7843ce3c.png" class="lazyload"><br>
+进入redis的客户端。</p>
+<pre><code class="language-bash">docker exec -it redis1 redis-cli -c -p 6379
+</code></pre>
+<p>其中 -c  会自动把请求重定向到对应节点。而使用客户端连上集群中的任何一个节点，都相当于连上了整个集群。再在redis客户端使用  cluster nodes  可以查看到整个集群的情况。<br>
+<img alt="在这里插入图片描述" loading="lazy" data-src="https://i-blog.csdnimg.cn/direct/bf53b151e0664476924f0dafc61f57e5.png" class="lazyload"><br>
+执行简单的操作，查看。<br>
+<img alt="在这里插入图片描述" loading="lazy" data-src="https://i-blog.csdnimg.cn/direct/e63facc3a52f4156907ba3f6dd7a2db6.png" class="lazyload"><br>
+可以看到集群已经成功生效了。</p>
+<h1 id="四主节点宕机与故障处理">四、主节点宕机与故障处理</h1>
+<h2 id="一演示">（一）演示</h2>
+<pre><code class="language-bash">docker stop redis1
+</code></pre>
+<p>我们主动关停redis1来模拟redis1主节点宕机。并连接上redis2的客户端，查看集群状态。<br>
+<img alt="在这里插入图片描述" loading="lazy" data-src="https://i-blog.csdnimg.cn/direct/92fd9b4caaa14afbb5ec0f00f74d3993.png" class="lazyload"><br>
+可以看到，101 已经提示 fail，然后原本是 slave 的 105 成了新的 master。我们重新启动 Redis1 模拟其修复后重新上线。</p>
+<pre><code class="language-bash">docker start redis1
+</code></pre>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://i-blog.csdnimg.cn/direct/af40b679f1314385bf9d36af7055d8f8.png" class="lazyload"><br>
+再次查看结果也可以发现 redis1的 101成功上线，但不再matser 而是 slave。此时登录到redis1 使用 <strong>cluster failover</strong> 可以进行集群恢复，101 也会重新被设定成 master。<br>
+<img alt="在这里插入图片描述" loading="lazy" data-src="https://i-blog.csdnimg.cn/direct/522adcccd4b549dc9ec99cd675e6012a.png" class="lazyload"></p>
+<h2 id="二故障处理流程">（二）故障处理流程</h2>
+<h3 id="1故障判定">1、故障判定</h3>
+<ol>
+<li>节点会在彼此之间通过集群总线每秒互发 PING包，当节点收到对方发来的PING包后会发回PONG包，而这每秒发送的PING包并不是给全部节点都发以遍，而是会给一些随机的节点发送。这样的设置是为了避免一段时间内，多个节点存在大量心跳包而导致网络堵塞的问题。</li>
+<li>当节点 A 给节点 B 发起 ping 包，B 在cluster-node-timeout（默认 15000 ms）内不能如期回应的时候,，此时 A 就会尝试重置和 B 的 tcp 连接, 看能否连接成功。如果仍然连接失败，A 就会把 B 设为 PFAIL 状态，此时是主观下线的过程。</li>
+<li>当A 判定 B 为 PFAIL 之后，就会通过 Gossip 协议向其他节点进行广播，让他们去确认 B 的状态。当发现其他节点也认为 B 为 PFAIL的数目<strong>超过总集群个数的一半</strong>，那么 A 就会把 B 标记成 FAIL (相当于客观下线)，并且把这个消息同步给其他节点，其他节点收到之后，也会把 B 标记成 FAIL。此时B 就彻底被判定为故障节点。</li>
+</ol>
+<p>某个分片所有的主节点和从节点都挂了；或者某个分片，主节点挂了，但是没有从节点；或者超过半数的 master 节点都挂了，这三种情况都会导致整个集群都宕机。</p>
+<h3 id="2故障恢复">2、故障恢复</h3>
+<p>一旦原主节点被标记为 FAIL，它的从节点们通过<strong>Raft 算法</strong>开始竞争晋升，流程如下：</p>
+<ol>
+<li>如果从节点与原主节点的断连时长超过 cluster-node-timeout × cluster-replica-validity-factor（默认为10），该从节点会被判定为“数据过旧”，放弃参选。</li>
+<li>然后每个候选从节点根据复制偏移量排名，数据越新的从节点排名越靠前。</li>
+<li>而排名靠前的从节点会更早发起选举（约在 500 ms + 排名序号 × 500 ms 的基础上再加随机抖动），把 currentEpoch 加一，向所有主节点请求投票。</li>
+<li>每个主节点在同一纪元（epoch）内只能投一票，通常投给最先到达的候选者（即数据最新的那个）。</li>
+<li>收到的票数超过主节点数目的一半的从节点将会晋升为新主节点，并向全集群广播携带新纪元的 PONG，并接管原主节点的全部哈希槽。</li>
+</ol>
+<h1 id="五集群扩容缩容操作">五、集群扩容缩容操作</h1>
+<h2 id="一扩容">（一）扩容</h2>
+<h3 id="1新加主节点">1、新加主节点</h3>
+<p>当集群的存储数据量达到一定量时，我们不可避免地要进行扩容操作。现在我们就通过上面在创建节点时多创建地两个redis节点10和11进行演示。</p>
+<pre><code class="language-bash">redis-cli --cluster add-node 172.30.0.110:6379 172.30.0.101:6379
+</code></pre>
+<p>add-node 后的第一组地址是新节点的地址，而第二组地址是集群中的任意节点地址。</p>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://i-blog.csdnimg.cn/direct/6b0c6f5e445d4b05aee1d7dcbcbfd5d4.png" class="lazyload"><br>
+<img alt="在这里插入图片描述" loading="lazy" data-src="https://i-blog.csdnimg.cn/direct/06b64fad891940a99d9adfd1e9f25294.png" class="lazyload"><br>
+可以看到新加入的172.30.0.110已经成为了新的主节点。</p>
+<h3 id="2重新分配-slots">2、重新分配 slots</h3>
+<pre><code class="language-bash">redis-cli --cluster reshard 172.30.0.101:6379
+</code></pre>
+<p>执行之后，会进入交互式操作，redis 会提示用户输入以下内容:</p>
+<ol>
+<li>多少个 slots 要进行 reshard ?</li>
+<li>哪个节点来接收这些 slots ?</li>
+<li>这些 slots 从哪些节点搬运过来?</li>
+</ol>
+<p>确定之后会初步打印出搬运方案，让用户确认。</p>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://i-blog.csdnimg.cn/direct/b5503e0d7e02433babec777f44586ff8.png" class="lazyload"></p>
+<h3 id="3给新的主节点添加从节点">3、给新的主节点添加从节点</h3>
+<pre><code class="language-bash">redis-cli --cluster add-node 172.30.0.111:6379 172.30.0.101:6379 \
+  --cluster-slave \
+  --cluster-master-id f72f4d0cf755eeb8b975f792df1cfa75a282f438
+</code></pre>
+<h2 id="二缩容">（二）缩容</h2>
+<p>此处操作和扩容操作相似，仅作简单介绍</p>
+<h3 id="1删除从节点">1、删除从节点</h3>
+<pre><code class="language-bash">redis-cli --cluster del-node [集群中任一节点ip:port] [要删除的从机节点 nodeId]
+</code></pre>
+<h3 id="2重新分配-slots-1">2、重新分配 slots</h3>
+<pre><code class="language-bash">redis-cli --cluster reshard 172.30.0.101:6379
+</code></pre>
+<p>仍是一样交互提示。</p>
+<h3 id="3删除主节点">3、删除主节点</h3>
+<pre><code class="language-bash">redis-cli --cluster del-node [集群中任一节点ip:port] [要删除的从机节点 nodeId]
+</code></pre>
+<h1 id="结语">结语</h1>
+<p>以上就是关于Redis的集群 Cluster的内容了。如果喜欢我的内容，请点赞、收藏加关注，多多支持我，以及欢迎各位在评论区讨论交流，并指出我的不足，谢谢大家。</p>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-22 15:50">2026-12-22 15:50</span>&nbsp;
+<a href="https://www.cnblogs.com/mengyingblog">_梦影</a>&nbsp;
+阅读(<span id="post_view_count">71</span>)&nbsp;
+评论(<span id="post_comment_count">1</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24046715);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fmengyingblog%2Fp%2F24046715&amp;targetId=24046715&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
