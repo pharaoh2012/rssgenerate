@@ -1,0 +1,435 @@
+
+	<h1 class="postTitle"><a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/yinjia/p/24026813" title="发布于 2026-12-23 15:40">
+    
+
+    <span role="heading" aria-level="2">【高阶语法篇12-面向对象与魔法方法】`__slots__` 内存优化：一个类的对象从 200 字节砍到 64 字节，代价是什么</span>
+    
+
+</a>
+</h1>
+	<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>一篇性能排查记录：某个压测服务里，10 万条执行结果对象占了几十 MB，有人提议「给类加个 <code>__slots__</code>，对象从 200 字节砍到 64 字节」。加上去以后，内存确实降了——但降幅要看怎么量：按 <code>sys.getsizeof</code> 把「实例 + 字典」相加是 344 → 64 字节，按 <code>tracemalloc</code> 看真实分配只有约 113 → 73 字节/个。更麻烦的是，当天晚上测试全红——<code>monkeypatch.setattr(case, "priority", ...)</code> 抛 <code>AttributeError</code>，存了一次 pickle 的缓存文件读不回来。</p>
+<p><code>__slots__</code> 的思路很简单：<strong>用一个「按类固定好的字段表」替掉「每个实例各自的一份字典」</strong>。它的收益是实的，代价也是实的：</p>
+<ul>
+<li><strong>收益</strong>：每个实例少一个 <code>__dict__</code> 对象，真实分配约省三分之一（字段越多省得越多），属性写错立刻报错；</li>
+<li><strong>代价</strong>：对象不再开放动态属性；继承链有一层没写 <code>__slots__</code>，收益全没；pickle 旧协议、<code>weakref</code>、<code>vars()</code> 都要额外处理；还不能和 <code>property</code>/类属性撞名。</li>
+</ul>
+<p>先把账算清楚，再谈用不用。</p>
+<hr>
+<h2 id="一先算账200--64-是哪个口径">一、先算账：200 → 64 是哪个口径</h2>
+<p>先定义两个只有存储方式不同的类：</p>
+<pre><code class="language-python">class PlainCase:
+    def __init__(self, case_id, priority, status, owner):
+        self.case_id = case_id
+        self.priority = priority
+        self.status = status
+        self.owner = owner
+
+
+class SlottedCase:
+    __slots__ = ("case_id", "priority", "status", "owner")
+
+    def __init__(self, case_id, priority, status, owner):
+        self.case_id = case_id
+        self.priority = priority
+        self.status = status
+        self.owner = owner
+</code></pre>
+<p>同一个类、同样四个字段，量大小的方式不同，结论能差出好几倍。本文测了三种口径（本机 Python 3.13.14，64 位 CPython）：</p>
+<table>
+<thead>
+<tr>
+<th>口径</th>
+<th>普通类（4 字段）</th>
+<th><code>__slots__</code>（4 槽）</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>sys.getsizeof(实例)</code></td>
+<td>48 字节</td>
+<td>64 字节</td>
+<td><strong>只看实例本体，slots 反而更大</strong></td>
+</tr>
+<tr>
+<td>实例 + <code>__dict__</code>（<code>getsizeof</code> 相加）</td>
+<td>48 + 296 = 344 字节</td>
+<td>64 字节</td>
+<td>标题里「200 → 64」就是这个口径</td>
+</tr>
+<tr>
+<td><code>tracemalloc</code> 10 万个实例均摊</td>
+<td>≈ 112.8 字节/个</td>
+<td>≈ 72.7 字节/个</td>
+<td>真实分配，含字典对象</td>
+</tr>
+</tbody>
+</table>
+<p>三行数字，三个不同的真相：</p>
+<ol>
+<li><strong>实例本体并没有变小</strong>。普通实例只存一个指向字典的指针（48 字节）；<code>__slots__</code> 实例把 4 个值直接排在对象里（32 字节头 + 4 × 8 = 64 字节）。<strong>变大的那 16 字节，换来的是省掉一整个字典。</strong></li>
+<li><strong>「实例 + <code>__dict__</code>」是最常见的网文口径</strong>（旧版 CPython 的 4 字段字典约 184 字节，48 + 184 ≈ 232，于是有了「200 多字节」）。这个口径会<strong>高估</strong>：同一个类的实例字典共享键表，<code>sys.getsizeof(实例.__dict__)</code> 在 3.13 上会把共享部分也计入，绝对值还会随版本浮动，别跨版本照抄。</li>
+<li><strong><code>tracemalloc</code> 才是真实分配</strong>。四字段每个实例省 <strong>40 字节</strong>左右，不是省 280 字节。<br>
+<img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261220110352854-1220979092.png" alt="image" loading="lazy"><br>
+字段数越多，省得越多——字典的值数组按容量扩容，槽位则严格按 8 字节一个线性增长：</li>
+</ol>
+<table>
+<thead>
+<tr>
+<th>字段数</th>
+<th>普通实例 <code>getsizeof</code></th>
+<th>slots 实例 <code>getsizeof</code></th>
+<th>真实分配/普通</th>
+<th>真实分配/slots</th>
+<th>每实例省</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>4</td>
+<td>48</td>
+<td>64</td>
+<td>≈ 112.8</td>
+<td>≈ 72.7</td>
+<td>≈ 40 字节</td>
+</tr>
+<tr>
+<td>8</td>
+<td>48</td>
+<td>96</td>
+<td>≈ 152.7</td>
+<td>≈ 104.7</td>
+<td>≈ 48 字节</td>
+</tr>
+<tr>
+<td>16</td>
+<td>48</td>
+<td>160</td>
+<td>≈ 224.7</td>
+<td>≈ 168.7</td>
+<td>≈ 56 字节</td>
+</tr>
+</tbody>
+</table>
+<p>换算一下：<strong>100 万个 4 字段对象，大约省 40 MB；16 字段则省 56 MB 左右</strong>。对象只有几百个时，这个优化等于没有；对象到百万级，才值得认真算这笔账。</p>
+<blockquote>
+<p>一句话：<code>__slots__</code> 省的不是「对象」，是「每个实例背着的那个字典对象」。顺带把「少一次对象分配」算作收益——GC 要遍历的对象也少了一个/实例。</p>
+</blockquote>
+<hr>
+<h2 id="二原理槽位是类上的描述符">二、原理：槽位是类上的描述符</h2>
+<p><code>__slots__ = ("case_id", "priority", "status", "owner")</code> 在类创建时做两件事：</p>
+<ol>
+<li>在实例布局里预留 4 个指针槽（相当于 C 结构体的 4 个字段）；</li>
+<li>在类上给每个名字生成一个 <code>member_descriptor</code>，负责按固定偏移读写对应的槽。</li>
+</ol>
+<pre><code class="language-python">print(type(SlottedCase.case_id).__name__)   # member_descriptor
+print(hasattr(slotted, "__dict__"))         # False
+</code></pre>
+<p><code>member_descriptor</code> 是一个<strong>数据描述符</strong>（有 <code>__get__</code> 也有 <code>__set__</code>）。回忆第 11 篇的属性查找链：数据描述符优先级最高，在「实例字典」之前就被命中——所以它根本不需要实例字典。</p>
+<p>这也解释了两个现象：</p>
+<ul>
+<li><strong><code>slotted.extra = 1</code> 报错不是「属性不能赋值」，而是「没有叫 extra 的槽，也没有字典可写」</strong>，报错原文是 <code>'SlottedCase' object has no attribute 'extra' and no __dict__ for setting new attributes</code>；</li>
+<li><strong><code>hasattr(slotted, "__dict__")</code> 是 <code>False</code>，<code>vars(slotted)</code> 直接 <code>TypeError</code></strong>。依赖 <code>obj.__dict__</code> 的框架代码（序列化、DI 容器、Mock 库）会在这里翻车。<br>
+<img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261220110418599-637257732.png" alt="image" loading="lazy"></li>
+</ul>
+<h2 id="三什么时候值得用">三、什么时候值得用</h2>
+<h3 id="三种值得用的场景">三种值得用的场景</h3>
+<ol>
+<li><strong>海量小对象</strong>：采集记录、日志事件、行情快照、测试结果行，数量在十万到千万级，字段固定；</li>
+<li><strong>字段固定、怕拼错的值对象</strong>：配置项、状态值、坐标、区间——拼错属性名立刻 <code>AttributeError</code>，比运行到下游才炸强；</li>
+<li><strong>结构体式的数据类</strong>：Python 3.10+ 直接 <code>@dataclass(slots=True)</code>，不用手写 <code>__slots__</code> 和 <code>__init__</code>。</li>
+</ol>
+<h3 id="dataclassslotstrue最省事的入口"><code>@dataclass(slots=True)</code>：最省事的入口</h3>
+<pre><code class="language-python">from dataclasses import dataclass
+
+@dataclass
+class PlainPoint:
+    x: int = 0
+    y: int = 0
+    z: int = 0
+    label: str = "origin"
+
+@dataclass(slots=True)
+class SlottedPoint:
+    x: int = 0
+    y: int = 0
+    z: int = 0
+    label: str = "origin"
+</code></pre>
+<p>实测结果与手写一致：普通 dataclass 112.8 字节/个 → <code>slots=True</code> 72.7 字节/个，且 <code>hasattr(instance, "__dict__")</code> 为 <code>False</code>。</p>
+<p>两个注意点：</p>
+<ul>
+<li><code>slots=True</code> 会<strong>重新创建一个类</strong>，不是原地修改。别在模块里同时留旧类和新类的引用（枚举、注册表、ORM 映射里尤其容易漏）；</li>
+<li><code>slots=True</code> 只作用于当前类。<strong>如果父类是普通 dataclass（带 <code>__dict__</code>），子类写 <code>slots=True</code> 依然有 <code>__dict__</code></strong>——实测子类实例照样 <code>hasattr(..., "__dict__") == True</code>。</li>
+</ul>
+<h3 id="想保留字段校验槽名带下划线--property">想保留字段校验：槽名带下划线 + property</h3>
+<p>很多人的第一反应是「加了 <code>__slots__</code> 就不能写 <code>@property</code> 了」——不是不能，是<strong>不能同名</strong>。存储用 <code>_status</code> 槽，对外暴露 <code>status</code> 属性：</p>
+<pre><code class="language-python">class ValidatedStatus:
+    __slots__ = ("_status",)
+    VALID_STATUSES = ("passed", "failed", "skipped")
+
+    def __init__(self, status="passed"):
+        self._status = status
+
+    @property
+    def status(self):
+        return self._status
+
+    @status.setter
+    def status(self, value):
+        if value not in self.VALID_STATUSES:
+            raise ValueError(f"非法状态: {value!r}")
+        self._status = value
+</code></pre>
+<p>实测：<code>status.status = "unknown"</code> 抛 <code>ValueError</code> 且原值保持不变，实例仍然没有 <code>__dict__</code>。</p>
+<hr>
+<h2 id="四代价四个坑">四、代价：四个坑</h2>
+<h3 id="坑-1动态属性没了测试打补丁直接红">坑 1：动态属性没了，测试打补丁直接红</h3>
+<pre><code class="language-python">case = SlottedCase("TC-001", "P0")
+case.priority_level = "P0"
+# AttributeError: 'SlottedCase' object has no attribute 'priority_level'
+#               and no __dict__ for setting new attributes
+</code></pre>
+<p><code>setattr(case, "retry", 2)</code> 同样失败。测试里最常见的 <code>monkeypatch.setattr(case, "priority", "P1")</code>——<strong>如果被替换的属性不在槽里，或想挂个临时标记，就会炸</strong>。同理，插件系统往实例上挂扩展字段、调试时随手 <code>obj.debug_note = ...</code>，都不行了。</p>
+<p>确实需要一点扩展空间，就<strong>留一个槽当「扩展袋」</strong>：</p>
+<pre><code class="language-python"># BAD：字段写死，多一个都挂不上
+class SlottedCaseBad:
+    __slots__ = ("case_id", "priority")
+
+# GOOD：需要扩展就留一个槽存 dict，核心字段仍然固定
+class SlottedCaseWithBag:
+    __slots__ = ("case_id", "priority", "_extra")
+
+    def __init__(self, case_id, priority):
+        self.case_id = case_id
+        self.priority = priority
+        self._extra = None
+
+    def set_extra(self, key, value):
+        if self._extra is None:
+            self._extra = {}
+        self._extra[key] = value
+
+    def get_extra(self, key, default=None):
+        return default if self._extra is None else self._extra.get(key, default)
+</code></pre>
+<p>代价是每个实例多 8 字节，换来关键的几个字段仍然受保护、内存仍比普通类小。</p>
+<h3 id="坑-2继承链有一层没写省的又全还回去">坑 2：继承链有一层没写，省的又全还回去</h3>
+<pre><code class="language-python">class BaseSlotted:
+    __slots__ = ("a",)
+
+    def __init__(self):
+        self.a = 1
+
+# BAD：子类没写 __slots__ → 子类实例重新长出 __dict__
+class ChildNoSlots(BaseSlotted):
+    pass
+
+# GOOD：继承链每层都写，子类只写新增字段
+class ChildGood(BaseSlotted):
+    __slots__ = ("b",)
+
+    def __init__(self):
+        super().__init__()
+        self.b = 2
+</code></pre>
+<p>实测四种翻车方式（都是真跑出来的字节数）：</p>
+<table>
+<thead>
+<tr>
+<th>写法</th>
+<th>有 <code>__dict__</code>？</th>
+<th>实例本体</th>
+<th>结论</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>父 slots + 子没写 slots</td>
+<td>True</td>
+<td>56 字节</td>
+<td><strong>前功尽弃</strong>，子类实例又背回字典</td>
+</tr>
+<tr>
+<td>父普通类 + 子写 slots</td>
+<td>True</td>
+<td>56 字节</td>
+<td>槽白加，父类的 <code>__dict__</code> 继承给了子类</td>
+</tr>
+<tr>
+<td>子类把父类的槽名再写一遍</td>
+<td>False</td>
+<td>56 字节</td>
+<td>比正确写法多 8 字节（白占一个槽）</td>
+</tr>
+<tr>
+<td>父子都写、子只写新增字段</td>
+<td>False</td>
+<td>48 字节</td>
+<td>正确姿势</td>
+</tr>
+</tbody>
+</table>
+<p>还有一种直接报错的：<strong>多继承两个都有非空 <code>__slots__</code> 的基类</strong>，实例布局冲突——<code>TypeError: multiple bases have instance lay-out conflict</code>。修法是让 Mixin / 第二个基类写 <code>__slots__ = ()</code>（空槽位，不占实例布局），或者干脆改用组合。</p>
+<p><img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261220110453327-1472290363.png" alt="image" loading="lazy"></p>
+<h3 id="坑-3pickle-旧协议weakrefvars-的兼容问题">坑 3：pickle 旧协议、weakref、vars 的兼容问题</h3>
+<pre><code class="language-python">vars(packed)                              # TypeError: vars() argument must have __dict__ attribute
+weakref.ref(packed)                       # TypeError: cannot create weak reference to 'PackedCase' object
+pickle.dumps(packed, protocol=0)          # TypeError: a class that defines __slots__ without defining __getstate__ cannot be pickled
+pickle.dumps(packed, protocol=2)          # 3.11+ 能过（默认 object.__getstate__ 兜底）；3.10 及以前同样失败
+</code></pre>
+<p>三个坑各有各的修法：</p>
+<table>
+<thead>
+<tr>
+<th>需求</th>
+<th>现象</th>
+<th>修法</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>旧协议 pickle（协议 0/1）、Python ≤ 3.10</td>
+<td>抛 <code>TypeError: ... cannot be pickled</code></td>
+<td>自己写 <code>__getstate__</code> / <code>__setstate__</code> 返回元组</td>
+</tr>
+<tr>
+<td>被 <code>weakref</code> 引用</td>
+<td>抛 <code>TypeError: cannot create weak reference ...</code></td>
+<td><code>__slots__</code> 里加 <code>"__weakref__"</code>（实测 2 槽实例 48 → 64 字节）</td>
+</tr>
+<tr>
+<td><code>vars(obj)</code> / 直接读 <code>obj.__dict__</code></td>
+<td><code>TypeError</code></td>
+<td>提供 <code>as_dict()</code> / <code>__getstate__</code>，别依赖 <code>__dict__</code></td>
+</tr>
+</tbody>
+</table>
+<pre><code class="language-python">class PackedCase:
+    __slots__ = ("case_id", "status")
+
+    def __getstate__(self):
+        return (self.case_id, self.status)
+
+    def __setstate__(self, state):
+        self.case_id, self.status = state
+</code></pre>
+<p>补上这两个方法后，协议 0 也能正常往返。至于 <code>copy.deepcopy</code>——<strong>它能复制 slots 对象</strong>（走的是另一条协议，实测正常），别把它和 pickle 混为一谈。</p>
+<h3 id="坑-4槽名与类属性--property-撞名类都建不出来">坑 4：槽名与类属性 / property 撞名，类都建不出来</h3>
+<p><code>__slots__</code> 在类创建阶段就生成描述符，所以任何同名的类变量都会直接冲突：</p>
+<pre><code class="language-python"># BAD：想给默认值 → 类创建时直接 ValueError
+class BadDefaultValue:
+    __slots__ = ("status",)
+    status = "passed"
+# ValueError: 'status' in __slots__ conflicts with class variable
+
+# BAD：property 和槽同名，同样 ValueError
+class BadPropertyName:
+    __slots__ = ("status",)
+
+    @property
+    def status(self):
+        return "passed"
+</code></pre>
+<p>所以默认值别写在类属性上——放进 <code>__init__</code>、<code>__new__</code> 的参数，或者用 <code>@dataclass(slots=True)</code>。要和 property 共存，就按第三节的写法：槽叫 <code>_status</code>，属性叫 <code>status</code>。</p>
+<blockquote>
+<p>小提醒：<code>__slots__ = "name"</code> 写成单个字符串在 3.13 上也能跑（当作一个槽名），但为了可读性和避免歧义，统一写成元组 <code>("name",)</code>、多字段记得带逗号。</p>
+</blockquote>
+<hr>
+<h2 id="五四个问题决定用不用">五、四个问题，决定用不用</h2>
+<p><img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261220110523209-892173726.png" alt="image" loading="lazy"></p>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th>建议</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>百万级小对象、字段固定</td>
+<td>✅ 用 <code>__slots__</code> 或 <code>@dataclass(slots=True)</code></td>
+</tr>
+<tr>
+<td>对象只有几百/几千个</td>
+<td>❌ 收益可忽略，别牺牲灵活性</td>
+</tr>
+<tr>
+<td>测试要 <code>monkeypatch</code> 实例属性、插件要挂字段</td>
+<td>❌ 不用，或留 <code>_extra</code> 槽</td>
+</tr>
+<tr>
+<td>继承链不受你控制（框架基类带 <code>__dict__</code>）</td>
+<td>❌ 子类写 slots 也白写</td>
+</tr>
+<tr>
+<td>要被 <code>weakref</code> 引用</td>
+<td>⚠️ 加 <code>__weakref__</code> 槽（每个实例多 16 字节）</td>
+</tr>
+<tr>
+<td>要兼容 pickle 协议 0/1、Python ≤ 3.10</td>
+<td>⚠️ 写 <code>__getstate__</code> / <code>__setstate__</code></td>
+</tr>
+<tr>
+<td>需要 property 校验</td>
+<td>✅ 槽名 <code>_x</code> + property <code>x</code></td>
+</tr>
+<tr>
+<td>只读不可变数据</td>
+<td>✅ <code>@dataclass(frozen=True, slots=True)</code></td>
+</tr>
+<tr>
+<td>用过一次就丢的短命对象</td>
+<td>❌ 省的是内存峰值里的稳态部分，短命对象收益有限</td>
+</tr>
+</tbody>
+</table>
+<p>再强调一遍最容易忽略的一条：<strong>先量再上</strong>。用 <code>tracemalloc</code> 量 10 万个真实对象，别拿 <code>sys.getsizeof(实例) + sys.getsizeof(实例.__dict__)</code> 的加法当结论——那个数字在你的 Python 版本上可能翻倍。</p>
+<hr>
+<h2 id="六面试速答">六、面试速答</h2>
+<p><strong>Q1：<code>__slots__</code> 为什么省内存？省在哪？</strong><br>
+省在每个实例不再单独拥有一个 <code>__dict__</code>：类的字段表变成固定的偏移量，值直接内联在实例对象里。对象本体因为要存槽位反而更大（4 槽 48 → 64 字节），但整体（实例 + 字典）从约 113 字节降到约 73 字节（tracemalloc，3.13 实测，4 字段）。</p>
+<p><strong>Q2：为什么 <code>sys.getsizeof(实例)</code> 看 slots 反而更大？</strong><br>
+普通实例只存一个指向字典的指针；slots 实例把每个字段值都内联在对象里（每个槽 8 字节 + 对象头）。所以「只看本体」会误判，必须把附属的字典一起算，或直接用 tracemalloc 量真实分配。</p>
+<p><strong>Q3：加了 <code>__slots__</code> 一定没有 <code>__dict__</code> 吗？什么时候还会有？</strong><br>
+不一定。① 某个父类没有写 <code>__slots__</code>（包括普通类、普通 dataclass），子类即使写 slots 也继承父类的 <code>__dict__</code>；② 子类自己没写 <code>__slots__</code>；③ 你在 <code>__slots__</code> 里显式写了 <code>"__dict__"</code>（等于自愿放弃收益）；④ 写了 <code>"__weakref__"</code> 只是多弱引用槽，不会带来字典。</p>
+<p><strong>Q4：为什么子类加了 <code>__slots__</code> 内存没降？</strong><br>
+最常见是父类没写 <code>__slots__</code>，或者子类忘了写 <code>__slots__</code>；其次是子类重复声明父类已有槽位（不报错，但白占 8 字节/个）；多继承两个非空 slots 基类会在类创建时直接 <code>TypeError</code>。</p>
+<p><strong>Q5：slots 对象能 pickle 吗？能 weakref 吗？</strong><br>
+pickle 看协议和版本：Python 3.11+ 的协议 ≥ 2 靠默认 <code>object.__getstate__</code> 可以往返，协议 0/1 会报 <code>TypeError</code>；Python 3.10 及更早版本没有这个默认兜底，跨版本序列化时最稳妥的做法是显式写 <code>__getstate__</code> / <code>__setstate__</code>。<code>deepcopy</code> 走另一条协议，正常。weakref 默认报 <code>TypeError</code>，必须在 <code>__slots__</code> 里加 <code>"__weakref__"</code>。</p>
+<p><strong>Q6：什么时候不该用 <code>__slots__</code>？</strong><br>
+对象数量不大；需要给实例动态挂属性（含测试 monkeypatch、插件扩展）；继承链里有不带 slots 的第三方基类；依赖 <code>vars(obj)</code> / <code>obj.__dict__</code> 的序列化或框架；需要兼容旧协议 pickle 又不想写状态方法。</p>
+<p><strong>一句话总结：<code>__slots__</code> 用「固定字段表 + 内联存储」换掉「每个实例一份字典」；省的是 40 字节/实例级别的真实内存和动态属性能力。先量、再决定，继承链和序列化要提前验。</strong></p>
+<hr>
+<h2 id="下一篇">下一篇</h2>
+<p><strong>第 13 篇 · 告别阻塞：<code>async/await</code> 协程底层原理与事件循环</strong></p>
+<p>模块二到这里收官。下一篇进入模块三「并发与异步编程」：<code>async def</code> 调用之后为什么只拿到一个协程对象、函数体根本没跑？<code>await</code> 到底在等什么，<code>__await__</code> 返回的又是什么？<code>asyncio.run</code> 背后的事件循环如何在一个线程里同时盯住 1000 个请求？从协程的状态机讲起。</p>
+<blockquote>
+<p>系列共 40 篇，本篇是模块二「面向对象与魔法方法」第 7 篇（模块二收官）。</p>
+</blockquote>
+<hr>
+<h2 id="写在系列之后">写在系列之后</h2>
+<p>本篇的2个 Demo 均可直接运行，完整源码获取方式：</p>
+<p>Gitee仓库源码 → <a href="https://gitee.com/jasoncode-aitest/python-advanced" target="_blank" rel="noopener nofollow">https://gitee.com/jasoncode-aitest/python-advanced</a></p>
+<p>示例仓库地址，本篇对应 <code>02_oop_magic/demo_13_slots_basic.py</code>、<code>demo_14_slots_pitfalls.py</code></p>
+<p>本文为基础原理与示例讲解。更多的其它用法技巧在 AITest 智能接口测试平台中的工程化落地、边界处理与实战封装思路。</p>
+
+
+</div>
+<div id="MySignature" role="contentinfo">
+    <div>作者：<a href="http://www.cnblogs.com/yinjia/" target="_blank">Jason</a></div>
+<div>出处：<a href="http://www.cnblogs.com/yinjia/" target="_blank">http://www.cnblogs.com/yinjia/</a></div>
+<div>本文版权归作者和博客园共有，欢迎转载，但未经作者同意必须保留此段声明，且在文章页面明显位置给出原文连接，否则保留追究法律责任的权利。 </div>
+</div>
+<div class="clear"></div>
+
+	<div class="postDesc">posted on 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-23 15:40">2026-12-23 15:40</span>&nbsp;
+<a href="https://www.cnblogs.com/yinjia">JasonCode编程</a>&nbsp;
+阅读(<span id="post_view_count">11</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24026813);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fyinjia%2Fp%2F24026813&amp;targetId=24026813&amp;targetType=0" target="_blank">举报</a>
+</div>

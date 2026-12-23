@@ -1,0 +1,183 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/zhangs1986/p/23388246" title="发布于 2026-12-23 08:11">
+    
+
+    <span role="heading" aria-level="2">k8s集群"幽灵证书"故障排查复盘</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                <div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p><img src="https://img2024.cnblogs.com/blog/273387/202610/273387-20261024112634168-537443055.png" alt="image" loading="lazy"></p>
+<p>周四晚上十一点多发版时K8s 集群里多个Deployment 无法正常创建 Pod。但整个集群目前来说是正常的，已经在跑的服务还没有异常；事件信息里反复出现同一句话：</p>
+<pre><code class="language-Plain">Failed to create new replica set "comm-users-65df5c8496": 
+Get "https://192.168.0.2:6443/api/v1/namespaces/cloud-project/resourcequotas": 
+x509: certificate has expired or is not yet valid: 
+current time 2026-10-15T23:17:29+08:00 is after 2025-09-20T02:33:49Z
+</code></pre>
+<p>x509 证书过期，看起来是个很经典的问题。当时心想，查一下哪个证书到期了，续签一下就行。没想到这一查，查了将近两个小时。</p>
+<h2 id="第一轮把所有-pem-翻了个遍">第一轮：把所有 .pem 翻了个遍</h2>
+<p>第一反应是去 master 节点（192.168.0.2）上看 API Server 的证书。我们的集群是二进制部署的，证书统一放在 /etc/kubernetes/ssl/ 下。写了个循环把所有 pem 文件的有效期都打了一遍：</p>
+<pre><code class="language-Bash">for cert in /etc/kubernetes/ssl/*.pem; do
+  echo "=== $cert ==="
+  openssl x509 -in "$cert" -noout -dates 2&gt;/dev/null || echo "跳过"
+done
+</code></pre>
+<p>结果出乎意料——所有证书有效期都到 <strong>2072 年</strong>，当年签发的时候给的是 50 年，CA 根证书更是到了 2122 年。kubernetes.pem、aggregator-proxy.pem、kubelet.pem，一个比一个长命。</p>
+<p>不死心，又跑到 etcd 节点（192.168.0.3）上查了一遍 etcd.pem，同样到 2072 年。</p>
+<p>到这里，心里已经开始犯嘀咕了。磁盘上的证书全都没问题，但报错是实打实的。</p>
+<h2 id="第二轮怀疑-kubeconfig-内嵌证书">第二轮：怀疑 kubeconfig 内嵌证书</h2>
+<p>接着想到，kube-controller-manager 和 kube-scheduler 连 API Server 用的是 kubeconfig 文件，里面内嵌了 base64 编码的客户端证书。这些证书不是磁盘上的 .pem 文件，而是直接写在 YAML 里的。赶紧提取出来看：</p>
+<pre><code class="language-Bash">cat /etc/kubernetes/kube-controller-manager.kubeconfig \
+  | grep "client-certificate-data" \
+  | awk '{print $2}' \
+  | base64 -d \
+  | openssl x509 -noout -dates
+</code></pre>
+<p>有效期到 2072 年。scheduler 的也一样。admin 用户的 kubeconfig 倒是签发时间比较新（2025 年 3 月），但那是 kubectl 用的，跟 controller-manager 创建 ReplicaSet 是两码事。</p>
+<p>线索又断了。</p>
+<h2 id="第三轮发现-kube-lb以为找到了突破口">第三轮：发现 kube-lb，以为找到了突破口</h2>
+<p>排查过程中发现 master 节点上跑了两个监听 6443 端口的进程：</p>
+<pre><code class="language-Plain">LISTEN  192.168.0.2:6443   kube-apiserver(pid=7129)
+LISTEN  127.0.0.1:6443       kube-lb(pid=7263,7264)
+</code></pre>
+<p>kube-lb 是什么？翻了一下进程信息，原来是个 <strong>nginx 反向代理</strong>，配置在 /etc/kube-lb/conf/kube-lb.conf：</p>
+<pre><code class="language-Nginx">stream {
+    upstream backend {
+        server 192.168.0.3:6443    max_fails=2 fail_timeout=3s;
+        server 192.168.0.2:6443   max_fails=2 fail_timeout=3s;
+    }
+    server {
+        listen 127.0.0.1:6443;
+        proxy_pass backend;
+    }
+}
+</code></pre>
+<p>这是一个高可用架构——本地 nginx 做四层代理，后面挂2个 master 节点的 API Server。controller-manager 和 scheduler 连的是 127.0.0.1:6443，请求会被轮询分发到 0.2、0.3 节点。</p>
+<p>当时眼睛一亮：会不会是其中某个节点的 API Server 证书过期了，nginx 轮询到那个节点就报错？</p>
+<p>兴冲冲地直接连了每个节点的 6443 端口：</p>
+<pre><code class="language-Bash">for ip in 192.168.0.2 192.168.0.3; do
+  echo "=== $ip ==="
+  echo | openssl s_client -connect $ip:6443 2&gt;/dev/null \
+    | openssl x509 -noout -dates
+done
+</code></pre>
+<p>三个全是 2072 年到期。</p>
+<p>到这一步，真的有点懵了。磁盘上找不到，内嵌的没有，所有 API Server 实例返回的证书也全都正常。那这个过期的证书到底从哪来的？</p>
+<h2 id="转折一条命令揭开真相">转折：一条命令揭开真相</h2>
+<p>冷静下来重新审视报错信息。错误里提到的过期时间是 2025-09-20T02:33:49Z，精确到秒。而我们见过的所有 .pem 证书，有效期都是整整齐齐的 50 年。这个时间戳更像是某种<strong>自动生成</strong>的短期证书。</p>
+<p>问题都发给公司运维，提了一句——会不会是 kube-apiserver 进程内部在内存里生成的证书？试着用特定的 SNI 名称去连：</p>
+<pre><code class="language-Bash">timeout 10 openssl s_client \
+  -connect 192.168.0.2:6443 \
+  -servername apiserver-loopback-client \
+  -showcerts &lt;/dev/null 2&gt;/dev/null \
+  | openssl x509 -noout -subject -issuer -dates
+</code></pre>
+<p>输出：</p>
+<pre><code class="language-Plain">subject= /CN=apiserver-loopback-client@1726803229
+issuer= /CN=apiserver-loopback-client-ca@1726803229
+notBefore=Sep 20 02:33:49 2024 GMT
+notAfter=Sep 20 02:33:49 2025 GMT
+</code></pre>
+<p>找到了。就是这个 apiserver-loopback-client 证书，2024 年 9 月 20 日生成，有效期恰好一年，2025 年 9 月 20 日过期。时间完全吻合。</p>
+<h2 id="根因">根因</h2>
+<p>这个证书是 kube-apiserver 在<strong>启动时动态生成在内存里</strong>的，不落盘。它用于 API Server 自身的回环连接——当 API Server 需要作为客户端连接自己时（比如 Aggregation Layer 调用 aggregated API、内部的 admission webhook 等），走的就是这个 loopback 证书建立的 TLS 通道。</p>
+<p>翻了一下源码，有效期是硬编码的：</p>
+<pre><code class="language-Go">const loopbackCertValidity = 365 * 24 * time.Hour
+</code></pre>
+<p>一年，写死在代码里，没有启动参数可以调。</p>
+<p>而这个 kube-apiserver 进程从 2024 年 9 月 20 日启动后一直稳定运行，没有重启过。一年后证书到期，内存里的 TLS 通道就废了。所有需要经过 loopback 连接的请求全部失败，controller-manager 创建 ReplicaSet 的请求首当其冲。</p>
+<p>这也解释了为什么之前怎么都找不到——<strong>它压根就不在磁盘上</strong>。</p>
+<h2 id="修复">修复</h2>
+<p>修复方法简单到令人发指：<strong>重启 kube-apiserver</strong>。</p>
+<pre><code class="language-Bash">systemctl restart kube-apiserver
+</code></pre>
+<p>重启后 API Server 会重新生成一张新的 loopback 证书，有效期从当前时间起一年。每个 master 节点逐个滚动重启，间隔 30 秒，集群不中断服务。</p>
+<p>重启后验证：</p>
+<pre><code class="language-Bash">timeout 10 openssl s_client \
+  -connect 127.0.0.1:6443 \
+  -servername apiserver-loopback-client \
+  -showcerts &lt;/dev/null 2&gt;/dev/null \
+  | openssl x509 -noout -dates
+
+# notAfter=Oct 20 ... 2027 GMT  ← 新的到期时间
+</code></pre>
+<p>问题解决。</p>
+<h2 id="后续措施">后续措施</h2>
+<h3 id="监控脚本">监控脚本</h3>
+<p>写了个简单的 shell 脚本加到 crontab 里，每天检查每个 master 节点的 loopback 证书剩余天数：</p>
+<pre><code class="language-Bash">#!/bin/bash
+ALERT_DAYS=30
+NODES="192.168.0.3 192.168.0.2"
+
+for node in $NODES; do
+  expiry=$(timeout 10 openssl s_client \
+    -connect ${node}:6443 \
+    -servername apiserver-loopback-client \
+    -showcerts &lt;/dev/null 2&gt;/dev/null \
+    | openssl x509 -noout -enddate 2&gt;/dev/null | cut -d= -f2)
+
+  expiry_ts=$(date -d "$expiry" +%s)
+  now_ts=$(date +%s)
+  days_left=$(( (expiry_ts - now_ts) / 86400 ))
+
+  if [ $days_left -le $ALERT_DAYS ]; then
+    echo "🚨 [$node] loopback 证书将在 ${days_left} 天后过期！"
+    # 接入钉钉/企微告警
+  fi
+done
+</code></pre>
+<h3 id="定期滚动重启">定期滚动重启</h3>
+<p>既然证书只有 1 年寿命且不可配置，那就定个规矩——每半年滚动重启一次 kube-apiserver，让证书自动刷新：</p>
+<pre><code class="language-Bash"># crontab -e
+# 每年 4 月和 10 月 1 日凌晨 3 点重启
+0 3 1 4,10 * systemctl restart kube-apiserver
+</code></pre>
+<p>每节点错开时间，避免同时重启导致短暂不可用。</p>
+<p>回过头来看，这个故障其实不复杂，但排查过程中走了不少弯路。</p>
+<p><strong>最大的坑在于"思维定势"</strong>。提到证书过期，条件反射就是去看磁盘上的 .pem 文件、kubeconfig 里的内嵌证书。这些全查了一遍，全是正常的。直到最后才想到——还有一种证书根本不在文件系统里，它只存在于进程的内存中。</p>
+<p><strong>另一个教训是对组件内部机制了解不够深</strong>。如果一开始就知道 kube-apiserver 有个 loopback 证书机制，直接用 openssl s_client -servername apiserver-loopback-client 一条命令就能定位，不用花两个小时把整个集群的证书翻了个底朝天。</p>
+<p><strong>K8s 1.19.7 这个版本也确实够老了</strong>（2021 年的），很多设计上的粗糙之处在后续版本里已经优化。但在没有条件升级的情况下，了解这些"暗坑"并建立对应的监控，就是运维的必修课。</p>
+<p>最后，写这篇复盘的时候搜了一下，发现踩这个坑的人还真不少。很多人在 Stack Overflow 和 GitHub Issues 上问过类似的问题，症状千奇百怪——有 Pod 创建失败的、有 metrics-server 不通的、有 kubectl exec 报错的——根因都是同一个：<strong>apiserver-loopback-client 这张藏在内存里的一年期证书到期了，而且还不能一次性搞定</strong>。</p>
+<p>希望能帮到同样被这个"幽灵证书"折腾的人。</p>
+
+
+</div>
+<div id="MySignature" role="contentinfo">
+    <div style="background: rgb(230, 250, 230); padding: 10px 10px 10px 10px; border: 1px dashed rgb(224, 224, 224); font-family: 微软雅黑; font-size: 13px">
+作者：<a href="http://www.cnblogs.com/zhangs1986/" target="_blank">一个码农的日常</a>
+<br>公众号【一个码农的日常】
+
+<br>
+出处：<a href="http://zhangs1986.cnblogs.com/" target="_blank">http://zhangs1986.cnblogs.com/</a>
+<br>
+码云：<a href="https://gitee.com/huanzui" target="_blank">https://gitee.com/huanzui</a>
+<br>
+本文版权归作者和博客园共有，欢迎转载，但未经作者同意必须保留此段声明，且在文章页面明显位置给出原文连接，否则保留追究法律责任的权利。
+
+ 
+<div style="position: fixed; right: 140px; bottom: 40px" id="div_diggc">            
+    <div class="diggit" style="height: 25px; background-image: none; color: #FFFFFF; background-color: #2DAEBF; border: medium none; font-weight: bold; text-decoration: none">
+        <span class="diggnum"><a style="color: #FFFFFF; font-size: 12pt" href="#top">Top</a></span>         
+    </div>            
+</div>
+ 
+</div>
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-23 08:11">2026-12-23 08:11</span>&nbsp;
+<a href="https://www.cnblogs.com/zhangs1986">一个码农的日常</a>&nbsp;
+阅读(<span id="post_view_count">87</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23388246);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fzhangs1986%2Fp%2F23388246&amp;targetId=23388246&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
