@@ -1,0 +1,170 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/yellow3gold/p/24073242" title="发布于 2026-12-25 08:53">
+    
+        <img src="/images/aigc-marker.svg" class="text-front-icon" title="本文内容由AI生成" alt="AIGC标识">
+
+    <span role="heading" aria-level="2">给用户开放正则后，10 秒超时为什么救不了场</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                <div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<blockquote>
+<p><strong>AI 生成声明</strong>：本文内容由 AI 生成或经 AI 辅助完成，请注意甄别。</p>
+</blockquote>
+<p>在文本抽取系统里，把正则表达式开放给业务人员配置很常见：系统把文档转成文本切好段，拿配置的正则逐段匹配，抽出命中的内容。</p>
+<p>为了防止业务填出低效正则把服务卡死，通常会给正则加上超时，比如 10 秒。但真跑起来会发现：<strong>单次匹配确实 10 秒能停，整个任务照样卡几个小时，最后落库的数据还是错的。</strong></p>
+<p>问题不在超时参数本身，而在它周围的调用方式。</p>
+<h2 id="1-先看回溯有多夸张">1. 先看回溯有多夸张</h2>
+<p>这条正则看起来挺正常，用来匹配“一串中文词组加顿号/逗号分隔直到行尾”：</p>
+<pre><code class="language-python">r'([一-龥]+[、，\s]*)+$'
+</code></pre>
+<p>测试文本用 <code>"自然环境、" * k + "。"</code>（末尾多一个句号，让它匹配不到行尾），在 Python 3.8 标准库 <code>re</code> 下实测：</p>
+<table>
+<thead>
+<tr>
+<th>文本长度</th>
+<th><code>re.match</code> 耗时</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>26 字符（k=5）</td>
+<td>7.21 ms</td>
+</tr>
+<tr>
+<td>36 字符（k=7）</td>
+<td>417 ms</td>
+</tr>
+<tr>
+<td>41 字符（k=8）</td>
+<td>3305 ms</td>
+</tr>
+<tr>
+<td>51 字符（k=10）</td>
+<td>&gt; 5000 ms（测试脚本强杀）</td>
+</tr>
+</tbody>
+</table>
+<p>41 个字符就要 3.3 秒。原因是 <code>[一-龥]+</code> 外面又套了 <code>+</code>：同一串汉字可以被切成无数种分段组合，内层管长度、外层管组数。结尾 <code>$</code> 匹配失败，引擎只能把指数级的分段方式全部回溯一遍。</p>
+<h2 id="2-换-regex-加-timeout10解决了什么">2. 换 <code>regex</code> 加 <code>timeout=10</code>，解决了什么</h2>
+<p>标准库 <code>re</code> 没有超时参数，一旦回溯只能硬跑完。第三方 <code>regex</code> 模块原生支持 <code>timeout</code>，常见封装是：</p>
+<pre><code class="language-python">import regex
+
+def search_with_timeout(pattern, text):
+    try:
+        return pattern.search(text, timeout=10)
+    except TimeoutError:
+        return None
+</code></pre>
+<p>实测这个封装本身很准：设 <code>timeout=0.5</code>，到点抛出内置 <code>TimeoutError</code>，耗时就在 0.5 秒左右。</p>
+<p>另外很多人担心 GIL。实测下来：<code>re</code> 回溯匹配时确实几乎占死 GIL（后台计数线程在 0.685 秒匹配里只自增了约 10 万次，而空闲 0.5 秒能自增 938 万次）；但 <code>regex</code> 匹配期间会释放 GIL（0.5 秒搜索期间后台自增 945 万次，与空闲时几乎一样）。</p>
+<p>所以 <code>regex</code> 超时没救场，不是因为 GIL 锁死了所有线程，而是下面三件事。</p>
+<h2 id="3-三个真正让超时失效的原因">3. 三个真正让超时失效的原因</h2>
+<h3 id="31-单次超时架不住循环里无限续杯">3.1 单次超时，架不住循环里无限续杯</h3>
+<p><code>timeout=10</code> 管的是一次 <code>search</code> 调用，不是一条规则的总预算。放到抽取代码里通常长这样：</p>
+<pre><code class="language-python">for value in paragraphs:                       # 一份文档几百上千段
+    for sentence in split_sentence(value):     # 句子模式还有内层循环
+        cleaned = ws_pattern.sub('', sentence)
+        if search_with_timeout(compiled, cleaned):
+            result.append(sentence)
+</code></pre>
+<p>每进一次循环，计时器重置为 10 秒。1000 段文本都触发回溯，一个字段就是 <code>1000 × 10s ≈ 2.78 小时</code>。外层再串行跑几十个字段，单份文件按天算都不奇怪。</p>
+<p>实测把单次超时改成 0.05 秒跑 100 段必回溯的文本，总耗时正好 5.00 秒——预算被一段段花光了。而且正则回溯对相似文本是确定性重演的，第 1 段超时了，后面 999 段大概率还会超时，循环却没有任何熔断。</p>
+<p><code>regex</code> 虽然释放了 GIL，但干活的 worker 线程本身被占着。线程池里所有 worker 都陷在这种循环中时，池子吞吐照样归零，队列里的任务全部积压。</p>
+<p>还有一点：<code>timeout</code> 只管 <code>search</code>/<code>match</code>，<strong>管不到 <code>regex.compile</code></strong>。如果正则里拼了词库关键词，编译本身就不可控。实测把关键词拼成 <code>(词1|词2|...)</code> 后：</p>
+<ul>
+<li>5 万个词（正则约 50 万字符）：<code>regex.compile</code> 耗时 <strong>3.94 秒</strong></li>
+<li>20 万个词（正则约 200 万字符）：耗时 <strong>14.77 秒</strong></li>
+</ul>
+<p>而 <code>compile</code> 一般写在循环外、超时封装外，这十几秒完全不受 <code>timeout</code> 约束。</p>
+<h3 id="32-超时返回-none和没匹配上混在一起">3.2 超时返回 <code>None</code>，和“没匹配上”混在一起</h3>
+<p><code>except TimeoutError: return None</code> 是最伤的一行：它不抛错、不打日志，让上层把“系统故障”当成“正常业务结果”。</p>
+<p>在 <code>if search_with_timeout(...)</code> 里，<code>None</code> 就是没命中，直接走下一段。后果分三种：</p>
+<ul>
+<li><strong>用于前置筛选时</strong>：拿规则匹配整篇长文本，超时返回 <code>None</code>，被当成“内容不匹配”，有效文档直接被判成无效文件。</li>
+<li><strong>用于字段抽取时</strong>：全部超时导致字段为空，文件进异常目录，备注写“关键字无匹配结果”。运维和业务的排查方向全被带向词表和文档转换，没有任何线索指向正则超时。</li>
+<li><strong>最隐蔽的情况</strong>：外层如果有别的统计数据兜底，失败判断可能被跳过——代码继续往下走，把业务字段为空、只带统计字段的记录写进数据库，状态还返回“成功”。这种脏数据不会触发任何重跑和告警。</li>
+</ul>
+<h3 id="33-真正执行的正则不是用户写的那条">3.3 真正执行的正则，不是用户写的那条</h3>
+<p>很多抽取配置支持 <code>{词库条件}</code> 之类的占位符，运行时先查词库，再把关键词拼进正则：</p>
+<pre><code class="language-python">repl = "(" + "|".join(words) + ")"
+pattern = template.replace(placeholder, repl)
+compiled = regex.compile(pattern)
+</code></pre>
+<p>这里没转义、没判空，会踩三个具体的坑（均已实测）：</p>
+<p><strong>1）特殊字符变成正则语法。</strong> 词库里有个词叫 <code>C++</code>：</p>
+<pre><code class="language-python">import regex
+regex.compile("C++").search("C++语言").group(0)   # 结果是 'C'，不是 'C++'
+</code></pre>
+<p>在 Python 3.8 的 <code>re</code> 里 <code>C++</code> 会报 <code>multiple repeat</code>；但在 <code>regex</code> 里，第二个 <code>+</code> 被解析为“占有量词”（Python 3.11 起标准库 <code>re</code> 也支持该语法），编译不报错，匹配的却是字母 <code>C</code>。<code>Node.js</code> 里的 <code>.</code> 则会匹配任意字符。</p>
+<p><strong>2）括号不配平，整份文件陪葬。</strong> 词库里混入一个未闭合的 <code>(</code>，拼进外层括号后 <code>regex.compile</code> 直接抛 <code>regex.error</code>。它既不是 <code>TimeoutError</code>，发生位置又在超时封装之外的 <code>compile</code> 里，异常冒泡到整份文件的外层 <code>try</code>——一个字段的词库脏数据，让其他没问题的字段全部抽不成。</p>
+<p><strong>3）查不到词时拼出 <code>()</code>，反而匹配一切。</strong></p>
+<pre><code class="language-python"># 词库查空：words = []
+"(" + "|".join(words) + ")"          # 结果是 '()'
+bool(regex.search("()", "任意文本"))  # True！空分组匹配任意位置的空串
+</code></pre>
+<p>原本业务意图是“词库为空，不该命中任何内容”，结果变成“每一段文本都命中”，整篇文档被塞进字段值。</p>
+<p>就算列表不为空，只要里面混了一个空字符串 <code>''</code>，拼出来就是 <code>(|词B)</code>，竖线左边的空分支同样能匹配一切。</p>
+<h3 id="顺带一提匹配前删掉所有空白也会改变正则语义">顺带一提：匹配前删掉所有空白，也会改变正则语义</h3>
+<p>有的抽取代码在匹配前会先执行 <code>re.sub(r'[\s\r\n\t]', '', text)</code> 把空白全删掉。实测 <code>'公司 拥有'</code> 配规则 <code>'公司\s+拥有'</code>，原本能匹配，删掉空格变成 <code>'公司拥有'</code> 后，<code>\s+</code> 要求至少一个空白，反而永远匹配不上。而且失去空格、换行这些天然分隔边界后，部分回溯表达式能切分的位置变多，回溯空间反而更大。</p>
+<h2 id="4-怎么改四处小改动">4. 怎么改：四处小改动</h2>
+<h3 id="第一处超时抛专用异常不要返回-none">第一处：超时抛专用异常，不要返回 <code>None</code></h3>
+<pre><code class="language-python">class RegexTimeoutError(Exception):
+    pass
+
+def search_with_timeout(pattern, text, timeout=10):
+    try:
+        return pattern.search(text, timeout=timeout)
+    except TimeoutError:
+        raise RegexTimeoutError(f"正则匹配超时({timeout}s)")
+</code></pre>
+<p>匹配循环里不要捕获它。第一段超时立即抛出并中断整个循环，<strong>一个 <code>raise</code> 同时解决“循环续杯”和“无熔断”</strong>。</p>
+<p>然后在字段调用处单独捕获：记录明确的超时日志，并把本次结果标记为失败（或明确的“部分成功”并写明哪个字段超时），绝不能落到“成功 + 空备注”或“关键字无匹配结果”分支。如果业务确实想限时内抽多少算多少，就在字段外加一个总截止时间 <code>deadline = time.monotonic() + 60</code>，每次按剩余时间传 <code>timeout</code>，耗尽即抛异常。</p>
+<h3 id="第二处compile-单独抓语法错保存规则时先离线体检">第二处：<code>compile</code> 单独抓语法错，保存规则时先离线体检</h3>
+<p>运行时把 <code>regex.compile</code> 包进 <code>try ... except regex.error</code>，报错信息带上正则片段，别让它伪装成文件解析失败炸掉整份文档。</p>
+<p>更划算的是在后台保存/发布规则的接口里做离线体检：先替换词库占位符得到最终正则，用几条真实的长文本样本跑 <code>compiled.search(sample, timeout=0.5)</code>，0.5 秒跑不完直接拒绝保存，提示存在回溯风险。把烂规则拦在入库前，比线上兜底便宜得多。</p>
+<h3 id="第三处词库拼接先转义空值显式处理">第三处：词库拼接先转义，空值显式处理</h3>
+<pre><code class="language-python">import re
+
+words = []
+for w in raw_words:                 # 词库原始词列表
+    w = (w or "").strip()
+    if w and w not in words:
+        words.append(w)             # 去空白、去空串、去重
+
+if not words:
+    repl = "(?!)"                   # 永不匹配；不要拼成匹配一切的 '()'
+else:
+    repl = "(" + "|".join(re.escape(w) for w in words) + ")"
+</code></pre>
+<ul>
+<li><code>re.escape</code> 保证 <code>C++</code> 变成 <code>C\+\+</code>，按字面意思匹配；</li>
+<li><code>(?!)</code> 是负向先行断言（当前位置后面不能是“空”，永远矛盾），语义正好是“永不匹配”；</li>
+<li>如果词库达到几万、几十万规模，别硬拼巨型正则。先用普通子串包含做初筛（<code>any(k in text for k in words)</code>），把无关段落筛掉，只对少数候选行跑用户正则——既避开 <code>compile</code> 的高耗时，又大幅缩小坏正则回溯的范围。</li>
+</ul>
+<h3 id="第四处别在匹配前抹掉全部空白">第四处：别在匹配前抹掉全部空白</h3>
+<p>把原始文本交给正则匹配；如果确实要规整 PDF 里多余的空白，折中做法是压缩成单个空格 <code>' '.join(text.split())</code>，保留词间边界，而不是把空白删空。</p>
+<h2 id="结尾">结尾</h2>
+<p><code>timeout=10</code> 本身没坏，单跑 <code>search</code> 它掐表很准。救不了场的是它周围的设计：循环里无限续杯的预算、把超时等同于未匹配的返回值、不受保护的 <code>compile</code>，以及没转义就拼进去的动态词库。</p>
+<p>给用户开放正则，就要默认使用者不懂回溯。超时只是最后一道保险丝——保险丝烧断时应该跳闸亮灯，而不是悄悄推回去继续供电，更不能报一声“一切正常”。</p>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0.001388888888888889" data-date-updated="2026-12-25 08:55">2026-12-25 08:53</span>&nbsp;
+<a href="https://www.cnblogs.com/yellow3gold">新*</a>&nbsp;
+阅读(<span id="post_view_count">70</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24073242);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fyellow3gold%2Fp%2F24073242&amp;targetId=24073242&amp;targetType=0" target="_blank">举报</a>
+</div>
+        

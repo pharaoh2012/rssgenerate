@@ -1,0 +1,425 @@
+
+	<h1 class="postTitle"><a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/yinjia/p/24044363" title="发布于 2026-12-25 10:40">
+    
+
+    <span role="heading" aria-level="2">【高阶语法篇13-并发与异步编程】告别阻塞：Python async/await 协程底层原理与事件循环</span>
+    
+
+</a>
+</h1>
+	<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>批量执行 100 条接口用例，每条平均等 200ms。</p>
+<p>同步脚本跑完要 20 秒。同事把 <code>for</code> 循环换成 <code>asyncio.gather</code>，耗时降到 0.3 秒左右。第二天他写另一个批量脚本，在函数前加了 <code>async def</code>、调用处补了 <code>await</code>，结果总耗时一点没变，日志里还多了一行：</p>
+<pre><code class="language-text">RuntimeWarning: coroutine 'run_case' was never awaited
+</code></pre>
+<p><code>async def</code> 不是「把函数变并发」的开关。它只改变了一件事：<strong>调用这个函数时，不再直接执行函数体，而是返回一个可以被暂停、被恢复的协程对象</strong>。至于它什么时候跑、跑到哪里让出、什么时候回来——全由事件循环说了算。</p>
+<p>这一篇把这套机制拆开：协程对象到底是什么、<code>await</code> 在等什么、事件循环在单线程里怎么同时盯着几百个请求，以及五个只在运行期才暴露的坑。</p>
+<p>配套源码在 <code>03_async_await/</code>，两个文件都能直接跑：</p>
+<pre><code class="language-bash">cd 03_async_await
+python demo_01_async_await_basic.py
+python demo_02_async_pitfalls.py
+</code></pre>
+<blockquote>
+<p>环境：Python 3.10+，只用标准库。本文实测输出来自 Python 3.13.14（Windows 64 位），耗时数据随机器波动 ±0.02s 左右。</p>
+</blockquote>
+<hr>
+<h2 id="一调用-async-def为什么函数体没执行">一、调用 <code>async def</code>，为什么函数体没执行</h2>
+<p>先看一段最小代码。<code>fetch_case</code> 是一个再普通不过的 <code>async def</code>：</p>
+<pre><code class="language-python">async def fetch_case(case_id):
+    print(f"  开始执行 {case_id}")
+    await asyncio.sleep(0.05)
+    print(f"  执行完成 {case_id}")
+    return case_id
+</code></pre>
+<p><code>demo_01_async_await_basic.py</code> 的第一个函数 <code>demo_lazy_coroutine()</code> 做了个对照：</p>
+<pre><code class="language-python"># BAD：只调用不驱动，协程停在 CREATED，函数体里的 print 不会出现
+coro = fetch_case("TC-001")
+print(f"type(coro) -&gt; {type(coro).__name__}，状态 -&gt; {inspect.getcoroutinestate(coro)}")
+coro.close()
+
+# GOOD：交给 asyncio.run，由事件循环驱动到结束并取回返回值
+result = asyncio.run(fetch_case("TC-002"))
+print(f"asyncio.run 返回 -&gt; {result}")
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[1] 调用 async def 只拿到协程对象，函数体根本没跑
+  type(coro) -&gt; coroutine，状态 -&gt; CORO_CREATED
+  开始执行 TC-002
+  执行完成 TC-002
+  asyncio.run 返回 -&gt; TC-002
+</code></pre>
+<p>只调用 <code>fetch_case("TC-001")</code> 时，<code>开始执行 TC-001</code> 一个字都没打印。<code>type(coro)</code> 是 <code>coroutine</code>，<code>inspect.getcoroutinestate(coro)</code> 给出状态 <code>CORO_CREATED</code>——<strong>函数体一行都没跑，只是造出了一个「还没启动的执行现场」</strong>。</p>
+<p>协程对象有四个状态：</p>
+<table>
+<thead>
+<tr>
+<th>状态</th>
+<th>含义</th>
+<th>怎么进入</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>CORO_CREATED</code></td>
+<td>刚创建，还没启动</td>
+<td>调用 <code>async def</code> 函数</td>
+</tr>
+<tr>
+<td><code>CORO_RUNNING</code></td>
+<td>正在执行</td>
+<td>被 <code>send()</code> / <code>await</code> 驱动</td>
+</tr>
+<tr>
+<td><code>CORO_SUSPENDED</code></td>
+<td>停在某个 <code>await</code> 处，等恢复</td>
+<td>协程内部 <code>await</code> 一个还没完成的 awaitable</td>
+</tr>
+<tr>
+<td><code>CORO_CLOSED</code></td>
+<td>结束或已关闭</td>
+<td><code>return</code>、抛异常、<code>close()</code></td>
+</tr>
+</tbody>
+</table>
+<p><img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261222112404307-353025772.png" alt="image" loading="lazy"><br>
+注意第四种关闭方式：<code>coro.close()</code>。如果协程创建之后一直没被驱动，最终被垃圾回收，解释器会给一句提示——这就是开头那条 <code>RuntimeWarning: coroutine '...' was never awaited</code> 的来历，后面第五节还会看到。</p>
+<hr>
+<h2 id="二手动-sendnone协程靠让出恢复推进">二、手动 <code>send(None)</code>：协程靠「让出—恢复」推进</h2>
+<p>既然协程不会自己跑，那它是被谁、怎么驱动的？<code>asyncio.run</code> 看起来像个黑盒，其实把盒子拆开只有两个动作：<code>send</code> 和 <code>yield</code>。</p>
+<p><code>demo_01</code> 的第二个函数 <code>demo_manual_send()</code> 没用事件循环，直接手动驱动了一个协程：</p>
+<pre><code class="language-python">async def trace_coroutine(case_id):
+    print("  1. 协程开始执行，跑到 await 处让出")
+    await asyncio.sleep(0)  # 让出一次控制权给调用方
+    print("  2. 被 send(None) 恢复，继续跑到 return")
+    return f"{case_id}:passed"
+
+
+def demo_manual_send():
+    coro = trace_coroutine("TC-001")
+    yielded = coro.send(None)
+    print(f"  第 1 次 send(None) 让出 -&gt; {yielded!r}，状态 -&gt; {inspect.getcoroutinestate(coro)}")
+
+    try:
+        coro.send(None)
+    except StopIteration as stop:
+        print(f"  第 2 次 send(None) 结束 -&gt; StopIteration.value = {stop.value!r}")
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[2] 手动 send(None) 驱动协程：await 让出，恢复后由 StopIteration 带出返回值
+  1. 协程开始执行，跑到 await 处让出
+  第 1 次 send(None) 让出 -&gt; None，状态 -&gt; CORO_SUSPENDED
+  2. 被 send(None) 恢复，继续跑到 return
+  第 2 次 send(None) 结束 -&gt; StopIteration.value = 'TC-001:passed'
+</code></pre>
+<p>两次 <code>send(None)</code> 对应两次状态切换：</p>
+<ol>
+<li><strong>第一次 <code>send(None)</code></strong>：协程启动（<code>CORO_CREATED → CORO_RUNNING</code>），打印第 1 行，遇到 <code>await asyncio.sleep(0)</code> 后让出，把控制权交回调用方，状态变成 <code>CORO_SUSPENDED</code>。<code>send()</code> 的返回值是协程这次 <code>yield</code> 出来的对象（这里是 <code>None</code>）。</li>
+<li><strong>第二次 <code>send(None)</code></strong>：协程从刚才暂停的位置恢复（<code>CORO_SUSPENDED → CORO_RUNNING</code>），打印第 2 行，执行到 <code>return</code>。协程结束的反常之处在于：<strong>它不是把返回值 <code>return</code> 给 <code>send()</code>，而是抛出 <code>StopIteration</code>，把返回值放在 <code>exception.value</code> 里</strong>。所以外面才有 <code>try ... except StopIteration as stop: stop.value</code> 这种写法。</li>
+</ol>
+<p>这和生成器是同一套「迭代器协议」：生成器用 <code>yield</code> 产出值、用 <code>send()</code> 推进，协程把「产出值」换成了「让出控制权」，把「最终返回值」放进了 <code>StopIteration.value</code>。</p>
+<p>所以，<code>await</code> 到底在等什么？答案是：<strong>等一个实现了 <code>__await__()</code> 的对象，迭代它返回的迭代器</strong>。</p>
+<p><code>demo_01</code> 第三个函数 <code>demo_custom_awaitable()</code> 自己写了一个：</p>
+<pre><code class="language-python">class CaseTicket:
+    """实现了 __await__ 就能被 await，返回的迭代器由事件循环负责推进。"""
+
+    def __await__(self):
+        print("  __await__ 被调用，返回生成器交给事件循环")
+        yield from asyncio.sleep(0.05).__await__()
+        return "ticket-ok"
+
+
+async def use_ticket():
+    return await CaseTicket()
+</code></pre>
+<p>输出：</p>
+<pre><code class="language-text">[3] await 的本质：迭代 __await__() 返回的迭代器
+  __await__ 被调用，返回生成器交给事件循环
+  await 自定义 awaitable 得到 -&gt; ticket-ok
+</code></pre>
+<p><code>await obj</code> 大致做了三件事：</p>
+<ol>
+<li>调用 <code>obj.__await__()</code>，拿到一个迭代器（协程对象、<code>Task</code>、<code>Future</code>、自定义对象都实现了 <code>__await__</code>）；</li>
+<li>迭代它：每次迭代器 <code>yield</code> 出一个对象，就相当于告诉事件循环「我在等这个，先跑别人」；</li>
+<li>当等待对象就绪，事件循环继续 <code>send(value)</code> 推进同一个迭代器；迭代器结束时的 <code>StopIteration.value</code>，就是整个 <code>await</code> 表达式的结果。<br>
+<img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261222112441203-241236438.png" alt="image" loading="lazy"></li>
+</ol>
+<p>回到 <code>asyncio</code> 的日常写法：<code>await asyncio.sleep(0.2)</code> 里的 <code>sleep()</code> 返回的就是一个 awaitable，它内部通过 <code>__await__</code> 让出一个 <code>Future</code>；<code>await task</code> 里的 <code>Task</code> 也是 awaitable，它一层层 <code>_step()</code> 去驱动自己包着的协程。最外层永远是事件循环。</p>
+<hr>
+<h2 id="三事件循环一个线程一张就绪队列">三、事件循环：一个线程，一张就绪队列</h2>
+<p>现在可以回答那个反直觉的问题了：Python 只有一个线程，怎么同时「等」1000 个请求？</p>
+<p>因为事件循环根本不是一个「同时等 1000 个东西」的线程，而是一个<strong>反复跑 <code>while</code> 的调度器</strong>。把它简化成伪代码，核心逻辑就三块：</p>
+<pre><code class="language-python">while has_work():
+    # 1. 把所有就绪回调依次跑完
+    while ready:
+        callback = ready.popleft()
+        callback()              # 对协程来说就是 coro.send(None)，一路跑到下一个 await
+
+    # 2. 没事干了，用 selector 等 IO 就绪或最近定时器到期
+    timeout = delay_of_next_timer()
+    events = selector.select(timeout)
+
+    # 3. 谁就绪了，把谁的回调重新放回就绪队列
+    ready.extend(callback for _, callback in events)
+    ready.extend(due_timers())
+</code></pre>
+<p>（真实的 <code>asyncio</code> 实现还要处理取消、回调链、线程安全唤醒、异步生成器等细节，但主干就是这个循环。）</p>
+<p>这意味着两件关键的事：</p>
+<ul>
+<li><strong>切换是协作式的</strong>：只有协程主动 <code>await</code> 时，事件循环才拿回控制权。一个还没跑到 <code>await</code> 的协程，会一直占着线程跑完自己的每一行代码，没有「时间片」可以强制打断它。</li>
+<li><strong>等待是被登记的，不是被阻塞的</strong>：<code>await asyncio.sleep(0.2)</code> 不会让线程睡 0.2 秒，而是往事件循环的定时器队列里放一条「0.2 秒后把我恢复」的记录，然后立刻让出。线程转而处理别的就绪协程；等 <code>selector.select()</code> 发现时间到了，再把这个协程放回就绪队列。</li>
+</ul>
+<p><code>demo_01</code> 第五个函数 <code>demo_single_thread_loop()</code> 验证了「同一个线程、同一个循环」：</p>
+<pre><code class="language-python">async def _worker(name):
+    loop = asyncio.get_running_loop()
+    print(f"  {name} 线程={threading.current_thread().name} loop={id(loop)}")
+    await asyncio.sleep(0.05)
+    return name
+
+
+async def _run_workers():
+    return await asyncio.gather(*(_worker(name) for name in ("A", "B", "C")))
+</code></pre>
+<p>输出：</p>
+<pre><code class="language-text">[5] 并发不是多线程：三个协程跑在同一个线程、同一个事件循环上
+  A 线程=MainThread loop=1459860478880
+  B 线程=MainThread loop=1459860478880
+  C 线程=MainThread loop=1459860478880
+  结果 -&gt; ['A', 'B', 'C']
+</code></pre>
+<p>三行里的 <code>loop=...</code> 数字完全一样（数字每次运行会变，这里只说明是同一次运行、同一个循环对象），线程名都是 <code>MainThread</code>。<strong><code>asyncio</code> 的并发是「单线程上的协程调度」，不是「多线程」</strong>。</p>
+<p><img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261222112523369-1225558897.png" alt="image" loading="lazy"></p>
+<h2 id="四串行-await-与-asynciogather差别只在等待是否重叠">四、串行 <code>await</code> 与 <code>asyncio.gather</code>：差别只在等待是否重叠</h2>
+<p>有了上面的机制，「为什么 <code>gather</code> 快」就很好解释了。</p>
+<p><code>demo_01</code> 第四个函数 <code>demo_serial_vs_gather()</code> 模拟了 3 个耗时各 0.2 秒的请求：</p>
+<pre><code class="language-python">async def _request_case(case_id, base):
+    print(f"  开始 {case_id} @ +{time.perf_counter() - base:.2f}s")
+    await asyncio.sleep(0.2)
+    print(f"  结束 {case_id} @ +{time.perf_counter() - base:.2f}s")
+    return f"{case_id}:200"
+
+
+async def _run_serial():
+    base = time.perf_counter()
+    results = [await _request_case(case_id, base) for case_id in CASES]
+    return results, time.perf_counter() - base
+
+
+async def _run_gather():
+    base = time.perf_counter()
+    results = await asyncio.gather(*(_request_case(case_id, base) for case_id in CASES))
+    return list(results), time.perf_counter() - base
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[4] 串行 await vs asyncio.gather：同样 3 个耗时 0.2s 的请求
+  开始 TC-001 @ +0.00s
+  结束 TC-001 @ +0.21s
+  开始 TC-002 @ +0.21s
+  结束 TC-002 @ +0.41s
+  开始 TC-003 @ +0.41s
+  结束 TC-003 @ +0.62s
+  串行结果=['TC-001:200', 'TC-002:200', 'TC-003:200']，总耗时=0.62s
+  开始 TC-001 @ +0.00s
+  开始 TC-002 @ +0.00s
+  开始 TC-003 @ +0.00s
+  结束 TC-001 @ +0.20s
+  结束 TC-002 @ +0.20s
+  结束 TC-003 @ +0.20s
+  gather 结果=['TC-001:200', 'TC-002:200', 'TC-003:200']，总耗时=0.20s
+</code></pre>
+<p>对照着看时间戳：</p>
+<ul>
+<li><strong>串行</strong>（<code>BAD</code>）：列表推导里一个个 <code>await</code>。<code>TC-001</code> 要等到 +0.21s 才结束，<code>TC-002</code> 才开始——<strong>每一次 <code>await</code> 都把当前协程挂起，直到这一个结果回来才继续往下走</strong>。总耗时 = 0.2 + 0.2 + 0.2 + 调度开销 ≈ 0.62s。</li>
+<li><strong><code>gather</code></strong>（<code>GOOD</code>）：三个协程在 +0.00s 同时开始，各自在第一个 <code>await asyncio.sleep(0.2)</code> 处登记定时器后让出；循环手上同时挂着三个定时器，只等最晚的那个到期；+0.20s 三个一起恢复。总耗时 ≈ 0.2s。</li>
+</ul>
+<p>这里要注意三个容易误解的点：</p>
+<ol>
+<li><strong><code>gather</code> 不是「3 倍速」</strong>，它是把 3 段等待重叠了。等待时间占总耗时比例越高，加速越明显；如果每个请求都在纯 CPU 计算（没有 <code>await</code> 让出），<code>gather</code> 一点都不会快。</li>
+<li><strong>结果顺序是有保证的</strong>：<code>gather</code> 返回的列表顺序与传入协程的顺序一致（上面两个都按 <code>TC-001/002/003</code> 返回），不是「谁先完成谁在前」。</li>
+<li><strong>并发 ≠ 并行</strong>：3 个协程全程在同一个 <code>MainThread</code>、同一个 loop 上跑。真正利用多核是「多进程」的事，下一篇讲 GIL 时会展开。<br>
+<img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261222112555361-203450805.png" alt="image" loading="lazy"></li>
+</ol>
+<h2 id="五五个只在运行期暴露的坑">五、五个只在运行期暴露的坑</h2>
+<p><code>demo_02_async_pitfalls.py</code> 里每个坑都是 <code>BAD</code> / <code>GOOD</code> 并排，直接运行看输出。</p>
+<h3 id="坑-1加了-async-却忘了-await或者只调用不驱动">坑 1：加了 <code>async</code> 却忘了 <code>await</code>，或者只调用不驱动</h3>
+<pre><code class="language-text">[1] 忘了 await：业务没执行，回收时只收到一条 RuntimeWarning
+  BAD  -&gt; RuntimeWarning: coroutine '_send_report' was never awaited
+  报告发送中...
+  GOOD -&gt; asyncio.run 正常驱动执行
+</code></pre>
+<p>代码里的对照：</p>
+<pre><code class="language-python"># BAD：只调用不 await，函数体不执行，协程被回收时才告警
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    _send_report()
+    gc.collect()
+
+# GOOD：交给 asyncio.run 驱动，函数体真正执行
+asyncio.run(_send_report())
+</code></pre>
+<p>解释器不会在调用 <code>_send_report()</code> 的那一刻报错——它确实合法地返回了一个协程对象，只是没有人驱动它。等这个协程对象被垃圾回收，解释器才在 GC 时发出 <code>RuntimeWarning</code>。<strong>线上最常见的表现是「接口没被调用、数据没写进去，但日志里什么都没有」</strong>，因为很多框架会吞掉或者延迟输出这个 Warning。</p>
+<p>修法很简单：在协程里就 <code>await</code>，在同步入口就 <code>asyncio.run</code>，在后台调度就 <code>asyncio.create_task</code> 并且保存引用、在合适的位置 <code>await</code>（见坑 5）。</p>
+<h3 id="坑-2在-async-def-里调用同步阻塞函数">坑 2：在 <code>async def</code> 里调用同步阻塞函数</h3>
+<p>这是生产里最隐蔽、破坏力最大的一个。看 <code>demo_02</code> 第二个函数 <code>demo_blocking_call()</code> 的实测：</p>
+<pre><code class="language-text">[2] async 里调同步阻塞函数：一个 time.sleep 冻住整个事件循环
+  BAD  time.sleep(0.3) -&gt; 耗时 0.30s，心跳最大间隔 0.30s
+  GOOD to_thread 包装  -&gt; 耗时 0.30s，心跳最大间隔 0.03s
+</code></pre>
+<p>这个 Demo 的测法是：起一个每 0.02 秒跑一次的「心跳协程」记录相邻两次心跳的时间间隔，然后主协程执行一段耗时 0.3 秒的阻塞操作。<code>BAD</code> 与 <code>GOOD</code> 的差别：</p>
+<pre><code class="language-python"># BAD：同步阻塞 0.3 秒，事件循环整整 0.3 秒转不动
+time.sleep(0.3)
+
+# GOOD：丢到工作线程，事件循环继续调度心跳协程
+await asyncio.to_thread(time.sleep, 0.3)
+</code></pre>
+<p><code>time.sleep(0.3)</code> 期间线程真的在睡，事件循环没有机会跑别的协程，所以心跳的最大间隔直接变成了 0.30s——<strong>整个服务里所有请求、所有定时任务、包括 WebSocket 心跳，全都被这一行代码冻住了 0.3 秒</strong>。换成 <code>asyncio.to_thread</code> 后，阻塞操作被丢进线程池，主线程继续跑事件循环，心跳最大间隔回落到 0.03s 左右（就是一个心跳周期 + Windows 定时器精度）。</p>
+<p>哪些操作会阻塞事件循环？</p>
+<ul>
+<li><code>time.sleep()</code>、同步的 <code>requests.get()</code>、同步数据库驱动、同步文件 IO（大文件读写）；</li>
+<li>同步对象存储 SDK（比如 <code>boto3</code>、MinIO 客户端）；</li>
+<li>CPU 密集计算（循环、加解密、大 JSON 解析）也会独占事件循环，因为协程在算完之前不会 <code>await</code>。</li>
+</ul>
+<p>修法按场景选：</p>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th>修法</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>等待类操作（sleep、同步 HTTP、文件/对象存储）</td>
+<td><code>await asyncio.to_thread(fn, *args)</code>（Python 3.9+）</td>
+</tr>
+<tr>
+<td>已经是异步库的调用（httpx、asyncpg、aioredis）</td>
+<td>直接用 <code>await</code>，别混用同步版本</td>
+</tr>
+<tr>
+<td>CPU 密集计算</td>
+<td>进程池 / <code>ProcessPoolExecutor</code>，不是 <code>to_thread</code>（GIL 仍会挡住多线程）</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p><code>asyncio.to_thread</code> 用的是事件循环的默认线程池（上限约 <code>min(32, os.cpu_count() + 4)</code> 个线程），适合几秒内的阻塞 IO，不适合把长耗时 CPU 任务一股脑塞进去。</p>
+</blockquote>
+<h3 id="坑-3在已经运行的事件循环里再调-asynciorun">坑 3：在已经运行的事件循环里再调 <code>asyncio.run</code></h3>
+<pre><code class="language-text">[3] 在已运行的事件循环里再调 asyncio.run：直接 RuntimeError
+  BAD  -&gt; RuntimeError: asyncio.run() cannot be called from a running event loop
+  GOOD -&gt; 直接 await 正常完成
+</code></pre>
+<p><code>asyncio.run()</code> 的职责是「创建一个新事件循环并运行到结束」，一个线程同时只能有一个正在运行的事件循环，所以它看到当前线程已有运行中的 loop 就直接抛 <code>RuntimeError</code>。在 FastAPI 路由、Jupyter、已经 <code>async def</code> 的函数里调用 <code>asyncio.run</code>，都会撞上这个错。</p>
+<pre><code class="language-python"># BAD：协程里再起一个事件循环，解释器不允许嵌套
+asyncio.run(inner_coro)
+
+# GOOD：协程内部要等待就直接 await；asyncio.run 只在同步入口调一次
+await inner_coro
+</code></pre>
+<p>还有一种真实场景：Celery worker 是同步进程，但执行引擎是异步的，每次任务都 <code>asyncio.run(...)</code> 会反复创建、关闭事件循环，出现 <code>Event loop is closed</code> 以及数据库连接池绑定到旧循环的问题。后面「项目实战延伸」里的 <code>async_loop.py</code> 就是解法——<strong>在 worker 进程里维护一个常驻事件循环，用 <code>run_until_complete</code> 复用</strong>。</p>
+<h3 id="坑-4await-一个普通返回值">坑 4：<code>await</code> 一个普通返回值</h3>
+<pre><code class="language-text">[4] await 一个普通返回值：TypeError，await 只接受 awaitable
+  BAD  -&gt; TypeError: object str can't be used in 'await' expression
+  GOOD 同步函数直接调用 -&gt; TC-001:passed
+</code></pre>
+<pre><code class="language-python"># BAD：普通函数返回值不是 awaitable
+async def _await_plain_value_bad():
+    return await _sync_get_status("TC-001")
+
+# GOOD：同步函数直接调用，不加 await
+async def _call_sync_good():
+    return _sync_get_status("TC-001")
+</code></pre>
+<p>报错文案会跟着实际类型变化：<code>await 42</code> 是 <code>object int can't be used in 'await' expression</code>，<code>await None</code> 则是 <code>object NoneType can't be used in 'await' expression</code>。记住 <code>await</code> 右边只接受实现了 <code>__await__()</code> 的对象（协程、<code>Task</code>、<code>Future</code>、<code>asyncio.sleep()</code> 这类协程函数调用结果）。同步函数如果会阻塞，不是加 <code>await</code>，而是用 <code>await asyncio.to_thread(fn, ...)</code> 包一层。</p>
+<h3 id="坑-5create_task-后不保存不-await主协程结束就被取消">坑 5：<code>create_task</code> 后不保存、不 <code>await</code>，主协程结束就被取消</h3>
+<pre><code class="language-text">[5] create_task 后不 await：主协程一结束，后台任务被 asyncio.run 取消
+  报告任务开始
+  主协程结束
+  报告任务被取消，生成未完成
+  报告任务开始
+  报告任务完成
+  主协程拿到 -&gt; report.pdf
+</code></pre>
+<p>前 3 行是 <code>BAD</code>，后 3 行是 <code>GOOD</code>。</p>
+<pre><code class="language-python"># BAD：任务刚开头，主协程就返回，收尾阶段任务收到 CancelledError
+async def _forget_task_bad():
+    asyncio.create_task(_report_job())
+    await asyncio.sleep(0.01)
+    print("  主协程结束")
+
+# GOOD：保存任务引用并 await，确保后台任务跑完、异常也能被看到
+async def _await_task_good():
+    task = asyncio.create_task(_report_job())
+    result = await task
+    print(f"  主协程拿到 -&gt; {result}")
+</code></pre>
+<p><code>asyncio.create_task()</code> 只是把协程排进事件循环，不会等它跑完。当 <code>asyncio.run(main())</code> 里的主协程一结束，<code>asyncio.run</code> 会<strong>取消所有还挂着的任务</strong>，再关闭循环——于是 <code>报告任务完成</code> 永远不会出现。</p>
+<p>这就是为什么「发个通知、写条日志」这种 fired-and-forget 写法在 asyncio 里特别危险：你以为后台在跑，其实主流程一退它就被取消了。正确做法：</p>
+<ul>
+<li>直接 <code>await</code> 那个协程（如果不需要并发）；</li>
+<li>需要后台跑就 <code>task = asyncio.create_task(...)</code>，<strong>把 <code>task</code> 存到一个长期存活的结构里</strong>（比如 <code>set</code>、类的属性），并在退出前 <code>await</code> 或 <code>await asyncio.gather(*tasks)</code>；Python 3.11+ 推荐用 <code>async with asyncio.TaskGroup()</code> 管理一组任务，任何任务失败都会在退出 <code>async with</code> 时统一抛出。</li>
+</ul>
+<hr>
+<h2 id="六面试速答">六、面试速答</h2>
+<p><strong>Q1：<code>async/await</code> 是协程还是线程？它靠什么实现并发？</strong><br>
+是协程，不是线程。<code>async def</code> 定义的是协程函数，调用返回协程对象；协程由 <code>Task</code> 包装后交给事件循环，在单线程里轮流执行。碰到 <code>await</code> 就让出控制权，事件循环去跑别的协程，IO 就绪后再回来恢复。</p>
+<p><strong>Q2：<code>await</code> 底层做了什么？</strong><br>
+<code>await obj</code> 调用 <code>obj.__await__()</code> 得到一个迭代器，然后迭代它：每次 <code>yield</code> 出的对象是「我在等待的 awaitable」，事件循环在它就绪后通过 <code>send()</code> 继续推进迭代器；迭代结束抛 <code>StopIteration</code>，<code>StopIteration.value</code> 就是 <code>await</code> 表达式的结果。</p>
+<p><strong>Q3：为什么调用 <code>async def</code> 函数后，函数体没有执行？</strong><br>
+因为调用它只创建协程对象（状态 <code>CORO_CREATED</code>），函数体要等第一次 <code>send(None)</code> 才开始执行。必须由事件循环驱动：<code>asyncio.run</code>、<code>await</code>、<code>asyncio.create_task</code> / <code>gather</code>，否则它一直停在 <code>CORO_CREATED</code>，最后被回收时产生 <code>RuntimeWarning: coroutine ... was never awaited</code>。</p>
+<p><strong>Q4：为什么 <code>async def</code> 里用 <code>time.sleep</code> 会把整个服务卡住？</strong><br>
+事件循环是单线程协作式调度，只有协程在 <code>await</code> 处主动让出才会切换。<code>time.sleep</code> 是同步阻塞，不经过事件循环，线程睡多久事件循环就停多久，期间所有协程（包括其他请求、心跳、定时任务）全部卡住。用 <code>await asyncio.sleep()</code> 代替，或把阻塞操作放进 <code>asyncio.to_thread()</code>。</p>
+<p><strong>Q5：<code>asyncio.gather</code>、<code>await</code> 串行、<code>create_task</code> 三者有什么区别？</strong><br>
+串行 <code>await</code> 是「等完一个再等下一个」，总耗时相加；<code>gather</code> 把多个协程同时交给事件循环并发执行并等全部完成，结果按传入顺序返回，总耗时约等于最慢的那个；<code>create_task</code> 只是把协程排进循环，立即返回 <code>Task</code> 对象，不等待结果，若不保存引用 / 不 <code>await</code>，主协程结束时可能被取消。另外 <code>gather</code> 默认一个协程抛异常会立刻向外抛（其他任务继续跑），需要全部收结果时传 <code>return_exceptions=True</code>。</p>
+<p><strong>Q6：协程能利用多核吗？CPU 密集任务怎么办？</strong><br>
+标准的 <code>asyncio</code> 协程跑在单个线程、单个事件循环里，不能利用多核；它擅长的是 IO 密集型任务（网络、数据库、文件等待）。CPU 密集任务两个方向：用 <code>ProcessPoolExecutor</code> / 多进程真正吃满多核；或者把阻塞调用丢进 <code>asyncio.to_thread</code>，但它仍受 GIL 限制，只适合等待外设的同步 IO。下一篇会专门讲 GIL 和选型。</p>
+<p>一句话总结：<strong><code>async def</code> 只是造出可暂停的协程；<code>await</code> 把控制权让给事件循环并登记恢复条件；事件循环在单线程里用一张就绪队列 + 一个 selector，把成百上千个 IO 等待重叠起来。阻塞调用是它唯一的天敌。</strong></p>
+<hr>
+<h2 id="写在最后">写在最后</h2>
+<p>很多人对 <code>async/await</code> 的理解停在「加个 <code>async</code>，把 <code>await</code> 补上就快了」。但开头那个「耗时一点没变」的例子说明：<strong>如果协程里全是同步阻塞代码，加多少个 <code>async</code> 都只是多了一层没人执行的壳</strong>。</p>
+<p>记住事件循环的视角就顺了：它像一个独苗服务员，负责在几十桌之间来回跑。<code>await</code> 相当于客人说「我去打个电话，菜好了叫我」——服务员先服务别桌，等菜好了再回来；<code>time.sleep</code> 相当于服务员自己坐在这一桌干等，整个餐厅都被他冻住了。</p>
+<p>下一篇把镜头拉近到 <code>asyncio.gather</code>：批量并发请求到底怎么写、结果顺序怎么保证、一个协程失败会不会影响其他任务、超时后用 <code>wait_for</code> 取消任务时资源怎么释放。</p>
+<hr>
+<h2 id="下一篇">下一篇</h2>
+<p><strong>第 14 篇 · 异步实战：<code>asyncio.gather</code> 批量并发请求与超时控制</strong></p>
+<p>这一篇只演示了「三个协程一起等」的最小模型。真实的批量请求要复杂得多：1000 个请求不能一次全丢进事件循环（要 <code>Semaphore</code> 限流）、单个请求超时要取消并清理、部分失败要保留其他成功结果、还要处理取消信号和重试。下一篇把这些拼成一个能上生产的批量执行模板。</p>
+<blockquote>
+<p>系列共 40 篇，本篇是模块三「并发与异步编程」第 1 篇。</p>
+</blockquote>
+<hr>
+<h2 id="项目实战延伸">项目实战延伸</h2>
+<ul>
+<li>在自研的接口测试平台后端里，这五类坑几乎都有真实落点（全栈异步栈：FastAPI + 异步 SQLAlchemy + httpx）：
+<ul>
+<li><strong>并行执行器</strong>：限制同时执行的用例数时用信号量，保护进度计数与 WebSocket 推送时用互斥锁，收集所有任务结果后逐项区分取消异常与普通异常——<code>gather</code> 必须配合异常处理和取消检查，不能裸 <code>await</code>。</li>
+<li><strong>工作台看板</strong>：个人工作台并行查 4 个独立的仓储查询，空间看板并行查 6 个；这些互不依赖的数据库查询如果 <code>await</code> 串行做，接口延迟会线性叠加。</li>
+<li><strong>对象存储客户端</strong>：底层 boto3 是同步 SDK，上传/下载/删除等操作统一用 <code>await asyncio.to_thread(...)</code> 包装，避免阻塞事件循环。</li>
+<li><strong>WebSocket 订阅循环</strong>：读取 Redis 消息时用 <code>await asyncio.wait_for(..., timeout=2.0)</code> 并捕获超时异常，防止“读消息”无限卡住。</li>
+<li><strong>常驻事件循环</strong>：Celery worker 是同步进程，但执行引擎是异步的。通过维护进程级常驻事件循环并在 fork 后重置，既避免“事件循环已关闭”，也避免数据库连接池绑定到不同事件循环。</li>
+</ul>
+</li>
+</ul>
+<p>本文为原理与案例讲解，自研的AITest智能接口测试平台系统异步执行引擎、并发限流与任务取消的已完整实现，感兴趣的朋友欢迎交流探讨！</p>
+<hr>
+<h2 id="写在系列之后">写在系列之后</h2>
+<p>本篇的2个 Demo 均可直接运行，完整源码获取方式：</p>
+<p>示例仓库地址，本篇对应 <code>03_async_await/demo_01_async_await_basic.py</code>、<code>03_async_await/demo_02_async_pitfalls.py</code></p>
+
+
+</div>
+<div id="MySignature" role="contentinfo">
+    <div>作者：<a href="http://www.cnblogs.com/yinjia/" target="_blank">Jason</a></div>
+<div>出处：<a href="http://www.cnblogs.com/yinjia/" target="_blank">http://www.cnblogs.com/yinjia/</a></div>
+<div>本文版权归作者和博客园共有，欢迎转载，但未经作者同意必须保留此段声明，且在文章页面明显位置给出原文连接，否则保留追究法律责任的权利。 </div>
+</div>
+<div class="clear"></div>
+
+	<div class="postDesc">posted on 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-25 10:41">2026-12-25 10:40</span>&nbsp;
+<a href="https://www.cnblogs.com/yinjia">JasonCode编程</a>&nbsp;
+阅读(<span id="post_view_count">14</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24044363);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fyinjia%2Fp%2F24044363&amp;targetId=24044363&amp;targetType=0" target="_blank">举报</a>
+</div>
