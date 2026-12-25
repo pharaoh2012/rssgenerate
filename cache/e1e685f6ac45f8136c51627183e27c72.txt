@@ -1,0 +1,370 @@
+
+        <h1 class="postTitle">
+            <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/token-ai/p/23978818" title="发布于 2026-12-15 14:09">
+    
+
+    <span role="heading" aria-level="2">别再吹 Rust/GPUI 写 IDE 了！Win11 实测 .NET 11 NativeAOT 实战 AwA Code：内存省 10 倍、追平 ripgrep、8 大场景全胜</span>
+    
+
+</a>
+
+        </h1>
+        <div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>上一篇测了 AwAUI 在基础 UI 场景下跟 Rust/GPUI 的对比。基础控件跑得快是一回事，放到代码编辑器 / IDE 这种同时吃渲染管线、大文件内存、磁盘搜索和高频按键响应的复杂桌面应用里，.NET Native AOT 到底表现如何，只能拿完整项目出来跑数据。</p>
+<p>本文记录我们基于 <strong>.NET 11 / C# 15 Native AOT + AwAUI（Direct3D 11 / Metal / Vulkan）+ AwA.Arc</strong> 构建开源桌面 IDE <strong>AwA Code</strong> 过程中的实测对比与底层优化复盘。参照对象选了两款同赛道产品：</p>
+<ul>
+<li><strong>RSCode v1.150.0.1（<code>rokartur/rscode</code>）</strong>：Rust + GPUI 架构，内置 Bun 扩展运行时，主打替代 Electron 并兼容 VS Code 生态。</li>
+<li><strong>VS Code v1.150.0</strong>：Electron + Chromium + Node 标杆。</li>
+</ul>
+<p>文章前半部分先给完整三方同机压测数据与功能截图，后半部分重点拆解我们在 <strong>GC 与进程架构、5,000 文件 SIMD 检索（追平 <code>ripgrep</code>）、GPU 单通道渲染坍缩与批录制、Win32 帧合并</strong> 四个环节里踩过的坑和具体 C# 15 实现代码。</p>
+<p><img src="https://img2024.cnblogs.com/blog/3578564/202612/3578564-20261215140714995-1482850941.png" alt="AwA.Code (AwAUI) vs RSCode (Rust) vs VS Code 综合效率雷达与核心记分卡" loading="lazy"></p>
+<hr>
+<h2 id="一被测对象概况与功能边界">一、被测对象概况与功能边界</h2>
+<p>AwA Code 仍在高频迭代中，目前尚未达到 100% 替代 VS Code 全部插件生态的程度，但日常开发工作台主干已经完整实装（不是精简版文本框）：</p>
+<ul>
+<li><strong>首次启动配置迁移与工作区信任</strong>：自动探测本机 VS Code / Cursor / Windsurf / Trae / Antigravity / Kiro 的 <code>User/</code> 目录，支持 JSONC 注释与尾逗号安全解析，一键导入 <code>settings.json</code>、<code>keybindings.json</code> 与 <code>snippets/</code>。</li>
+<li><strong>工作台、终端与扩展宿主</strong>：自定义标题栏、主/副侧边栏、二叉树嵌套分屏、共享文档缓冲、多会话分屏终端（<code>AwA.Arc.Terminal</code>）、Open VSX 市场浏览与 SHA-256 校验安装，以及锁定版本 MIT Code OSS 的扩展宿主 RPC 桥接。</li>
+<li><strong>编辑器、LSP、DAP 与 Git</strong>：Monarch 语法高亮、代码折叠、Minimap、Sticky Scroll、多光标、面包屑、CodeLens / Inlay Hints / Signature Help；LSP 预设（C# / TypeScript / Python / C++）、DAP 调试（<code>netcoredbg</code> / <code>debugpy</code> / Node）；真实 <code>git</code> 集成（状态分组、双栏可编辑 Diff、Blame、行内差异条、提交历史图）。</li>
+</ul>
+<p><img src="https://img2024.cnblogs.com/blog/3578564/202612/3578564-20261215140716619-878589967.png" alt="AwA.Code 首次启动多编辑器一键导入向导（Windows 11 实机截图）" loading="lazy"></p>
+<p><img src="https://img2024.cnblogs.com/blog/3578564/202612/3578564-20261215140718375-245227461.png" alt="AwA.Code 工作台、Open VSX 扩展市场与分屏集成终端（Windows 11 实机截图）" loading="lazy"></p>
+<p><img src="https://img2024.cnblogs.com/blog/3578564/202612/3578564-20261215140718940-2118550022.png" alt="AwA.Code 源码管理与双栏可编辑 Git Diff（Windows 11 实机截图）" loading="lazy"></p>
+<hr>
+<h2 id="二测试环境语料与统计口径">二、测试环境、语料与统计口径</h2>
+<p>所有测试在同一台 Windows 11 物理机交互桌面会话中运行，固定 <code>1440 × 900</code> 窗口、独立全新 Profile、禁用第三方扩展，内存与 CPU 均统计<strong>整棵进程树</strong>（主进程 + 全部扩展宿主 / Bun / Node / Electron / 终端子进程）：</p>
+<ul>
+<li><strong>硬件与系统</strong>：Intel Core i7-11700F (8C/16T) / 64 GB DDR4 / NVIDIA GTX 1050 Ti / Windows 11 Build 26300 (<code>win-x64</code>)</li>
+<li><strong>安装包与运行目录体积</strong>：
+<ul>
+<li><strong>AwA Code (<code>win-x64</code> Native AOT)</strong>：主程序 <code>48.51 MB</code>，完整运行目录 <strong><code>53.92 MB</code></strong></li>
+<li><strong>RSCode v1.150.0.1</strong>：主程序 <code>102.22 MB</code>，完整运行目录 <strong><code>476.20 MB</code></strong>（含 <code>110 MB</code> 内置 <code>bun.exe</code>，为 AwA Code 的 8.8×）</li>
+<li><strong>VS Code v1.150.0</strong>：主程序 <code>227.31 MB</code>，单版本目录 <strong><code>1,004.46 MB</code></strong>（为 AwA Code 的 18.6×，已手工剔除旧版更新残留目录）</li>
+</ul>
+</li>
+<li><strong>三套确定性压测语料</strong>：
+<ol>
+<li><strong>5,000 文件 Git Monorepo（约 24 MB）</strong>：67 次提交、3 分支、20 个未提交修改文件、20 个 500 行模块文件；在 40 个文件内精确埋入 220 处检索目标 <code>BENCH_NEEDLE_ALPHA_7741</code>。</li>
+<li><strong>85,000 行可编辑 TypeScript 文件（<code>large_85k_editable.ts</code>，<code>2.98 MB</code>）</strong>：控制在 4 MiB 保护阈值以下，保证三款 IDE 全部开启完整 TS 语法高亮、折叠、Minimap 与实时编辑/撤销（逐一截图确认）。</li>
+<li><strong>150,000 行超大文件（<code>huge_150k.ts</code>，<code>6.09 MB</code>）</strong>：仅作单文件直开生存测试；因 AwA Code 超过 <code>4 MiB</code> 默认进入只读保护，所有滚动与编辑 CPU 公平对比均以 85K 可编辑文件为准。</li>
+</ol>
+</li>
+</ul>
+<hr>
+<h2 id="三三方实测数据总览">三、三方实测数据总览</h2>
+<h3 id="1-全场景进程树内存轨迹与系统资源密度">1. 全场景进程树内存轨迹与系统资源密度</h3>
+<p><img src="https://img2024.cnblogs.com/blog/3578564/202612/3578564-20261215140817868-55902700.png" alt="全场景进程树内存轨迹与系统资源密度" loading="lazy"></p>
+<table>
+<thead>
+<tr>
+<th>工作负载（整棵进程树 <code>WorkingSet / Private</code> MB）</th>
+<th style="text-align: right">AwA Code (.NET AOT)</th>
+<th style="text-align: right">RSCode (Rust+GPUI)</th>
+<th style="text-align: right">VS Code (Electron)</th>
+<th>AwA Code 省内存倍率</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1. 5,000 文件 Git 仓库静置空闲</td>
+<td style="text-align: right"><strong>96.2 / 89.5</strong></td>
+<td style="text-align: right">246.7 / 444.0</td>
+<td style="text-align: right">1,524.3 / 1,256.6</td>
+<td>2.6× (RS) / 15.8× (VS)</td>
+</tr>
+<tr>
+<td>2. 5,000 文件全局搜索峰值 (220 命中)</td>
+<td style="text-align: right"><strong>106.4 / 101.2</strong></td>
+<td style="text-align: right">258.6 / 454.1</td>
+<td style="text-align: right">1,474.6 / 1,241.2</td>
+<td>2.4× (RS) / 13.9× (VS)</td>
+</tr>
+<tr>
+<td>3. 连续打开 15 个大模块标签峰值</td>
+<td style="text-align: right"><strong>155.6 / 159.2</strong></td>
+<td style="text-align: right">830.9 / 1,386.5</td>
+<td style="text-align: right">2,247.9 / 1,776.9</td>
+<td>5.3× (RS) / 14.4× (VS)</td>
+</tr>
+<tr>
+<td>4. 全部关闭 15 个标签后</td>
+<td style="text-align: right"><strong>156.4 / 154.9</strong></td>
+<td style="text-align: right">808.3 / 1,352.1</td>
+<td style="text-align: right">2,104.0 / 1,631.4</td>
+<td>5.2× (RS) / 13.5× (VS)</td>
+</tr>
+<tr>
+<td>5. 重载组合（Git 面板 + 集成终端）</td>
+<td style="text-align: right"><strong>171.9 / 153.6</strong></td>
+<td style="text-align: right">929.7 / 1,380.9</td>
+<td style="text-align: right">2,320.2 / 1,766.1</td>
+<td>5.4× (RS) / 13.5× (VS)</td>
+</tr>
+<tr>
+<td>6. <strong>85K 全语法文件滚动 + 实时编辑峰值</strong></td>
+<td style="text-align: right"><strong>187.3 / 175.4</strong></td>
+<td style="text-align: right"><strong>1,958.6 / 2,552.2</strong></td>
+<td style="text-align: right"><strong>2,985.8 / 2,534.8</strong></td>
+<td><strong>10.5× WS / 14.6× Private (RS)</strong></td>
+</tr>
+<tr>
+<td>7. 150K 超大文件打开 (<code>6.09 MB</code>)*</td>
+<td style="text-align: right"><strong>157.2 / 145.5</strong>*</td>
+<td style="text-align: right">1,872.4 / 2,325.9</td>
+<td style="text-align: right">1,426.2 / 1,142.3</td>
+<td>11.9× (RS) / 9.1× (VS)</td>
+</tr>
+</tbody>
+</table>
+<p>空闲资源密度：AwA Code 为 <strong>1 进程 / 45 线程 / 549 句柄</strong>，RSCode 为 <strong>3 进程 / 96 线程 / 923 句柄</strong>，VS Code 为 <strong>11 进程 / 181 线程 / 3,499 句柄</strong>。</p>
+<h3 id="2-冷热启动大文件打开与-5k-交互延迟">2. 冷/热启动、大文件打开与 5K 交互延迟</h3>
+<p><img src="https://img2024.cnblogs.com/blog/3578564/202612/3578564-20261215140819464-1881296029.png" alt="启动与交互响应延迟对比" loading="lazy"></p>
+<table>
+<thead>
+<tr>
+<th>响应延迟指标（越低越好）</th>
+<th style="text-align: right">AwA Code (.NET AOT)</th>
+<th style="text-align: right">RSCode (Rust+GPUI)</th>
+<th style="text-align: right">VS Code (Electron)</th>
+<th>对比差距</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>冷启动 → 窗口就绪 / 首帧渲染</td>
+<td style="text-align: right"><strong>304 / 379 ms</strong></td>
+<td style="text-align: right">866 / 1,193 ms</td>
+<td style="text-align: right">386 / 504 ms</td>
+<td>首帧快 3.1× (RS) / 1.3× (VS)</td>
+</tr>
+<tr>
+<td>热启动中位数 → 窗口就绪 / 首帧渲染</td>
+<td style="text-align: right"><strong>213 / 304 ms</strong></td>
+<td style="text-align: right">793 / 1,191 ms</td>
+<td style="text-align: right">382 / 501 ms</td>
+<td>首帧快 3.9× (RS) / 1.6× (VS)</td>
+</tr>
+<tr>
+<td><strong>85K 全语法文件打开首帧 (<code>2.98 MB</code>)</strong></td>
+<td style="text-align: right"><strong>276 ms</strong></td>
+<td style="text-align: right">1,556 ms</td>
+<td style="text-align: right">2,429 ms</td>
+<td>快 5.6× (RS) / 8.8× (VS)</td>
+</tr>
+<tr>
+<td><strong>5,000 文件全局搜索首屏 (<code>220 命中/40 文件</code>)</strong></td>
+<td style="text-align: right"><strong>322 ms</strong></td>
+<td style="text-align: right">376 ms</td>
+<td style="text-align: right">424 ms</td>
+<td>最快，峰值内存 <code>106.4 MB</code></td>
+</tr>
+<tr>
+<td><strong>5,000 文件 Quick Open (<code>Ctrl+P</code>)</strong></td>
+<td style="text-align: right"><strong>87 ms</strong></td>
+<td style="text-align: right">504 ms*</td>
+<td style="text-align: right">213 ms</td>
+<td>快 5.8× (RS) / 2.4× (VS)</td>
+</tr>
+</tbody>
+</table>
+<h3 id="3-85k-重压滚动编辑-cpu-与静态空闲能耗">3. 85K 重压滚动/编辑 CPU 与静态空闲能耗</h3>
+<p><img src="https://img2024.cnblogs.com/blog/3578564/202612/3578564-20261215140821408-1058163756.png" alt="85K 重压 CPU、静态空闲能耗与分发体积对比" loading="lazy"></p>
+<table>
+<thead>
+<tr>
+<th>CPU 与能耗指标（越低越好）</th>
+<th style="text-align: right">AwA Code (.NET AOT)</th>
+<th style="text-align: right">RSCode (Rust+GPUI)</th>
+<th style="text-align: right">VS Code (Electron)</th>
+<th>对比差距</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>85K 全语法滚动总 CPU</strong> (<code>60 翻页 + 25 滚轮</code>)</td>
+<td style="text-align: right"><strong>937.5 ms</strong></td>
+<td style="text-align: right">4,406.2 ms</td>
+<td style="text-align: right">11,078.1 ms</td>
+<td>比 RSCode 低 4.7× / VS Code 低 11.8×</td>
+</tr>
+<tr>
+<td><strong>85K 实时编辑 + 撤销总 CPU</strong> (<code>15 编辑 + 5 撤销</code>)</td>
+<td style="text-align: right"><strong>687.5 ms</strong></td>
+<td style="text-align: right">11,937.5 ms</td>
+<td style="text-align: right">10,046.9 ms</td>
+<td>比 RSCode 低 17.4× / VS Code 低 14.6×</td>
+</tr>
+<tr>
+<td><strong>5K 仓库静置空闲 CPU%</strong> (单核等效)</td>
+<td style="text-align: right"><strong>0.00%</strong></td>
+<td style="text-align: right">1.04%</td>
+<td style="text-align: right">9.89%</td>
+<td>零后台空转</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2 id="四底层架构与性能优化拆解">四、底层架构与性能优化拆解</h2>
+<p>下面按真实调优顺序，拆开讲我们在内存、全文检索、GPU 渲染与大文件编辑四个关键点上的具体改动。</p>
+<h3 id="1-单进程-native-aot-与-net-11-桌面-gc-策略">1. 单进程 Native AOT 与 <code>.NET 11</code> 桌面 GC 策略</h3>
+<p>很多项目把 UI 壳用原生语言重写之后，内部仍然捆绑了重型 JS 运行时（例如 RSCode 目录下的 <code>110 MB</code> <code>bun.exe</code>），多进程序列化加上多份文档镜像缓存，导致 85K 文件下私有提交内存一路冲到 <code>2.55 GB</code>。</p>
+<p>AwA Code 的桌面宿主坚持单进程 Native AOT（零 <code>IL2026</code> / <code>IL3050</code> 反射与动态代码生成），只有在用户显式信任并启用第三方 VSIX 插件时才按需拉起扩展宿主子进程。同时在 <code>src/AwA.Code.Desktop/runtimeconfig.template.json</code> 里显式收敛了桌面端 GC 行为：</p>
+<pre><code class="language-json">{
+  "configProperties": {
+    "System.GC.Server": false,
+    "System.GC.Concurrent": true,
+    "System.GC.RetainVM": false,
+    "System.GC.ConserveMemory": 9,
+    "System.GC.HeapCount": 1,
+    "System.GC.DynamicAdaptationMode": 1
+  }
+}
+</code></pre>
+<p>配合 <code>PublishAot=true</code> 编译期的 <code>-p:ServerGarbageCollection=false -p:RetainVMGarbageCollection=false</code>，再叠加应用层的两道护栏：</p>
+<ol>
+<li>每个编辑器分组对已挂载的视图执行有界 LRU 限制，非活动标签切走时主动触发 <code>TrimMemoryCaches()</code> 与 <code>UIHost.TrimMemory</code>，释放字形图集与布局临时缓存；</li>
+<li>序列化全量使用 <code>Utf8JsonWriter</code> / <code>JsonDocument</code> 与源生成 <code>[JsonSerializable]</code> <code>AwACodeCoreJsonContext</code>，彻底避开反射元数据和动态代理分配。</li>
+</ol>
+<p>这样整个 7 阶段压测下来，WorkingSet 稳定在 <code>96.2 ~ 187.3 MB</code>，没有出现持续爬坡。</p>
+<hr>
+<h3 id="2-5000-文件全文搜索从-82-mb-分配优化到-331-mb总-cpu-追平-ripgrep">2. 5,000 文件全文搜索：从 82 MB 分配优化到 3.31 MB，总 CPU 追平 <code>ripgrep</code></h3>
+<p><img src="https://img2024.cnblogs.com/blog/3578564/202612/3578564-20261215140822878-591361393.png" alt="AwA.Code 5,000 文件全局搜索实机结果（220 处命中 / 40 个文件）" loading="lazy"></p>
+<p>RSCode 底层直接调用了 <code>ripgrep</code>（5,000 文件搜索 CPU <code>234.4 ms</code>）。我们初版 <code>WorkspaceSearchService</code> 用 <code>FileStream(16KB)</code> + <code>StreamReader</code> 逐行扫，同语料下托管堆分配高达 <code>82.43 MB</code>，Windows 11 上总 CPU 跑了 <code>515.6 ms</code>（单独跑引擎甚至到 <code>547 ~ 609 ms</code>）。</p>
+<p>排查完热路径之后，我们做了四处系统级重写：</p>
+<h4 id="1-safefilehandle--randomaccessread--knownlength--1-单系统调用读取">(1) <code>SafeFileHandle</code> + <code>RandomAccess.Read</code> + <code>KnownLength + 1</code> 单系统调用读取</h4>
+<p>用 <code>FileSystemEnumerable</code> 遍历目录时，OS 已经把文件大小带在目录项 <code>Entry.Length</code> 里了。对于 <code>&lt;= 256 KiB</code> 的源码文件，直接按 <code>KnownLength + 1</code> 做一次 <code>RandomAccess.Read</code>：只要返回字节数 <code>&lt; KnownLength + 1</code>，就同时拿到了完整文件内容并确认了 EOF，<strong>直接省掉 5,000 次 <code>GetFileInformationByHandle / fstat</code> 系统调用</strong>，也消除了 <code>FileStream</code> 每文件 16 KB 的缓冲分配（核心逻辑见 <code>WorkspaceSearchService.cs</code>）：</p>
+<pre><code class="language-csharp">FileOptions openOptions = OperatingSystem.IsWindows() ? FileOptions.None : FileOptions.SequentialScan;
+using SafeFileHandle handle = File.OpenHandle(
+    candidate.FullPath,
+    FileMode.Open,
+    FileAccess.Read,
+    FileShare.ReadWrite | FileShare.Delete,
+    openOptions);
+
+if (candidate.KnownLength &gt; 0 &amp;&amp; candidate.KnownLength &lt;= WholeFileReadLimitBytes)
+{
+    int expected = (int)candidate.KnownLength;
+    int probeCap = expected + 1;
+    byte[] buf = scratch.EnsureReadBuffer(probeCap); // 线程本地复用缓冲
+    int firstRead = RandomAccess.Read(handle, buf.AsSpan(0, probeCap), 0);
+    if (firstRead == 0)
+        return CandidateSearchOutcome.EmptySearched;
+
+    if (firstRead &lt; probeCap &amp;&amp; firstRead == expected)
+    {
+        length = firstRead;
+        preReadBuffer = buf;
+        preReadBytes = firstRead;
+    }
+    // ... 处理短读或文件并发增长的回退路径
+}
+</code></pre>
+<p>改完这一项，5,000 文件搜索的托管堆总分配从 <strong><code>82.43 MB</code> 降到 <code>3.31 MB</code>（-96.0%）</strong>。</p>
+<h4 id="2-稀有字节锚点硬件-simd-预过滤">(2) 稀有字节锚点硬件 SIMD 预过滤</h4>
+<p>仿照 <code>ripgrep</code> 的思路，在 <code>WorkspaceSearchService</code> 内置了一张源码 ASCII 字符频率表 <code>AsciiCodeFrequency</code>（如空格 <code>255</code>、<code>'e'</code> <code>240</code>，而 <code>'^'</code> <code>20</code>、<code>'@'</code> <code>25</code>、<code>'$'</code> <code>24</code>），自动从查询词中挑出最稀有的单/双字节锚点，先对整个 <code>ReadOnlySpan&lt;byte&gt;</code> 走硬件 SIMD（<code>IndexOf</code> / <code>SearchValues&lt;byte&gt;</code>）预扫。4,960 个不命中的文件全部零分行、零 UTF-8 解码直接跳过。</p>
+<h4 id="3-windows-11-ntfs-内核自旋锁争用排查">(3) Windows 11 NTFS 内核自旋锁争用排查</h4>
+<p>最有意思的是 Windows 11 上的实机 profile 结果：在 16 逻辑核机器上开 12 线程并发 + <code>FileOptions.SequentialScan</code> 扫 5,001 个小文件时，用户态 CPU 只花了 <code>0 ~ 15.6 ms</code>，内核态却飙到了 <code>550+ ms</code>。原因是大量线程并发砸向 NTFS <code>CreateFileW</code> 和 Defender Minifilter，触发了严重的内核自旋锁争用，而且 <code>FILE_FLAG_SEQUENTIAL_SCAN</code> 对几 KB 的小源码文件反而引入了多余预读开销。</p>
+<p>把 Windows 平台并发度和标志位收紧之后：</p>
+<pre><code class="language-csharp">int maxDegree = OperatingSystem.IsWindows()
+    ? Math.Clamp(Environment.ProcessorCount / 3, 2, 4)
+    : Math.Clamp(Environment.ProcessorCount, 2, 12);
+</code></pre>
+<p>核心搜索引擎在 Windows 11 上跑完 5,001 个文件（24 MB）总 CPU 从 <code>547 ~ 609 ms</code> 直接降到 <strong><code>234.4 ms</code></strong>（精确追平 <code>ripgrep</code>），加上 UI 35 ms 流式合并刷新后，端到端首屏可见做到 <strong><code>322 ms</code></strong>，三者最快。</p>
+<hr>
+<h3 id="3-85k-大文件滚动-cpu-从-4703-ms-压到-9375-ms渲染管线三板斧">3. 85K 大文件滚动 CPU 从 4,703 ms 压到 937.5 ms：渲染管线三板斧</h3>
+<p><img src="https://img2024.cnblogs.com/blog/3578564/202612/3578564-20261215140824279-657392313.png" alt="AwA.Code 85,000 行全语法高亮、代码折叠与 Minimap 滚动实机截图" loading="lazy"></p>
+<p>第一轮压测时，AwA Code 在 85K 全语法文件滚动（60 次翻页 + 25 次滚轮）上的总 CPU 是 <code>4,703.1 ms</code>，还略慢于 RSCode 的 <code>4,406.2 ms</code>。后来在真实 GPU 硬件上逐帧打点（拆成 <code>build / style / layout / paint / raster</code> 五段），揪出了三个立竿见影的瓶颈：</p>
+<h4 id="1-消除-3-处-css-opacity-离屏合成层整壳坍缩为-1-draw--1-pass">(1) 消除 3 处 CSS <code>opacity</code> 离屏合成层，整壳坍缩为 <code>1 Draw / 1 Pass</code></h4>
+<p>GPU 帧统计显示，原本每帧渲染竟然发出了 <code>8 Draws / 4 Passes / 3 Offscreen Layers</code>。顺着显示列表反查，罪魁祸首只是 <code>Workbench.css</code> 里三处不起眼的半透明 <code>opacity</code> 样式（未激活标签、禁用按钮等），导致合成器每帧必须分配 3 张离屏 RenderTarget 做合成回写。改成预混色（RGBA）后，整个 IDE 窗口瞬间坍缩为 <strong><code>1 DrawCall / 1 RenderPass / 0 Offscreen Layer</code></strong>。</p>
+<h4 id="2-awauirender-minimap-连续纯色矩形寄存器级批录制">(2) <code>AwAUI.Render</code> Minimap 连续纯色矩形寄存器级批录制</h4>
+<p>85K 文件开启 Minimap 后，每帧需要绘制约 6,000 个纯色微矩形。原来每条 <code>FillRectCmd</code> 都要做一次完整的状态检查、176 字节结构体清零栈拷贝和回溯合批。我们在 <code>DisplayListReader</code> 和 <code>FrameRecorder</code> 中加了 <code>TryMoveNextSolidFillRect</code> + <code>FillSolidRectRun</code> + <code>ReserveUninit</code> 热路径，将 CTM、裁剪盒、不透明度和尾批 <code>DrawFrameOp</code> 提升到局部变量（寄存器），循环内零清零直接写入实例缓冲，退出循环后再一次性更新包围盒：</p>
+<pre><code class="language-csharp">while (true)
+{
+    var r = cmd.Rect;
+    float dl = r.Left * sx + tx, dt = r.Top * sy + ty;
+    float dr = r.Right * sx + tx, db = r.Bottom * sy + ty;
+    // ... 裁剪盒求交与同色缓存复用 ...
+    if (solid.W &gt; 0f)
+    {
+        ref var dst = ref _graph.ReserveUninit(out int idx);
+        dst.Bounds = new Vector4(ax0, ay0, ax1, ay1);
+        dst.Shape = new Vector4(dl, dt, dr, db);
+        dst.Color = solid;
+        dst.Clip = clipVec;
+        dst.Kinds = kinds;
+
+        if (tail is not null)
+        {
+            if (runCount == 0) runFirstIdx = idx;
+            runCount++;
+            // 更新 runMinX / runMinY / runMaxX / runMaxY
+        }
+    }
+
+    if (_commandBudget &lt;= 1
+        || _instancePixels + addedPixels &gt; maxInstancePixels
+        || _graph.InstanceCount &gt;= maxQuadInstances
+        || !reader.TryMoveNextSolidFillRect(out cmd, out aa))
+        break;
+    _commandBudget--;
+}
+</code></pre>
+<p>仅这一项改动，230 帧连续滚动的 GPU 录制/光栅化耗时就从 <code>611.1 ms</code> 降到 <strong><code>328.5 ms</code>（-46.2%）</strong>。</p>
+<h4 id="3-win32-12-ms-智能滚动帧合并">(3) Win32 12 ms 智能滚动帧合并</h4>
+<p>在 Windows 上高频滚轮或连续翻页消息很容易在 1 秒内塞进来 200+ 次重绘请求，超过显示器实际呈现能力。我们在 <code>AwAUI.Win32/Win32Window.cs</code> 的 <code>RequestFrame()</code> 中加入了 12 ms（~83 Hz）最小合并间隔：冷/热启动以及空闲态下的单次按键依然走 <code>0 ms</code> 立即重绘，但连续高密输入自动通过 Win32 Timer 合并，避免无谓的重复光栅化：</p>
+<pre><code class="language-csharp">const double MinCoalescedFrameIntervalMs = 12.0;
+
+if (_lastPaintTimestamp != 0)
+{
+    long elapsedTicks = Stopwatch.GetTimestamp() - _lastPaintTimestamp;
+    double elapsedMs = elapsedTicks * 1000.0 / Stopwatch.Frequency;
+    if (elapsedMs &lt; MinCoalescedFrameIntervalMs)
+    {
+        uint delayMs = (uint)Math.Max(1, (int)Math.Ceiling(MinCoalescedFrameIntervalMs - elapsedMs));
+        if (User32.SetTimer(_hwnd, FrameTimerId, delayMs, IntPtr.Zero) != UIntPtr.Zero)
+        {
+            _frameTimerArmed = true;
+            return;
+        }
+    }
+}
+User32.InvalidateRect(_hwnd, null, 0);
+</code></pre>
+<h3 id="4-85k-实时编辑-cpu-从-6109-ms-压到-6875-ms">4. 85K 实时编辑 CPU 从 6,109 ms 压到 687.5 ms</h3>
+<p>85K 文件上执行 15 组粘贴换行 + 5 次 <code>Ctrl+Z</code>，初版 CPU 跑到了 <code>6,109.4 ms</code>。抓热点发现两个隐藏问题：</p>
+<ol>
+<li><code>WorkspaceReferenceCodeLensProvider</code> 在每次文档变更时，都会做一次全文件本地启发式扫描并物化出完整字符串（85K 文件每次击键就反复分配几 MB 临时文本）。为超过 <code>12,000</code> 行的大文件增加本地启发式扫描护栏（外部 LSP 提供的 CodeLens 不受限制）后，编辑期临时分配瞬间消失；</li>
+<li><code>BreadcrumbsBar</code> 的光标符号定位改为 <code>O(log N)</code> 二分查找，且当前文档无大纲符号时取消多余订阅。</li>
+</ol>
+<p>最终 85K 实时编辑 + 撤销总 CPU 降到 <strong><code>687.5 ms</code></strong>（对比 RSCode <code>11,937.5 ms</code>、VS Code <code>10,046.9 ms</code>），5,000 文件仓库静置空闲 CPU 也降到了 <strong><code>0.00%</code></strong>。</p>
+<hr>
+<h2 id="五测试口径透明说明">五、测试口径透明说明</h2>
+<ol>
+<li><strong>VS Code 内置 TS 后台分析</strong>：即便携带 <code>--disable-extensions</code>，VS Code 内置的 <code>typescript-language-features</code> 仍会对 <code>large_85k_editable.ts</code> 自动启动后台语义分析（截图状态栏可见 <code>Analyzing</code>），这推高了其内存与 CPU，但同时也提供了默认开箱的 TS 类型检查。</li>
+<li><strong>150K (<code>6.09 MB</code>) 大文件保护</strong>：AwA Code 对大于 <code>4 MiB</code> 的超大文件默认切入高速只读浏览模式，因此所有滚动与实时编辑对比统一采用 <code>2.98 MB</code> 的 85,000 行可编辑文件。</li>
+<li><strong>生态范围</strong>：VS Code 具备长期积累的庞大插件生态，RSCode 也在快速完善；AwA Code 目前已覆盖核心编辑、LSP、DAP、Git、终端、Open VSX 与有限验证范围的 VSIX 扩展宿主桥接，但完整兼容海量复杂第三方扩展仍需持续投入。</li>
+</ol>
+<hr>
+<h2 id="六项目地址与交流">六、项目地址与交流</h2>
+<p>项目全部代码均已开源在 GitHub，欢迎拉源码自行复现压测，或在 Issue / 群里一起交流 .NET 11 Native AOT、自绘 UI 引擎与桌面性能调优：</p>
+<ul>
+<li><strong>AwA Code（原生桌面 IDE）</strong>：<a href="https://github.com/AwAUI/AwA.Code" target="_blank" rel="noopener nofollow">https://github.com/AwAUI/AwA.Code</a></li>
+<li><strong>AwAUI（纯 C# 跨平台自绘 UI 引擎）</strong>：<a href="https://github.com/AwAUI/AwAUI" target="_blank" rel="noopener nofollow">https://github.com/AwAUI/AwAUI</a></li>
+<li><strong>AwAUI 官网与文档</strong>：<a href="https://awaui.com" target="_blank" rel="noopener nofollow">https://awaui.com</a></li>
+</ul>
+<p>欢迎扫码加入 <strong>AwAUI &amp; Avalonia 技术交流 QQ 群（群号：<code>922379598</code>）</strong>：</p>
+<p><img src="https://img2024.cnblogs.com/blog/3578564/202612/3578564-20261215140825551-2068879726.jpg" alt="AwAUI &amp; Avalonia 技术交流 QQ 群（群号：922379598）" loading="lazy"></p>
+
+
+</div>
+<div class="clear"></div>
+
+        <div class="postDesc">posted on 
+<span id="post-date" data-last-update-days="0.003472222222222222" data-date-updated="2026-12-15 14:14">2026-12-15 14:09</span>&nbsp;
+<a href="https://www.cnblogs.com/token-ai">239573049</a>&nbsp;
+阅读(<span id="post_view_count">769</span>)&nbsp;
+评论(<span id="post_comment_count">3</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23978818);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Ftoken-ai%2Fp%2F23978818&amp;targetId=23978818&amp;targetType=0" target="_blank">举报</a>
+</div>
+    
