@@ -1,0 +1,468 @@
+
+	<h1 class="postTitle"><a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/yinjia/p/24046526" title="发布于 2026-12-26 13:22">
+    
+
+    <span role="heading" aria-level="2">【高阶语法篇14-并发与异步编程】异步实战：`asyncio.gather` 批量并发请求与超时控制</span>
+    
+
+</a>
+</h1>
+	<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>上一篇用 3 个 0.2s 的请求演示了 <code>asyncio.gather</code>：总耗时从 0.6s 压到 0.2s。</p>
+<p>但把同样的写法搬到真实批量任务上——比如 200 条接口用例一起跑——马上会遇到三个问题：</p>
+<ol>
+<li><strong>200 个请求同时发出</strong>，连接池、下游限流、文件句柄直接打满；</li>
+<li><strong>一个请求返回 500</strong>，<code>gather</code> 立刻抛异常，其余已经成功的结果全部拿不到；</li>
+<li><strong>一个请求特别慢</strong>，整批任务都要跟着等。</li>
+</ol>
+<p>这一篇把这些问题逐个拆开：结果顺序怎么保证、部分失败怎么收全、并发上限怎么控、超时怎么设、重试放在哪一层，最后拼成一个可以直接抄的批量执行模板。</p>
+<p>配套源码在 <code>03_async_await/</code>，两个文件都能直接跑：</p>
+<pre><code class="language-bash">cd 03_async_await
+python demo_03_gather_basic.py
+python demo_04_gather_pitfalls.py
+</code></pre>
+<blockquote>
+<p>环境：Python 3.11+（<code>TaskGroup</code>、<code>except*</code>、<code>asyncio.timeout</code> 需要 3.11 及以上）。本文实测输出来自 Python 3.13.14（Windows 64 位），耗时数据随机器波动。</p>
+</blockquote>
+<hr>
+<h2 id="一gather-的返回值按传入顺序不按完成顺序">一、<code>gather</code> 的返回值：按传入顺序，不按完成顺序</h2>
+<p>先看一个最容易被忽略的细节：<code>gather</code> 返回的结果列表，下标和传入顺序一一对应，<strong>和谁先完成没有关系</strong>。</p>
+<p><code>demo_03</code> 的第一个函数 <code>demo_result_order()</code> 让三个请求分别耗时 0.18s、0.10s、0.04s：</p>
+<pre><code class="language-python">async def _request(case_id, delay, done):
+    await asyncio.sleep(delay)
+    done.append(case_id)
+    return f"{case_id}:200"
+
+delays = {"TC-001": 0.18, "TC-002": 0.10, "TC-003": 0.04}
+</code></pre>
+<p>同样一批协程，用两种方式拿结果：</p>
+<pre><code class="language-python"># BAD：用 as_completed 按完成顺序收集，结果和用例顺序错位
+tasks = [asyncio.create_task(_request(cid, d, done)) for cid, d in delays.items()]
+for finished in asyncio.as_completed(tasks):
+    results.append(await finished)
+
+# GOOD：gather 的返回列表与传入顺序一一对应，完成顺序另存
+results = await asyncio.gather(*(_request(cid, d, done) for cid, d in delays.items()))
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[1] gather 的返回顺序按传入顺序，和谁先完成无关
+  BAD  按完成顺序收集=['TC-003:200', 'TC-002:200', 'TC-001:200']，完成顺序=['TC-003', 'TC-002', 'TC-001']
+  GOOD gather 结果=['TC-001:200', 'TC-002:200', 'TC-003:200']，完成顺序=['TC-003', 'TC-002', 'TC-001']
+</code></pre>
+<p>两次的完成顺序都是 <code>TC-003 → TC-002 → TC-001</code>，但 <code>gather</code> 返回的列表下标 0 始终是 <code>TC-001</code>。原因很简单：<code>gather</code> 内部为每个协程建一个 <code>Task</code>，按传入位置把结果写回列表，谁先回来不影响下标。</p>
+<p><img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261222153556344-144784609.png" alt="image" loading="lazy"><br>
+那什么时候用 <code>as_completed</code>？<strong>需要边完成边处理</strong>的时候——比如每跑完一条用例就实时推一条进度到前端。这时不能用 <code>append</code> 的顺序去对应用例，而是自己维护 <code>task → case_id</code> 的映射：</p>
+<pre><code class="language-python">task_map = {asyncio.create_task(_request(cid, d, done)): cid for cid, d in delays.items()}
+for finished in asyncio.as_completed(task_map):
+    case_id = task_map[finished]
+    result = await finished
+    print(case_id, result)  # 用 task 反查 case_id，而不是靠位置
+</code></pre>
+<p>记住结论：<strong>要保序，直接用 <code>gather</code> 的返回值；要按完成顺序处理，用 <code>as_completed</code> + 映射表。</strong></p>
+<hr>
+<h2 id="二部分失败return_exceptionstrue-收全taskgroup-快速失败">二、部分失败：<code>return_exceptions=True</code> 收全，<code>TaskGroup</code> 快速失败</h2>
+<p>批量任务里最怕的不是失败，而是「一个失败，把已经成功的也一起丢了」。</p>
+<p><code>demo_partial_failure()</code> 让中间的 <code>TC-002</code> 抛 <code>RuntimeError</code>：</p>
+<pre><code class="language-python">async def _call_case(case_id, fail=False):
+    await asyncio.sleep(0.05)
+    if fail:
+        raise RuntimeError(f"{case_id} 返回 500")
+    return f"{case_id}:200"
+</code></pre>
+<p>默认写法和收全写法的对照：</p>
+<pre><code class="language-python"># BAD：默认 gather，一个异常立刻向外抛，TC-001 / TC-003 的结果全丢
+try:
+    await asyncio.gather(_call_case("TC-001"), _call_case("TC-002", fail=True), _call_case("TC-003"))
+except RuntimeError as e:
+    return f"整批中断，成功结果丢失 -&gt; {e}"
+
+# GOOD：return_exceptions=True，异常作为结果返回，逐个区分
+results = await asyncio.gather(
+    _call_case("TC-001"), _call_case("TC-002", fail=True), _call_case("TC-003"),
+    return_exceptions=True,
+)
+return [f"failed({type(item).__name__})" if isinstance(item, BaseException) else item for item in results]
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[2] 一个请求失败：默认整批抛异常，return_exceptions=True 保留其余结果
+  BAD  -&gt; 整批中断，成功结果丢失 -&gt; TC-002 返回 500
+  GOOD -&gt; ['TC-001:200', 'failed(RuntimeError)', 'TC-003:200']
+</code></pre>
+<p>注意 <code>GOOD</code> 里的判断是 <code>isinstance(item, BaseException)</code>，不是 <code>Exception</code>——因为子任务如果被取消，返回的是 <code>CancelledError</code>，它继承自 <code>BaseException</code> 而不是 <code>Exception</code>。用 <code>except Exception</code> 的写法会漏掉它。</p>
+<p>Python 3.11 之后多了一个新选择：<code>asyncio.TaskGroup</code>。</p>
+<pre><code class="language-python">async with asyncio.TaskGroup() as tg:
+    tg.create_task(_call_case("TC-001"))
+    tg.create_task(_call_case("TC-002", fail=True))
+    tg.create_task(_call_case("TC-003"))
+</code></pre>
+<p>两者的语义刚好相反：</p>
+<table>
+<thead>
+<tr>
+<th>方式</th>
+<th>一个任务失败时</th>
+<th>结果</th>
+<th>适合</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>gather(...)</code></td>
+<td>立刻向外抛，<strong>不取消</strong>其余任务</td>
+<td>调用方只拿到第一个异常</td>
+<td>不推荐裸用</td>
+</tr>
+<tr>
+<td><code>gather(..., return_exceptions=True)</code></td>
+<td>等所有任务结束，异常混在结果里</td>
+<td>逐项判断，保留部分成功</td>
+<td>批量执行、批量巡检、出报告</td>
+</tr>
+<tr>
+<td><code>TaskGroup</code>（3.11+）</td>
+<td><strong>立刻取消</strong>组内其余任务</td>
+<td>抛 <code>ExceptionGroup</code>，用 <code>except*</code> 拆</td>
+<td>子任务互相关联、一败全停</td>
+</tr>
+</tbody>
+</table>
+<p><img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261222153623263-1013866295.png" alt="image" loading="lazy"><br>
+选型就一句话：<strong>要「部分成功也能汇总」用 <code>gather(return_exceptions=True)</code>；要「快速失败」用 <code>TaskGroup</code>。</strong> 两种情况下取消信号都要向上传递，这一点在第六节坑 2 里展开。</p>
+<hr>
+<h2 id="三限流别让-200-个请求同时出门">三、限流：别让 200 个请求同时出门</h2>
+<p><code>gather</code> 不会限制并发数——传进去 24 个协程，它就同时把 24 个都调度起来。</p>
+<p><code>demo_semaphore_limit()</code> 让 24 个请求各耗时 0.05s，记录过程中的活跃请求数峰值：</p>
+<pre><code class="language-python">async def one(case_id):
+    nonlocal active, peak
+    async with sem:  # GOOD：拿到名额才发请求，退出自动归还
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.05)
+        active -= 1
+        return case_id
+
+await asyncio.gather(*(one(f"TC-{i:03d}") for i in range(1, 25)))
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[3] 24 个请求：无界 gather 同时发出 24 个，Semaphore(4) 把峰值压到 4
+  BAD  无界      -&gt; 峰值并发=24，总耗时=0.06s
+  GOOD Semaphore(4) -&gt; 峰值并发=4，总耗时=0.43s
+</code></pre>
+<p>没有限流时峰值并发 24、总耗时 0.06s——因为所有请求同时发出，总耗时只等于最慢的那一个。看起来快，实际是把 24 个连接同时压给了下游。</p>
+<p>加上 <code>asyncio.Semaphore(4)</code> 后，峰值并发稳定在 4，24 个请求分成 6 波发完，总耗时约 0.43s（Windows 计时粒度约 0.07s/波）。<strong>一个请求都没少，只是排队了。</strong></p>
+<p><img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261222153649264-1338035495.png" alt="image" loading="lazy"><br>
+几个实战细节：</p>
+<ul>
+<li><code>async with sem:</code> 比手动 <code>acquire()</code> / <code>release()</code> 安全：交出名额这一步由上下文管理器负责，异常路径也不会漏还；</li>
+<li><code>Semaphore</code> 保护的是 <code>async with</code> 里面的那段代码。如果你在 <code>async with</code> 外面先 <code>await</code> 了别的东西，那部分不受限；</li>
+<li><strong>上限不要拍脑袋写 100</strong>。取 <code>min(连接池大小, 下游限流阈值, 本机资源能承受的值)</code>。数据库连接池只有 20 个连接，你开 100 个并发只是让 80 个协程在池子上排队；第三方接口限制 10 QPS，你开 50 个并发只会换来一波 429；</li>
+<li>限流不减少总工作量，是<strong>用耗时换稳定</strong>。图里 0.06s 变 0.43s 就是这个意思。</li>
+</ul>
+<hr>
+<h2 id="四单请求超时慢请求不能拖住整批">四、单请求超时：慢请求不能拖住整批</h2>
+<p>限流解决的是「发太多」，超时解决的是「等太久」。</p>
+<p><code>demo_single_timeout()</code> 里三条用例，只有 <code>TC-002</code> 要 0.50s：</p>
+<pre><code class="language-python">CASES = (("TC-001", 0.05), ("TC-002", 0.50), ("TC-003", 0.05))
+
+async def _fetch_with_timeout(case_id, delay, timeout):
+    try:
+        return await asyncio.wait_for(_slow_case(case_id, delay), timeout=timeout)
+    except TimeoutError:
+        return f"{case_id}:timeout"
+</code></pre>
+<pre><code class="language-python"># BAD：不设超时，整批被最慢的那个拖到 0.5s
+results = await asyncio.gather(*(_slow_case(cid, d) for cid, d in CASES))
+
+# GOOD：超时由单个请求自己兜底，整批只等最慢的有效请求
+results = await asyncio.gather(*(_fetch_with_timeout(cid, d, 0.1) for cid, d in CASES))
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[4] 批量里每个请求都套 wait_for：慢请求超时降级，不拖住整批
+  BAD  不设超时 -&gt; 结果=['TC-001:200', 'TC-002:200', 'TC-003:200']，总耗时=0.53s
+  GOOD wait_for(0.1s) -&gt; 结果=['TC-001:200', 'TC-002:timeout', 'TC-003:200']，总耗时=0.12s
+</code></pre>
+<p><code>asyncio.wait_for(coro, timeout)</code> 的语义是：给 <code>coro</code> 包一层任务，超过 <code>timeout</code> 秒还没完成就<strong>取消</strong>它，并抛出 <code>TimeoutError</code>（3.11 起 <code>asyncio.TimeoutError</code> 就是内置的 <code>TimeoutError</code>，3.10 及以前要写 <code>asyncio.TimeoutError</code>）。</p>
+<p>关键在于超时之后怎么办：<code>GOOD</code> 把 <code>TimeoutError</code> 捕获后转换成 <code>TC-002:timeout</code> 这个结果，<strong>整批任务不中断</strong>，失败的那一条照样有明确的状态。</p>
+<p>Python 3.11+ 还提供了 <code>asyncio.timeout()</code> 上下文管理器，写起来更直观，适合给一整段代码设总超时：</p>
+<pre><code class="language-python">try:
+    async with asyncio.timeout(0.1):
+        result = await _slow_case("TC-002", 0.50)
+except TimeoutError:
+    result = "TC-002:timeout"
+</code></pre>
+<p>和 <code>wait_for</code> 的区别是：<code>wait_for</code> 只能包一个 awaitable，<code>timeout</code> 可以包住 <code>async with</code> 里的多行代码——比如「拿一次变量提取结果 + 发下一个请求」这种组合步骤。</p>
+<p><img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261222153721068-1475950065.png" alt="image" loading="lazy"></p>
+<h2 id="五重试下沉到单个请求最多-n-次">五、重试：下沉到单个请求，最多 N 次</h2>
+<p>超时之后最常见的动作是重试。但重试放在哪一层，差别很大。</p>
+<p><code>demo_retry()</code> 模拟一个不稳定的接口：前两次慢到超时，第三次 0.03s 正常返回。</p>
+<pre><code class="language-python">async def flaky_case(attempt):
+    # 模拟不稳定接口：前两次慢到超时，第三次正常返回
+    delay = 0.30 if attempt &lt; 3 else 0.03
+    return await _fetch_with_timeout("TC-001", delay, timeout=0.08)
+
+async def fetch_with_retry(max_attempts=3):
+    for attempt in range(1, max_attempts + 1):
+        result = await flaky_case(attempt)
+        if not result.endswith(":timeout"):
+            return result, attempt
+    return "TC-001:failed", max_attempts
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[5] 单请求有限次重试：前两次超时，第三次成功就返回
+  GOOD -&gt; 结果=TC-001:200，尝试=3 次，总耗时=0.29s
+</code></pre>
+<p>每次 <code>wait_for</code> 超时 0.08s、第三次 0.03s 成功，加上每次超时后的调度收尾，实测总耗时约 0.25s 到 0.3s 之间（随机器波动）。重点不在耗时，而在于：</p>
+<ol>
+<li><strong>重试粒度是「单个请求」</strong>：<code>TC-001</code> 重试 3 次不影响同一批里的 <code>TC-002</code>、<code>TC-003</code>；</li>
+<li><strong>次数有上限</strong>：<code>max_attempts=3</code>，避免一个永远不返回的接口把整个批次拖死；</li>
+<li><strong>只对可重试的错误重试</strong>：超时、连接错误可以重试；400 / 401 / 校验失败重试多少次都是同样结果；</li>
+<li><strong>退避</strong>：真实代码里第二次重试前等一会儿，通常是指数退避加一点随机抖动（<code>0.2 * 2 ** (attempt - 1)</code> + jitter），避免所有超时的请求在同一毫秒一起重发；</li>
+<li><strong>注意幂等</strong>：POST 创建类接口重试前先确认是否支持幂等键，否则超时的那一次可能已经创建成功，重试会创建两份。</li>
+</ol>
+<hr>
+<h2 id="六五个批量场景才会暴露的坑">六、五个批量场景才会暴露的坑</h2>
+<p>前面四个 demo 函数都是「正确姿势」，下面把对应的坑集中拆开。源码在 <code>demo_04_gather_pitfalls.py</code>。</p>
+<h3 id="坑-1gather-抛异常后不取消其余任务">坑 1：<code>gather</code> 抛异常后不取消其余任务</h3>
+<pre><code class="language-python"># BAD：A 抛异常后 gather 立刻抛出，但 B 还在跑、C 要到收尾才被取消
+try:
+    await asyncio.gather(_job("A", 0.05, fail=True), _job("B", 0.15), _job("C", 0.40))
+except RuntimeError as e:
+    print(f"BAD  gather 抛出 -&gt; {e}")
+    await asyncio.sleep(0.12)  # 模拟外层还在处理异常
+</code></pre>
+<pre><code class="language-python"># GOOD：TaskGroup 一个失败，立刻取消 B、C
+async with asyncio.TaskGroup() as tg:
+    tg.create_task(_job("A", 0.05, fail=True))
+    tg.create_task(_job("B", 0.15))
+    tg.create_task(_job("C", 0.40))
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[1] 一个任务失败：gather 不理会其余任务，TaskGroup 立刻取消整组
+  A 开始
+  B 开始
+  C 开始
+  A 抛异常
+  BAD  gather 抛出 -&gt; A 返回 500
+  B 完成
+  C 被取消
+  BAD  结束耗时=0.21s
+  A 开始
+  B 开始
+  C 开始
+  A 抛异常
+  C 被取消
+  B 被取消
+  GOOD TaskGroup 聚合异常 -&gt; A 返回 500
+  GOOD 结束耗时=0.08s
+</code></pre>
+<p><code>BAD</code> 里 <code>B 完成</code> 出现在 <code>gather 抛出</code> 之后——说明异常向外抛了，<code>B</code> 根本没被取消，还在继续跑；<code>C</code> 是被 <code>asyncio.run</code> 收尾时取消的。如果是在长驻的事件循环（FastAPI、常驻 worker）里，<code>C</code> 会一直跑到自己结束，<strong>调用方以为整批已经失败退出了，后台还在白白发请求</strong>。</p>
+<p><code>GOOD</code> 的 <code>TaskGroup</code> 在 <code>A</code> 失败的瞬间取消 <code>B</code>、<code>C</code>，总耗时 0.08s，并且异常一定会向外抛（以 <code>ExceptionGroup</code> 的形式，用 <code>except* RuntimeError as eg</code> 拆）。这就是「结构化并发」：每个任务的生命周期都被限制在 <code>async with</code> 块内，不会泄漏。</p>
+<h3 id="坑-2外层取消时return_exceptionstrue-吞不住-cancellederror">坑 2：外层取消时，<code>return_exceptions=True</code> 吞不住 <code>CancelledError</code></h3>
+<pre><code class="language-python"># BAD：以为 return_exceptions=True 能兜住一切，不处理取消信号
+batch = asyncio.gather(_long_job("A", opened), _long_job("B", opened), return_exceptions=True)
+await asyncio.sleep(0.05)
+batch.cancel()  # 模拟服务关闭或上层超时
+try:
+    await batch
+except asyncio.CancelledError:
+    print("BAD  -&gt; await batch 仍抛 CancelledError")
+</code></pre>
+<pre><code class="language-python"># GOOD：捕获取消信号，确认子任务已清理，再原样抛出
+try:
+    await batch
+except asyncio.CancelledError:
+    print(f"GOOD -&gt; 捕获取消信号，子任务已清理，占用数={opened['count']}，重新抛出")
+    raise
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[2] 外层取消整批：return_exceptions=True 只收业务异常，取消信号仍会抛出
+  A 收到取消信号，释放占用
+  B 收到取消信号，释放占用
+  BAD  -&gt; await batch 仍抛 CancelledError，占用数=0
+  A 收到取消信号，释放占用
+  B 收到取消信号，释放占用
+  GOOD -&gt; 捕获取消信号，子任务已清理，占用数=0，重新抛出
+  asyncio.run 收到重新抛出的 CancelledError，取消信号没有丢失
+</code></pre>
+<p><code>return_exceptions=True</code> 只把<strong>业务异常</strong>（<code>Exception</code> 子类）当成结果返回；<code>gather</code> 自身被取消时，<code>await batch</code> 抛出的 <code>CancelledError</code>（<code>BaseException</code>）照样向外传。正确做法是像 <code>GOOD</code> 那样：捕获它、确认子任务已经释放资源（<code>opened["count"] == 0</code>）、然后<strong>重新 <code>raise</code></strong>，绝不能吞掉——吞掉取消信号，上层会以为任务正常结束，服务优雅关闭的逻辑就卡死了。</p>
+<h3 id="坑-3wait_for-超时靠取消实现被取消方吞掉取消超时就不生效">坑 3：<code>wait_for</code> 超时靠取消实现，被取消方吞掉取消，超时就不生效</h3>
+<pre><code class="language-python">async def _stubborn_job():
+    try:
+        await asyncio.sleep(0.5)
+    except asyncio.CancelledError:
+        print("  收到取消却没有重新抛出，继续收尾 0.2s")
+        await asyncio.sleep(0.2)
+        return "stubborn:done"
+</code></pre>
+<pre><code class="language-python"># BAD：被取消的协程吞掉 CancelledError 并 return
+result = await asyncio.wait_for(_stubborn_job(), timeout=0.1)
+
+# GOOD：清理完立刻重新抛出
+async def _cooperative_job():
+    try:
+        await asyncio.sleep(0.5)
+    except asyncio.CancelledError:
+        print("  收到取消，清理后立刻重新抛出")
+        raise
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[3] wait_for 超时 0.1s：被取消方吞掉 CancelledError，超时就不生效了
+  收到取消却没有重新抛出，继续收尾 0.2s
+  BAD  -&gt; 没抛 TimeoutError，0.32s 后返回 stubborn:done
+  收到取消，清理后立刻重新抛出
+  GOOD -&gt; TimeoutError @ 0.11s
+</code></pre>
+<p><code>BAD</code> 里 <code>wait_for</code> 明明设了 0.1s，结果<strong>没有抛 <code>TimeoutError</code></strong>，而是在 0.32s 后把 <code>stubborn:done</code> 当成正常结果返回了。因为 <code>wait_for</code> 的超时是靠取消子任务实现的：取消后它会等子任务真正结束；子任务吞掉 <code>CancelledError</code> 并返回了值，<code>wait_for</code> 就把这个值原样交回。超时形同虚设，慢请求照样拖住整批。</p>
+<p>在 <code>except CancelledError</code> 里只做必要的清理（关连接、删临时文件），清理完立刻 <code>raise</code>，是每个协程都必须守的规矩。</p>
+<h3 id="坑-4shield-保护的任务没有结束要保存引用并-await-收尾">坑 4：<code>shield</code> 保护的任务没有结束，要保存引用并 <code>await</code> 收尾</h3>
+<p>有些操作不能中途取消，比如写审计日志、订单落库。<code>asyncio.shield(task)</code> 可以让外层取消被挡住，但<strong>外层超时仍会抛</strong>。</p>
+<pre><code class="language-python"># BAD：wait_for 超时直接把审计写入取消了，日志丢失
+try:
+    await asyncio.wait_for(_audit_write(), timeout=0.1)
+except TimeoutError:
+    print("BAD  -&gt; TimeoutError，审计写入被中断")
+
+# GOOD：shield 挡住取消，外层超时后保存的 task 还在后台跑，最后 await 它收尾
+task = asyncio.create_task(_audit_write())
+try:
+    await asyncio.wait_for(asyncio.shield(task), timeout=0.1)
+except TimeoutError:
+    print("GOOD 外层 TimeoutError，后台 task 还在跑")
+result = await task  # 保存了引用才能等它收尾，避免任务泄漏
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[4] shield 保护审计写入：外层超时后任务仍在跑，必须 await 它收尾
+  审计写入被中断，日志丢失
+  BAD  -&gt; TimeoutError @0.12s
+  GOOD 外层 TimeoutError @0.17s，后台 task 还在跑
+  GOOD -&gt; audit saved，从开始算总耗时=0.33s
+</code></pre>
+<p><code>shield(task)</code> 只保护内层任务不被取消：外层 0.1s 超时照样抛 <code>TimeoutError</code>，但 <code>task</code> 继续跑完 0.3s，最后 <code>await task</code> 拿到 <code>audit saved</code>。注意两件事：</p>
+<ul>
+<li><strong>必须保存 <code>task</code> 引用</strong>：<code>asyncio.create_task</code> 返回的对象没人引用，可能被 GC 回收，任务随之丢失；</li>
+<li><strong>必须 <code>await</code> 它收尾</strong>：不 <code>await</code> 就结束了，后台任务可能还没写盘，进程就退出了。</li>
+</ul>
+<h3 id="坑-5整批重试会重复执行已经成功的请求">坑 5：整批重试会重复执行已经成功的请求</h3>
+<pre><code class="language-python"># BAD：整批重跑，TC-003 失败一次，TC-001 / TC-002 跟着重新提交
+for attempt in (1, 2):
+    try:
+        results = await asyncio.gather(*(submit(cid, attempt) for cid in calls))
+        return results
+    except RuntimeError:
+        continue
+</code></pre>
+<pre><code class="language-python"># GOOD：每个请求自己重试，成功的请求不会再跑一遍
+async def submit_with_retry(case_id, max_attempts=2):
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return await submit(case_id, attempt)
+        except RuntimeError:
+            if attempt == max_attempts:
+                return f"{case_id}:failed"
+
+results = await asyncio.gather(*(submit_with_retry(cid) for cid in calls))
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[5] 整批重试：TC-003 失败后，已成功的 TC-001 / TC-002 被重新提交
+  BAD  结果=['TC-001:ok', 'TC-002:ok', 'TC-003:ok']，各用例调用次数={'TC-001': 2, 'TC-002': 2, 'TC-003': 2}
+  GOOD 结果=['TC-001:ok', 'TC-002:ok', 'TC-003:ok']，各用例调用次数={'TC-001': 1, 'TC-002': 1, 'TC-003': 2}
+</code></pre>
+<p>两次最终都拿到了 <code>ok</code>，但 <code>BAD</code> 里 <code>TC-001</code>、<code>TC-002</code> 各被调用了 2 次。批量执行里很多接口是有副作用的（下单、扣款、创建工单），重复提交就是重复扣款；就算接口无副作用，多跑一遍也白白浪费了时间和配额。<strong>重试一定要下沉到单个请求。</strong></p>
+<hr>
+<h2 id="七拼起来批量执行模板">七、拼起来：批量执行模板</h2>
+<p>把上面五个点合到一起，一个能上生产的批量调用骨架长这样：</p>
+<pre><code class="language-python">import asyncio
+
+async def call_api(case):
+    """真正发请求的函数：httpx 异步调用、数据库操作或自研执行引擎的步骤。"""
+    ...
+
+async def run_batch(cases, *, concurrency=10, timeout=5.0, max_attempts=3):
+    sem = asyncio.Semaphore(concurrency)
+
+    async def call_once(case):
+        async with sem:  # 只在真正发请求时占名额，重试等待时不占
+            return await asyncio.wait_for(call_api(case), timeout=timeout)
+
+    async def one(case):
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return {"case_id": case.id, "status": "passed", "result": await call_once(case)}
+            except (TimeoutError, OSError) as e:
+                if attempt == max_attempts:
+                    return {"case_id": case.id, "status": "failed", "error": str(e)}
+                await asyncio.sleep(0.2 * attempt)  # 退避后再试，生产环境加随机抖动
+
+    return await asyncio.gather(*(one(case) for case in cases), return_exceptions=True)
+</code></pre>
+<p>对应到前面的每个点：</p>
+<ul>
+<li><code>Semaphore(concurrency)</code>：限制同时在飞的请求数，重试前的 <code>sleep</code> 不占名额；</li>
+<li><code>wait_for(..., timeout)</code>：每个请求独立超时，超时只影响这一条；</li>
+<li><code>for attempt in range(...)</code>：单请求粒度的有限次重试，带退避；</li>
+<li><code>gather(..., return_exceptions=True)</code>：一条失败不拖垮整批，所有条目都有对应结果；</li>
+<li>返回统一结构 <code>{"case_id", "status", "error"}</code>，调用方不用再 <code>isinstance</code> 判断异常。</li>
+</ul>
+<p>还有两个收尾约定：调用方如果自己是被取消的（服务关闭、上层超时），<code>run_batch</code> 要把 <code>CancelledError</code> 向上传，不能吞；需要「一败全停」的场景就把 <code>gather</code> 换成 <code>TaskGroup</code>。</p>
+<hr>
+<h2 id="八面试速答">八、面试速答</h2>
+<p><strong>Q1：<code>asyncio.gather</code> 和 <code>asyncio.TaskGroup</code> 怎么选？</strong><br>
+要「部分成功也汇总」用 <code>gather(..., return_exceptions=True)</code>：等所有任务结束，异常当结果返回。要「快速失败、任务不泄漏」用 3.11+ 的 <code>TaskGroup</code>：一个失败立刻取消组内其余任务，异常以 <code>ExceptionGroup</code> 抛出。裸 <code>gather</code> 最不推荐：一个异常就向外抛，其余任务不取消，结果也全丢。</p>
+<p><strong>Q2：<code>gather(return_exceptions=True)</code> 能兜住所有异常吗？</strong><br>
+不能。它只把 <code>Exception</code> 子类（业务异常）当结果返回；<code>gather</code> 自身被取消时，<code>CancelledError</code>（<code>BaseException</code>）仍会抛出，并且组内子任务会一起收到取消。所以外层必须 <code>except asyncio.CancelledError</code> 做清理后重新 <code>raise</code>。</p>
+<p><strong>Q3：<code>asyncio.wait_for(coro, timeout)</code> 到时间一定抛 <code>TimeoutError</code> 吗？</strong><br>
+不一定。超时是通过取消子任务实现的，<code>wait_for</code> 会等子任务真正结束。如果子任务在 <code>except CancelledError</code> 里吞掉取消并返回了值，<code>wait_for</code> 会把那个值当正常结果返回，超时不生效。所以协程收到取消后，清理完必须 <code>raise</code>。</p>
+<p><strong>Q4：<code>asyncio.gather</code> 并发数怎么控制？限流后总耗时变长值不值？</strong><br>
+用 <code>asyncio.Semaphore(n)</code> 控制同时执行的数量，<code>async with sem:</code> 包住真正的请求。<code>n</code> 取连接池大小、下游限流阈值、本机资源三者中的最小值。限流不减少总工作量，总耗时约等于 <code>ceil(总请求数 / n) × 单请求耗时</code>，是用耗时换稳定，避免把下游和连接池同时打满。</p>
+<p><strong>Q5：批量请求的超时和重试应该怎么设计？</strong><br>
+超时放在单请求层（每个请求一个 <code>wait_for</code>），不要只给整批设一个总超时——否则一个慢请求会把整批拖到总超时。重试也放在单请求层，次数有上限，只对超时、网络错误等可重试异常重试，失败前做退避（指数退避 + 随机抖动），并确保接口支持幂等。整批结果用 <code>gather(return_exceptions=True)</code> 收全后逐项标注成功、超时或失败。</p>
+<p>一句话总结：<strong><code>gather</code> 保序、<code>Semaphore</code> 限流、<code>wait_for</code> 超时、重试下沉到单请求；取消信号永远向上抛，异常要么收全要么快速失败。</strong></p>
+<hr>
+<h2 id="写在最后">写在最后</h2>
+<p>批量并发看着只是把 <code>for</code> 循环换成 <code>gather</code>，真正决定线上稳不稳的却是那几行「保护措施」：并发上限、单请求超时、部分失败怎么收、取消之后怎么清理。</p>
+<p>把这一篇的模板记住就够了：<strong>先限流，再并发；每个请求自己有超时；失败只重试那一个；取消信号不吞。</strong> 至于 <code>gather</code> 还是 <code>TaskGroup</code>，先问自己一句——这个批量任务是「要全部结果」还是「一个不行就都别跑了」。</p>
+<p>下一篇从协程切回线程：Python 的 GIL 到底是什么、为什么多线程对 CPU 密集任务没用、多线程 / 多进程 / 协程三种并发模型分别该用在哪。</p>
+<hr>
+<h2 id="下一篇">下一篇</h2>
+<p><strong>第 15 篇 · 必知必会：Python GIL 全局解释器锁与多线程/多进程选型</strong></p>
+<p>这一篇一直在说「协程跑在单线程里，靠 IO 等待重叠」。那既然有 GIL，为什么多线程还能处理 IO？CPU 密集任务为什么必须上多进程？下一篇把 GIL 的加锁与释放时机、线程切换间隔、<code>threading</code> / <code>multiprocessing</code> / <code>asyncio</code> 的选型表一次讲清。</p>
+<blockquote>
+<p>系列共 40 篇，本篇是模块三「并发与异步编程」第 2 篇。</p>
+</blockquote>
+<hr>
+<h2 id="项目实战延伸">项目实战延伸</h2>
+<ul>
+<li>在自研的AITest智能接口测试平台后端里，这一篇的批量模板几乎原样落在几个核心场景里：
+<ul>
+<li><strong>批量执行器</strong>：一次执行几十条接口用例时，用信号量限制同时执行的用例数，用互斥锁保护进度计数和 WebSocket 推送，所有任务用 <code>gather(..., return_exceptions=True)</code> 收口后逐项区分取消异常与普通异常，再汇总成执行报告。</li>
+<li><strong>单用例超时控制</strong>：每个用例的请求步骤单独设超时，超时记为该步骤失败，不影响同批其他用例；整批执行被手动停止或服务关闭时，取消信号会向下传到正在运行的请求，协程在清理连接后重新抛出，不会吞掉取消。</li>
+<li><strong>工作台看板</strong>：个人工作台并行查 4 个互不依赖的仓储查询，空间看板并行查 6 个；串行 <code>await</code> 会让接口延迟线性叠加，用 <code>gather</code> 后延迟取决于最慢的那一条查询。</li>
+<li><strong>下游调用兜底</strong>：调用对象存储、外部模型服务这类可能长时间不返回的依赖时，用 <code>wait_for</code> 设超时并捕获 <code>TimeoutError</code> 降级，避免单个外部依赖把整个请求链路卡死。</li>
+<li><strong>WebSocket 订阅循环</strong>：读取 Redis 消息时用 <code>wait_for</code> 设 2 秒超时并捕获超时异常，防止「读消息」无限卡住；这是长驻协程里最常见的超时写法。</li>
+</ul>
+</li>
+</ul>
+<hr>
+<h2 id="写在系列之后">写在系列之后</h2>
+<p>本篇的2个 Demo 均可直接运行，完整源码获取方式：</p>
+<p>Gitee仓库源码 → <a href="https://gitee.com/jasoncode-aitest/python-advanced" target="_blank" rel="noopener nofollow">https://gitee.com/jasoncode-aitest/python-advanced</a></p>
+<p>示例仓库地址，本篇对应 <code>03_async_await/demo_03_gather_basic.py</code>、<code>03_async_await/demo_04_gather_pitfalls.py</code></p>
+
+
+</div>
+<div id="MySignature" role="contentinfo">
+    <div>作者：<a href="http://www.cnblogs.com/yinjia/" target="_blank">Jason</a></div>
+<div>出处：<a href="http://www.cnblogs.com/yinjia/" target="_blank">http://www.cnblogs.com/yinjia/</a></div>
+<div>本文版权归作者和博客园共有，欢迎转载，但未经作者同意必须保留此段声明，且在文章页面明显位置给出原文连接，否则保留追究法律责任的权利。 </div>
+</div>
+<div class="clear"></div>
+
+	<div class="postDesc">posted on 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-26 13:23">2026-12-26 13:22</span>&nbsp;
+<a href="https://www.cnblogs.com/yinjia">JasonCode编程</a>&nbsp;
+阅读(<span id="post_view_count">40</span>)&nbsp;
+评论(<span id="post_comment_count">1</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24046526);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fyinjia%2Fp%2F24046526&amp;targetId=24046526&amp;targetType=0" target="_blank">举报</a>
+</div>

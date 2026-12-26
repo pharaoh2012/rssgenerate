@@ -1,0 +1,118 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/popfisher/p/24086053" title="发布于 2026-12-26 17:51">
+    
+        <img src="/images/aigc-marker.svg" class="text-front-icon" title="本文内容由AI生成" alt="AIGC标识">
+
+    <span role="heading" aria-level="2">鸿蒙扫描（1）：透视矫正、OCR 与可搜索 PDF 的实现边界与踩坑</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                <div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>最近在把 PDF扫描王 的鸿蒙版扫描链路做成可复用模块：HAP 壳 + HAR 源码模块，<code>scan</code>、<code>image</code>、<code>ocr</code>、<code>pdf</code> 各自负责一段能力。功能看起来就是「拍一张纸 → 变 PDF」，但真正在 ArkTS + native 混合链路里跑起来，问题基本都不在相机，而在<strong>图像变换、OCR 结果的可信度、PDF 引擎生命周期，以及导出后的可搜索文字层</strong>。</p>
+<p>这篇把这条链路里几个真实踩过的坑和对应做法记下来，给同样做鸿蒙文档扫描/OCR 的同学避坑。</p>
+<h2 id="1-整体链路">1. 整体链路</h2>
+<p>当前扫描链路按职责拆成四段：</p>
+<ol>
+<li><strong>取帧与找边</strong>：相机帧进入扫描引擎，得到文档四角点（左上、右上、左下、右下）。</li>
+<li><strong>透视矫正</strong>：<code>DocCorrector</code> 判断角点是否轴对齐，轴对齐走系统裁剪，有透视形变才走单应性变换。</li>
+<li><strong>OCR 识别</strong>：<code>OcrEngine</code> 调用 <code>@kit.CoreVisionKit</code> 的 <code>textRecognition.recognizeText</code>，离线本地识别。</li>
+<li><strong>PDF 生成/导出</strong>：<code>PdfEngine</code> 封装 <code>@kit.PDFKit</code>，同时支持把 OCR 文本行几何信息注入成透明文字层，生成可搜索、可复制的 PDF。</li>
+</ol>
+<p>架构上有一个很关键的选择：<strong>HAP 壳只做装配，扫描/图像/OCR/PDF 做成 HAR 模块</strong>。依赖只能从 L4 往 L1 单向引用，模块之间通过 public API、<code>host/</code> 契约和 EventBus 协作，避免把「扫描」和「会员/支付/广告」耦在一起。好处是每个模块能单独验证，不会一改页面就影响整条链路。</p>
+<p><img alt="图1：鸿蒙文档扫描链路与失败边界" loading="lazy" data-src="https://img2024.cnblogs.com/blog/823551/202612/823551-20261226175412574-277673502.png" class="lazyload"></p>
+<h2 id="2-坑一轴对齐与透视矫正不能混用一条路径">2. 坑一：轴对齐与透视矫正不能混用一条路径</h2>
+<p>最开始所有角点都走 native 的透视变换：<code>buffer → native → buffer</code>。这在有真实透视时是必要的，但在扫描文档时，用户很多时候拿得很正，四角点只是轴对齐矩形。继续走 native 重建不仅慢，还有一个很隐蔽的问题：<strong>PixelMap 的色彩空间、HDR、像素格式等元信息可能丢失</strong>，导出后出现偏色或白场异常。</p>
+<p>现在的做法是先判断角点是否轴对齐，误差阈值设为 2px：</p>
+<pre><code class="language-ts">const AXIS_ALIGN_TOLERANCE = 2;
+
+const aligned = Math.abs(points[1] - points[3]) &lt;= AXIS_ALIGN_TOLERANCE
+  &amp;&amp; Math.abs(points[5] - points[7]) &lt;= AXIS_ALIGN_TOLERANCE
+  &amp;&amp; Math.abs(points[0] - points[4]) &lt;= AXIS_ALIGN_TOLERANCE
+  &amp;&amp; Math.abs(points[2] - points[6]) &lt;= AXIS_ALIGN_TOLERANCE;
+</code></pre>
+<p>轴对齐时直接走系统原生裁剪：</p>
+<pre><code class="language-ts">const out = await pixelMap.createCroppedAndScaledPixelMap(region, 1, 1);
+try {
+  const cs = pixelMap.getColorSpace();
+  if (cs) out.setColorSpace(cs);
+} catch (_ce) { /* 无色彩空间标签时保持默认 */ }
+</code></pre>
+<p>只有真正有透视形变时，才回落到 native 透视变换：</p>
+<pre><code class="language-ts">const info = await pixelMapToBuffer(pixelMap);
+const result = imageEngine.getTransformed(
+  info.buffer, info.width, info.height, points
+) as NativeImageResult;
+const out = await bufferToPixelMap(result.data, result.width, result.height, info.colorSpace);
+</code></pre>
+<p>经验：<strong>快路径不是可有可无的优化</strong>。对轴对齐图片保留原生 PixelMap 元信息，能少掉很多「为什么有的机型导出图偏色」的问题；而裁剪失败时又必须能回落透视变换，不能因为快路径异常就整条链路失败。</p>
+<h2 id="3-坑二ocr-的-confidence-不能当自动通过门禁">3. 坑二：OCR 的 confidence 不能当自动通过门禁</h2>
+<p><code>OcrEngine</code> 直接使用系统离线能力：</p>
+<pre><code class="language-ts">const visionInfo: textRecognition.VisionInfo = { pixelMap };
+const result = await textRecognition.recognizeText(visionInfo);
+</code></pre>
+<p>接口本身无状态、离线识别，调用简单；但结果不等于「可以直接交作业/报销」。我们踩到的典型情况：</p>
+<ul>
+<li>相邻页入镜，识别到页边装订线，出现串行；</li>
+<li>公式上下标、分数线、单位符号、小数点、负号丢失；</li>
+<li>表格合并单元格被拆成多个空格，或者表头被当成数据行；</li>
+<li>手写、印章、浅色打印在光照不足时识别质量明显下降。</li>
+</ul>
+<p>所以不要把 OCR 封装里的 <code>confidence</code> 当作自动通过门禁（当前解析里它也只是展示用字段，不能替代业务校验）。生产链路里真正要做的是：</p>
+<ol>
+<li>拍前控制输入：一页一拍、四边留余量、避开阴影和反光；</li>
+<li>识别后先看行列/漏行，再核对表头、合并单元格、数字列和合计；</li>
+<li>手写、印章、财务/合同类数据保留原件，抽行或逐项对照；</li>
+<li>重要文件导出后重新打开，用 100% 比例检查页序、方向、清晰度和文件名。</li>
+</ol>
+<p>这不是「不信任 OCR」，而是<strong>把 OCR 当成提效步骤，把校验当成产品能力</strong>。</p>
+<h2 id="4-坑三pdfkit-页面生命周期和并发释放">4. 坑三：PDFKit 页面生命周期和并发释放</h2>
+<p>PDF 渲染侧最容易炸的是 native 生命周期。<code>PdfDocument</code> 和 <code>PdfPage</code> 共享 native 生命周期，如果一边在渲染页面，另一边执行 <code>clearCache</code> 或 <code>openPDF</code>，可能直接触发 <code>CPDSDK_Page::Release</code> 的 SIGSEGV。</p>
+<p>做法是维护「正在执行的页面渲染数」，在 <code>clearCache/openPDF</code> 前等待或拒绝并发释放；同时页面缓存复用，避免每页重复 <code>loadDocument</code>。</p>
+<p>还有一个 API 细节：<strong>多页 PDF 的页数不要用 <code>ImageSource.getFrameCount()</code></strong>，它会对多页 PDF 误报为 1；应使用 PDFKit 获取页数。另一个容易错的点是坐标：PDF 的 matrix.y 是<strong>距底边距离</strong>，不是左上角原点，文字层/水印位置换算时要转换，否则会在不同阅读器里位置漂移。</p>
+<h2 id="5-坑四可搜索-pdf-不是把-ocr-文本塞进去这么简单">5. 坑四：可搜索 PDF 不是「把 OCR 文本塞进去」这么简单</h2>
+<p>我们既要保留扫描图，又要让文本可搜索、可复制，所以做双层 PDF：页面底层是原图，上层按 OCR 文本行的几何信息写入透明文字层。</p>
+<p>这里有两个细节：</p>
+<ul>
+<li>透明文字层需要随字体对象写出 <strong>ToUnicode CMap</strong>，否则 MuPDF 等阅读器可能无法正确复制/搜索中文；</li>
+<li>文本行坐标、字号要按页面尺寸和缩放换算，不能直接拿 OCR 像素坐标硬套。</li>
+</ul>
+<p>验证也不能只看「生成了 PDF」：要实际在阅读器里搜索关键词、选中复制、检查分页和方向，再确认文件大小符合接收方限制。</p>
+<p><img alt="图2：PDF 导出与 OCR 校验的 5 个边界" loading="lazy" data-src="https://img2024.cnblogs.com/blog/823551/202612/823551-20261226175420116-1553427521.png" class="lazyload"></p>
+<h2 id="6-坑五本地识别与导出前的资源释放">6. 坑五：本地识别与导出前的资源释放</h2>
+<p>OCR 默认识别在本地完成，图片不主动上传；但 ArkTS 侧仍要保证 <code>ImageSource</code> / <code>PixelMap</code> 及时释放，尤其是连续识别多页或批量合成 PDF 时。另一个常见问题是长图/大图导出导致内存峰值升高，需要做分页渲染和失败回退，而不是把所有像素一次性堆在内存里。</p>
+<h2 id="7-适用边界与自查清单">7. 适用边界与自查清单</h2>
+<p>这套链路适合合同、证件、票据、笔记、表格等纸质材料电子化，但以下情况必须人工复核：</p>
+<ul>
+<li>手写、公式、印章、浅色打印、细线表格；</li>
+<li>金额、日期、编号、发票号等关键字段；</li>
+<li>跨页表格、合并单元格、行列结构；</li>
+<li>需要提交给财务/机构/学校的正式材料。</li>
+</ul>
+<p>提交前至少检查：四边完整、光线均匀、方向和页序正确、关键文字放大可辨、PDF 重新打开无漏页、文件大小和格式符合接收方要求。</p>
+<h2 id="8-小结">8. 小结</h2>
+<p>鸿蒙文档扫描看起来是「相机 + OCR + PDF」三个 SDK 拼起来，实际难点在链路边界：轴对齐与透视矫正要分流、OCR 结果要有人工校验层、PDF 引擎要管理 native 生命周期、可搜索 PDF 要处理坐标和 ToUnicode，最后还要把资源释放和隐私边界做干净。</p>
+<p>工具解决提效，校验保证可用。把失败边界写进产品流程，比宣传一个做不到的准确率更可靠。</p>
+<blockquote>
+<p>本文为开发实践分享，含产品相关内容；文中代码为鸿蒙版实现片段，功能与界面以 App 实际版本为准。AI 辅助整理，代码与结论已人工核对。</p>
+</blockquote>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0.0020833333333333333" data-date-updated="2026-12-26 17:55">2026-12-26 17:51</span>&nbsp;
+<a href="https://www.cnblogs.com/popfisher">popfisher</a>&nbsp;
+阅读(<span id="post_view_count">13</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24086053);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fpopfisher%2Fp%2F24086053&amp;targetId=24086053&amp;targetType=0" target="_blank">举报</a>
+</div>
+        

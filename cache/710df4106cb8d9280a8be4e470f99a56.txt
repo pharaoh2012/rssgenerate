@@ -1,0 +1,83 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/leikooo/p/24085529" title="发布于 2026-12-26 17:00">
+    
+
+    <span role="heading" aria-level="2">接口返回「下单成功」，断电后订单却没了</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                <div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>大家不妨想象这样一次事故：</p>
+<ul>
+<li>用户付完款，接口返回「下单成功」，日志里也打了一行 <code>order saved</code>；</li>
+<li>几秒后机房断电，机器重启，这笔订单不见了，翻遍日志也没有一条报错。</li>
+</ul>
+<p>写文件的代码检查过返回值，<code>write()</code> 确实成功了。可它的「成功」说的是另一件事，数据已经交给操作系统。要让数据扛得住断电，还得再调一个函数，叫 <strong>fsync</strong>。</p>
+<h2 id="write-只把数据交到了内核手里">write() 只把数据交到了内核手里</h2>
+<p>一条数据从程序走到硬盘，中间要停好几站。先是进程自己的缓冲区，比如 Java 的 <code>BufferedOutputStream</code>。调用 <code>write()</code> 之后，它被复制进内核的 <strong>Page Cache</strong>，也就是内核拿空闲内存做的文件缓存。再往下是硬盘自带的一小块缓存，最后才是断电也不会丢的闪存或盘片。</p>
+<p><code>write()</code> 走到第二站就返回了。被改过、还没写进硬盘的内存页叫脏页，什么时候写下去由内核决定。</p>
+<p><img src="https://img2024.cnblogs.com/blog/3674726/202612/3674726-20261226165324370-811120292.png" alt="write() 返回时，数据才走到第二层" loading="lazy"></p>
+<p>停在哪一站，决定了数据扛得住哪种故障。拿一个 Java 小程序验证，它往两个文件各写 100 行、每行 10 字节，一个直接用 <code>FileOutputStream</code>，另一个套了 <code>BufferedOutputStream</code> 且没有 flush，写完立刻 <code>kill -9</code>：</p>
+<pre><code class="language-text">1000 raw.log
+   0 buffered.log
+</code></pre>
+<p><code>raw.log</code> 一个字节没少。进程死了，Page Cache 还归内核管，数据照样会写进硬盘。<code>buffered.log</code> 是空的，那 1000 字节还在进程自己的内存里，跟着进程一起没了。</p>
+<p>换成断电，Page Cache 也是内存，<code>raw.log</code> 同样保不住。所以拿 <code>kill -9</code> 测过数据不丢，并不能证明断电也不丢。</p>
+<p><img src="https://img2024.cnblogs.com/blog/3674726/202612/3674726-20261226165325828-2086417747.png" alt="数据停在哪一层，决定它扛得住哪种故障" loading="lazy"></p>
+<h2 id="fsync-等的是硬盘那句写完了">fsync 等的是硬盘那句「写完了」</h2>
+<p>脏页平时由内核的后台线程写回。Linux 有两个默认值，线程每 5 秒醒一次（<code>dirty_writeback_centisecs</code>），脏了超过 30 秒的页会被写下去（<code>dirty_expire_centisecs</code>）。也就是说，一条数据在内存里躺上半分钟很正常。</p>
+<p><code>fsync(fd)</code> 是催内核现在就写，并且等到结果再返回。Linux 手册的原话是：</p>
+<blockquote>
+<p>The call blocks until the device reports that the transfer has completed.</p>
+</blockquote>
+<p>用 C 写个小程序，每次追加 256 字节，量单次耗时。只 <code>write</code> 约 2 微秒，写完再等它落盘就到了 4003 微秒，是前者的 2000 倍。（测试在 macOS 上跑，那里的 <code>fsync</code> 不等硬盘缓存刷完，所以落盘用的是 <code>F_FULLFSYNC</code>。）</p>
+<p><img src="https://img2024.cnblogs.com/blog/3674726/202612/3674726-20261226165326803-1843243471.png" alt="真正等到落盘，一次写入从 2 微秒变成 4 毫秒" loading="lazy"></p>
+<p>落到 Java 里，有两个地方容易踩坑：</p>
+<ul>
+<li><code>flush()</code> 只是把进程缓冲区里的数据交给内核，相当于走到第二站。要落盘得调 <code>FileChannel.force()</code> 或 <code>FileDescriptor.sync()</code>。实测 <code>write</code> 之后加一次 <code>force(false)</code>，耗时也是约 4 毫秒。</li>
+<li>新建或重命名文件之后，只 fsync 文件本身还不够。文件名记在目录里，目录也要单独 fsync 一次，否则断电后可能内容在硬盘上，目录里却找不到这个名字。Redis 保存 RDB 时就会 fsync 所在目录，失败了会报 <code>Failed to fsync directory while saving DB</code>。</li>
+</ul>
+<h2 id="mysql-和-redis-怎么付这-4-毫秒">MySQL 和 Redis 怎么付这 4 毫秒</h2>
+<p>数据库躲不开这笔开销，能选的是多久付一次。MySQL 用 <code>innodb_flush_log_at_trx_commit</code> 控制 redo log，Redis 用 <code>appendfsync</code> 控制 AOF，各有三档。</p>
+<p><img src="https://img2024.cnblogs.com/blog/3674726/202612/3674726-20261226165327952-1255894232.png" alt="多久 fsync 一次，断电就丢多久" loading="lazy"></p>
+<p>MySQL 的 0 和 2 很容易弄混，区别就在上一节的第二站。设成 2，每次提交都会 <code>write</code>，数据进了 Page Cache，mysqld 崩溃不丢，整机断电才丢。设成 0，提交时数据还留在 mysqld 自己的内存里，进程一崩就没了。另外，开了 binlog 的主从环境，官方文档建议把 <code>sync_binlog</code> 也设成 1。</p>
+<p>Redis 的 <code>everysec</code> 通常最多丢 1 秒的写入。硬盘忙的时候会更久一点，源码 <code>aof.c</code> 里允许主线程因为上一次 fsync 没做完而推迟写 AOF，上限是 2 秒。</p>
+<p>三档的差距可以直接测出来。用 Redis 8.8 跑 SET，单个客户端时，<code>everysec</code> 每秒约 41900 次，<code>always</code> 只有约 224 次。每条命令都要等一次落盘，一次 4 毫秒多，一秒也就两百来次。</p>
+<p><strong>为什么 50 个客户端一起写，always 反而快了？</strong> 还是 <code>always</code>，客户端加到 50 个，吞吐从 224 涨到约 5089，差不多 23 倍。硬盘没有变快，是 Redis 把同一轮收到的多条命令一起写进 AOF，只 fsync 一次，然后再逐个回复。MySQL 里同样的做法叫<strong>组提交</strong>，几个事务同时提交，redo log 合在一起刷。</p>
+<p>单独把这件事拎出来测，写 1000 条记录，每条都等一次落盘要 4157 毫秒，每 100 条等一次只要 59 毫秒。</p>
+<p><img src="https://img2024.cnblogs.com/blog/3674726/202612/3674726-20261226165328822-1792213087.png" alt="1000 条记录共用 10 次落盘，总耗时少了 98%" loading="lazy"></p>
+<h2 id="为什么不让-write-直接落盘">为什么不让 write() 直接落盘</h2>
+<p>我们想要的其实是两件事，平时写得快，同时在某个时刻能确定前面的数据丢不了。能想到的办法有这么几个：</p>
+<ol>
+<li><strong>办法一：每次 write 都落盘。</strong> 打开文件时加上 <code>O_SYNC</code> 就行，效果相当于每次 <code>write</code> 后面跟一次 <code>fsync</code>。代价就是上面那 4157 毫秒，1000 条记录一条一条地等。日志、临时文件、缓存这些丢了也无所谓的数据，也得跟着一起等。</li>
+<li><strong>办法二：全交给内核后台写。</strong> 速度最快，可程序永远不知道数据写完没有。Linux 默认设置下，断电可能丢掉最近 30 秒左右的写入，而这些写入早就回复过「成功」了。</li>
+<li><strong>办法三：用 O_DIRECT 绕过 Page Cache。</strong> 听起来像是直达硬盘，但 Linux 手册特意说明，<code>O_DIRECT</code> 单独使用不提供 <code>O_SYNC</code> 那样的保证。数据可能还停在硬盘自带的缓存里，文件大小这类元数据也未必写了。</li>
+<li><strong>办法四：靠多副本。</strong> 数据同时写到三台机器的内存里，坏一台没关系。可如果三台在同一个机房，开头那次断电会把它们一起带走。</li>
+</ol>
+<p>fsync 把「写」和「确认写稳了」拆成了两步，在哪里等由程序自己定。写 100 条再等一次，还是写 1 条就等一次，内核不替程序做主，因为只有程序知道哪一条数据后面跟着一句「下单成功」。组提交和 <code>everysec</code> 都是在这个空档里做出来的。</p>
+<p><strong>为什么 fsync 报错之后不能重试？</strong> 既然它是唯一的确认，它的返回值就得认真对待。PostgreSQL 在这上面栽过跟头。2018 年 3 月，Craig Ringer 在邮件列表里报告了一起数据损坏：存储出错，后台写回失败，PostgreSQL 做检查点时调 fsync 收到了 <code>EIO</code>，于是重试，第二次返回成功，检查点就当作完成了。</p>
+<p>问题出在 Linux 对失败页的处理上。写回失败之后，内核把这一页标成干净的，错误也只报告一次。第二次 fsync 发现没有脏页要写，当然返回成功，而那一页的修改从来没到过硬盘。</p>
+<p><img src="https://img2024.cnblogs.com/blog/3674726/202612/3674726-20261226165329900-550394728.png" alt="fsync 失败后再调一次，得到的「成功」是假的" loading="lazy"></p>
+<p>这件事后来被叫作 fsyncgate。PostgreSQL 从 11.2 以及同期的几个小版本开始，数据文件 fsync 失败就直接 PANIC，让自己崩溃重启，再从 WAL 里把修改重放一遍。宁可停机，也不去信第二次的「成功」。</p>
+<p>再看开头那笔订单。<code>write()</code> 用 2 微秒就返回了，程序紧接着回复了「下单成功」，而数据还在内存里等着内核来收。要保住它，得在回复之前多等一次落盘，也就是那 4 毫秒。</p>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-26 17:01">2026-12-26 17:00</span>&nbsp;
+<a href="https://www.cnblogs.com/leikooo">leikooo</a>&nbsp;
+阅读(<span id="post_view_count">32</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24085529);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fleikooo%2Fp%2F24085529&amp;targetId=24085529&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
