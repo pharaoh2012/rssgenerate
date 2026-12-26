@@ -1,0 +1,288 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/chenshibao/p/24042924" title="发布于 2026-12-22 11:36">
+    
+
+    <span role="heading" aria-level="2">Redis、订单状态机和数据库唯一索引实现三层防线高并发</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                <div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<h2 id="前言">前言</h2>
+<p>我通过一个简单的订单扣款业务流程来说明如何一步步防止高并发带来的影响。</p>
+<p>同时在结尾我会附上以.net8写的源码demo，仅供学习参考。</p>
+<p>首先来分析以下在写支付业务后可能出现的问题：</p>
+<h2 id="1-高并发下先查后写的方式会带来很大的资损事故">1. 高并发下，先查后写的方式会带来很大的资损事故</h2>
+<p>绝大多数人上手写的版本，大概都是这样：</p>
+<details>
+<summary>点击查看代码</summary>
+<pre><code>
+Order order = orderMapper.selectByOrderNo(orderNo);
+if (order.getStatus() == PAID) {
+    return "已支付";
+}
+doPay(order);   // 扣款
+</code></pre>
+</details>
+<p>单机、流量平平的时候，跑大半年都稳得很。可只要并发撞一次，就是实打实的资损事故。</p>
+<p>道理其实一点都不复杂：两个请求几乎同一时刻执行查询，读到的订单状态全是待支付。两个线程都默认自己是第一个处理的，然后双双往下走，双双扣款。</p>
+<p>判断逻辑放在应用内存里，数据库根本来不及插手。</p>
+<p>有人会说，加锁啊。<br>
+<strong>synchronized</strong> 单机玩玩还行，多机部署直接失效。换成分布式锁？能用，但麻烦一堆，锁超时、续期、机器宕机锁释放不掉，一堆边角问题要处理。而且说实在的，它本质还是先查后写，只是把竞争窗口压小了一点点，缝隙依旧存在。</p>
+<p>我当初想通这点的时候，还挺感慨的。</p>
+<p>核心思路得换：<strong>判断这件事有没有被处理过，和标记它已经被处理，必须是同一个拆不开的动作。</strong></p>
+<p>一步做完，中间不留空隙，别的请求插不进来，也就是我们常说的原子性。后面所有靠谱方案，说到底，都是在落地这件事。</p>
+<h2 id="2-拦住的只是请求拦不住扣款本身">2. 拦住的只是请求，拦不住扣款本身</h2>
+<p>有个坑藏得特别深，不少写过支付业务的老手都踩过。</p>
+<p>很常见的写法：请求进来校验 token，校验通过，立刻删掉 token，再跑扣款流程。<br>
+乍一看逻辑严丝合缝，对吧？</p>
+<p>风险就卡在这一步：<strong>token 删掉的时候，支付业务还没落地</strong>。<br>
+万一调用第三方支付<strong>网关超时</strong>了、<strong>本地事务回滚</strong>了呢？token 已经清掉了，用户重试一下，请求畅通无阻，又扣一笔。</p>
+<p>反过来，如果等业务成功之后再删 token。那在校验通过到扣款成功这段空档里，第二个请求照样拿着有效的 token 闯进来。</p>
+<p>面试官问 token 删还是不删，真正想问的其实是：<strong>你的幂等边界，和业务事务边界，到底对不对得上</strong>。<br>
+对不齐，就一定会有请求钻这个缝隙。</p>
+<h2 id="3-redis-本身谈不上绝对可靠">3. Redis 本身，谈不上绝对可靠</h2>
+<p>这一点，好多候选人根本想不到。</p>
+<p><strong>Redis 主从同步是异步的</strong>。主库 <strong>SETNX</strong> 成功就直接返回，数据说不定还没同步到从库。这个时候<strong>主库宕机，哨兵切到从库，刚写进去的防重令牌直接消失</strong>。用户重试，再次扣款。</p>
+<p>反过来也有糟心情况：<strong>删除令牌的操作没同步过去，从库升主之后令牌还在，正常重试的请求被误拦截</strong>。钱倒是不会多扣，但用户体验巨差 —— 明明支付失败，页面死咬着说是重复提交，客诉少不了。</p>
+<p>所以我一直坚持一个观点：<strong>资金链路，千万别把最终裁决权交给 AP 模型的 Redis</strong>。<br>
+Redis 适合做前置快速拦截，帮我们挡掉绝大多数无效重复请求；<strong>真正拍板兜底，必须交给数据库</strong>。</p>
+<p>讲到这里，整套三层纵深方案的逻辑就顺了。它们不是几个随便挑着用的小技巧，是三道防线层层兜底：<strong>Redis 先挡一波，订单状态机做业务校验，数据库唯一索引最后兜住底线</strong>。</p>
+<h2 id="4-三层防护兜底">4. 三层防护兜底</h2>
+<h3 id="41-入口层把判重和占位合成一个原子动作">4.1 入口层，把判重和占位合成一个原子动作</h3>
+<p>常规玩法，就是令牌搭配 <strong>SET NX</strong>。</p>
+<p>用户打开支付页，前端先找后端拿防重令牌。后端往 Redis 写：</p>
+ <details>
+<summary>点击查看代码</summary>
+<pre><code>private async Task ConcurrentInteractiveAsync(PayDefenseMode mode)
+ {
+     await ResetAsync();
+     var order = await _db.CreateOrderAsync(_options.UserId, _options.DefaultAmount);
+     string? token = null;
+     if (mode == PayDefenseMode.Full)
+     {
+         var issued = await _payment.IssueTokenAsync(order.OrderNo);
+         token = issued.Token;
+         Console.WriteLine($"订单 {order.OrderNo}，令牌 {token}");
+     }
+     else
+     {
+         Console.WriteLine($"订单 {order.OrderNo}，本场景跳过 Redis 令牌");
+     }
+     var results = await FireConcurrentAsync(order.OrderNo, token, mode, _options.Concurrency);
+     PrintConcurrentSummary(results);
+     await AssertMoneyOnceAsync(order.OrderNo);
+ }
+ 
+ public async Task&lt;TokenIssueResult&gt; IssueTokenAsync(string orderNo, CancellationToken cancellationToken = default)
+{
+    var order = await _db.GetOrderAsync(orderNo, cancellationToken);
+    if (order is null)
+    {
+        return new TokenIssueResult { Ok = false, Message = "订单不存在" };
+    }
+
+    var idempotent = await _db.GetIdempotentAsync(orderNo, cancellationToken);
+    if (idempotent?.Status == IdempotentStatus.Success || order.Status == OrderStatus.Paid)
+    {
+        return new TokenIssueResult
+        {
+            Ok = false,
+            Status = OrderStatus.Paid,
+            Message = "订单已支付成功，无需再申请令牌"
+        };
+    }
+
+    if (idempotent?.Status == IdempotentStatus.Processing || order.Status == OrderStatus.Paying)
+    {
+        return new TokenIssueResult
+        {
+            Ok = false,
+            Status = OrderStatus.Paying,
+            Message = "支付处理中，请稍后查询"
+        };
+    }
+
+    var token = await _redis.IssueAsync(orderNo);
+    if (string.IsNullOrWhiteSpace(token))
+    {
+        return new TokenIssueResult { Ok = false, Message = "发放支付令牌失败" };
+    }
+
+    return new TokenIssueResult
+    {
+        Ok = true,
+        Token = token,
+        Status = order.Status,
+        Message = "令牌已发放，请在支付时带回"
+    };
+}
+ 
+ public static string BuildKey(string orderNo) =&gt; $"pay:token:{{{orderNo}}}";
+
+/// &lt;summary&gt;
+/// 一笔订单只对应一把令牌。SET NX 本身就是原子占位。
+/// 页面刷新时如果旧令牌还在，把旧令牌交回去，避免用户刷新后拿不到支付资格。
+/// &lt;/summary&gt;
+public async Task&lt;string?&gt; IssueAsync(string orderNo)
+{
+    var key = BuildKey(orderNo);
+    var token = Guid.NewGuid().ToString("N");
+    var created = await _db.StringSetAsync(key, token, _ttl, When.NotExists);
+    if (created)
+    {
+        return token;
+    }
+
+    var existing = await _db.StringGetAsync(key);
+    return existing.HasValue ? existing.ToString() : null;
+}
+
+
+</code></pre>
+</details>
+<p>这里有两个细节，我见过太多人写错。</p>
+<p>第一，Redis 的 key 一定要绑定订单号，别单纯拿随机 token 当 key。<br>
+要是幂等键只是一串随机字符，用户顺手刷新页面，前端重新申请一个新 token，两次请求全都放行，防重直接废掉。一笔订单，只能对应唯一的幂等标识。</p>
+<p>第二，校验、消费令牌，一定要上 Lua 脚本，千万别先 GET 再 DEL。</p>
+<details>
+<summary>点击查看代码</summary>
+<pre><code>/// &lt;summary&gt;
+/// 校验和消费必须是同一个原子动作。禁止先 GET 再 DEL。
+/// &lt;/summary&gt;
+private const string ConsumeScript = """
+    local v = redis.call('GET', KEYS[1])
+    if v == ARGV[1] then
+        redis.call('DEL', KEYS[1])
+        return 1
+    end
+    return 0
+    """;
+</code></pre>
+</details>
+<p>分开两条命令跑，中间那一点点时间窗口，足够第二个请求挤进来。Lua 在 Redis 内部是单线程串行跑完，全程不会被打断，这才叫原子校验。</p>
+<p>别想着直接 DEL 靠返回数量判断，那样校验不了令牌内容。随便谁拿着这个订单号都能清掉令牌，哪里是防重，纯纯给自己挖漏洞。</p>
+<p>顺带提一句 Cluster 模式的坑：如果你在脚本里同时操作多个 key，这些 key 必须落在同一个 slot，不然直接报 CROSSSLOT。用 hash tag 收拢 key 前缀基本就能搞定。</p>
+<p>这一层，能保证并发撞上来的时候，只有一个请求拿到通行资格，另一个直接拦截。<br>
+但它不是万能的。挡不住 Redis 丢数据，挡不住隔很久之后用户重试，只能解决瞬间并发重复。</p>
+<h3 id="42-业务层靠状态机单向流转">4.2 业务层，靠状态机单向流转</h3>
+<p>令牌校验放行之后，才真正进到支付业务。这里不靠锁，靠状态机。</p>
+<p>状态设计简单直白，只能往前走，不许回头：</p>
+<details>
+<summary>点击查看代码</summary>
+<pre><code>public enum OrderStatus : byte
+{
+    WaitPay = 0,
+    Paying = 1,
+    Paid = 2,
+    Failed = 3
+}
+
+ await using (var markPaid = conn.CreateCommand())
+ {
+     markPaid.Transaction = tx;
+     markPaid.CommandText = """
+         UPDATE dbo.pay_order
+         SET status = 2,
+             version = version + 1,
+             update_time = SYSDATETIME()
+         WHERE order_no = @orderNo
+           AND status IN (0, 1, 3);
+         """;
+     markPaid.Parameters.AddWithValue("@orderNo", order.OrderNo);
+     var updated = await markPaid.ExecuteNonQueryAsync(cancellationToken);
+     if (updated == 0)
+     {
+         throw new InvalidOperationException("订单状态已变化，无法标记为已支付");
+     }
+ }
+
+</code></pre>
+</details>
+<ul>
+<li>已经是 PAID：直接返回支付成功，让用户拿到正确结果</li>
+<li>是 PAYING：提示处理中，请稍后查询</li>
+<li>是 FAILED：允许用户重新发起支付</li>
+</ul>
+<p>很多人在这里理解跑偏了。幂等不等于一刀切拒绝重复请求。<br>
+真正的幂等，是重复请求过来，依旧拿到一致、正确的结果。这两种处理思路，最后带来的客诉量差距真的很大。</p>
+<p>至于 version 版本号，说实话，支付场景里 AND status = 0 本身就带上行锁、做当前读，绝大多数场景够用了。版本号更多是用来应对那种不改变状态、但会覆盖其他字段的更新，防止数据被悄无声息覆盖。两个一起写当然更稳，但别搞反主次，状态条件才是主力。</p>
+<h3 id="43-数据层唯一索引兜底">4.3 数据层，唯一索引兜底</h3>
+<p>最后一道防线，交给数据库本身。</p>
+<p>给支付流水表，用订单号建立唯一索引：</p>
+<details>
+<summary>点击查看代码</summary>
+<pre><code>CREATE TABLE dbo.pay_flow
+(
+    id          BIGINT         IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    order_no    VARCHAR(64)    NOT NULL,
+    channel_no  VARCHAR(64)    NOT NULL,
+    amount      DECIMAL(12,2)  NOT NULL,
+    create_time DATETIME2      NOT NULL CONSTRAINT DF_pay_flow_create_time DEFAULT (SYSDATETIME()),
+    CONSTRAINT UK_pay_flow_order_no UNIQUE (order_no),
+    CONSTRAINT UK_pay_flow_channel_no UNIQUE (channel_no)
+);
+
+</code></pre>
+</details>
+<p>就算前面两层防线全都意外失效，两条请求走到插入流水这一步，也只会有一条插入成功。另一条触发唯一键冲突，插入失败，事务回滚，扣款逻辑根本跑不下去。</p>
+<p>整套方案里，也就这一层不依赖业务代码写得完美。约束是数据库底层维护的，安全感最高。</p>
+<h2 id="5-新增幂等记录表方案完善三层防护">5. 新增幂等记录表方案，完善三层防护</h2>
+<p>Redis 令牌有个先天短板：它就只是个开关，存在或者不存在，没法记录业务到底走到哪一步了。它回答不了一个很致命的问题：最先进来的那个请求，到底有没有真正支付成功？</p>
+<p>换个思路，单独建一张幂等表，把幂等记录当成一条有状态的数据，而不是一次性的缓存开关：</p>
+<details>
+<summary>点击查看代码</summary>
+<pre><code>
+                CREATE TABLE dbo.pay_idempotent
+                (
+                    id          BIGINT        IDENTITY(1,1) NOT NULL PRIMARY KEY,
+                    biz_key     VARCHAR(64)   NOT NULL,
+                    status      TINYINT       NOT NULL CONSTRAINT DF_pay_idempotent_status DEFAULT (0),
+                    result_code VARCHAR(64)   NULL,
+                    expire_time DATETIME2     NOT NULL,
+                    create_time DATETIME2     NOT NULL CONSTRAINT DF_pay_idempotent_create_time DEFAULT (SYSDATETIME()),
+                    update_time DATETIME2     NOT NULL CONSTRAINT DF_pay_idempotent_update_time DEFAULT (SYSDATETIME()),
+                    CONSTRAINT UK_pay_idempotent_biz_key UNIQUE (biz_key)
+                );
+</code></pre>
+</details>
+<p>流程跟着调整一下：</p>
+<ol>
+<li>请求进来，先插入一条 status = 0 的记录。插入成功的请求，才有资格去调用支付网关；插入失败，说明已经有请求正在处理这笔业务。</li>
+<li>插入失败的请求，读取这条记录状态：
+<ul>
+<li>0 处理中：返回处理中，请稍后查询，不直接给成功或者失败</li>
+<li>1 成功：直接把存好的结果返回，实现结果幂等</li>
+<li>2 失败：放行，允许重试</li>
+</ul>
+</li>
+<li>支付网关回调成功、本地业务落库，放在同一个事务里，把状态更新为成功。</li>
+</ol>
+<p>这套方案刚好补上前面三层方案的短板：万一支付网关那边扣款成功，但是我方本地数据库写入失败怎么办？<br>
+钱已经扣出去了，如果单纯靠删令牌放行重试，用户一点，又扣一笔。有状态的幂等记录就不一样，重试进来看到状态是处理中或者成功，不会重复发起扣款，只会返回合理提示。</p>
+<p>那些卡在处理中一直僵住的记录，靠定时任务，拿着 expire_time 去支付渠道主动查单，查到真实结果回填状态。千万不要简单粗暴删掉这条记录，删掉等于丢掉了这笔资金的凭证，后患无穷。</p>
+<p>以下是我的控制台展示，更详细的内容可以看demo源码：</p>
+<p><img alt="image" loading="lazy" data-src="https://img2024.cnblogs.com/blog/2212230/202612/2212230-20261222112752085-1490040587.png" class="lazyload"></p>
+<p>本地数据库：</p>
+<p><img alt="image" loading="lazy" data-src="https://img2024.cnblogs.com/blog/2212230/202612/2212230-20261222113055619-1725897267.png" class="lazyload"></p>
+<p>源码地址：<a href="https://gitee.com/chenshibao/pay-console.git" target="_blank" rel="noopener nofollow">https://gitee.com/chenshibao/pay-console.git</a></p>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-22 11:36">2026-12-22 11:36</span>&nbsp;
+<a href="https://www.cnblogs.com/chenshibao">似梦亦非梦</a>&nbsp;
+阅读(<span id="post_view_count">38</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24042924);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fchenshibao%2Fp%2F24042924&amp;targetId=24042924&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
