@@ -1,0 +1,736 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/hugogoos/p/24018266" title="发布于 2026-12-27 09:48">
+    
+
+    <span role="heading" aria-level="2">MQTT 订阅体系 | Topic × QoS 联合设计表</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                <div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>配置下发第一次上线，是给一批网关做远程调参。主题按命名规范写成 <code>down/config</code>，QoS 那一列顺手抄了遥测的 0。上线一周，运维过来说有几台设备重启后参数还是旧的：设备侧最后生效的配置版本停在前一版，平台日志里那条新配置却明明显示已发出。翻订阅日志才看清，设备订阅时请求的就是 QoS 0，SUBACK 回的是 <code>GrantedQoS0</code>；发布侧也用 QoS 0 发出，设备恰在重启的那十几秒里不在线，报文被 Broker 直接丢掉，设备那边连「收到过一条」的痕迹都没有。</p>
+<p>命名规范管不到 QoS 这一列，QoS 的文档也不管主题长什么样。两张纸中间那条缝，是这次事故掉进去的地方。</p>
+<p>这张表就是补这条缝用的：五类业务消息横着排，六个设计维度竖着排，5 × 6 = 30 格，每格填「取值 + 一句话理由」。填满之后，路由与可靠性落在同一张纸上，改一格时知道还要动哪几处，评审也有东西可查。</p>
+<p>运行环境是 EMQX 5.0.26（MQTT 1883，Dashboard 18083）、MQTTnet 5.2.0.1603、.NET 10。协议默认值按 MQTT 5.0 写，3.1.1 的差别单独说；没有在本机复现过的数字标「量级参考」，涉及实现细节但没能确认的标「待验证」。</p>
+<h1 id="一改一个-topic为什么要动四个地方">一、改一个 Topic，为什么要动四个地方</h1>
+<p>骨架定成六层 <code>v1/{tenant}/{product}/{deviceId}/{direction}/{type}</code>，遥测走 <code>up/telemetry</code> 配 QoS 0，指令走 <code>down/cmd</code> 配 QoS 1，用了小半年没出事。三个月后加「配置下发」，在 <code>down/</code> 下补了一段 <code>config</code>，QoS 也跟着填了 0，于是有了开头那一幕。</p>
+<p>麻烦的不是丢了一条消息，而是把它改对要同时动四个地方：</p>
+<ul>
+<li><strong>订阅契约</strong>：过滤器从 <code>down/#</code> 拆到 <code>down/config</code>。通配符覆盖到哪，决定了谁能收到什么，订阅方得重新声明一次。</li>
+<li><strong>SDK 回调</strong>：消息处理分支、去重逻辑、失败重试都要跟着改。QoS 档位一变，回调里「可能重复」这个假设就变了。</li>
+<li><strong>ACL</strong>：<code>down/#</code> 拆成 <code>down/cmd</code> 和 <code>down/config</code> 两条，账号分开。权限按主题串匹配，主题结构就是权限结构。</li>
+<li><strong>监控</strong>：丢包率和离线补投量的统计方式要重算。按 QoS 0 定义出来的「发出即成功」，从这里开始不成立。</li>
+</ul>
+<p>这四处不是并列的四件事，在通道上互相咬着：订阅契约一改，SDK 回调收到的主题集合就变了；ACL 一拆，原本靠宽通配能收到的消息会突然收不到；监控还按旧定义算，就会把「设备没收到」记成「发送成功」。完整的追查过程放在第七章。</p>
+<h1 id="二为什么是-5--6不是-6--5--6">二、为什么是 5 × 6，不是 6 × 5 × 6</h1>
+<h2 id="21-骨架只做前缀不参与乘算">2.1 骨架只做前缀，不参与乘算</h2>
+<p>行是五类业务消息：遥测、事件、指令、配置、应答。列是六个设计维度：QoS、会话与离线、保留、ACL、层级深度与版本段、通配符与订阅者形态。</p>
+<p>六层骨架 <code>v1/{tenant}/{product}/{deviceId}/{direction}/{type}</code> 只作为每一行的实例前缀出现。把骨架也当成一个轴，会得到 6 × 5 × 6 的一百八十格：没人填得完，也没人看得懂。何况骨架里每一段都由命名规范定死了，再乘一遍只是把同一件事写六遍。</p>
+<h2 id="22-三个关卡只有一个带延迟">2.2 三个关卡，只有一个带延迟</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219012634641-2024663832.png" alt="" loading="lazy"></p>
+<p>设计者给新消息类型定主题结构时填表，某格写「同上」或留空就退回；Topic 字符串进代码库时 CI 跑 lint，层数或版本段不合规就拒绝合入；SUBSCRIBE / PUBLISH 到达时 Broker 按 ACL 逐条匹配，宽通配 <code>allow</code> 写在前面就会越权。</p>
+<p>表本身不是协议机制，没有开关。真正带延迟的是 ACL：lint 是字面检查，几乎零成本；ACL 改完要下发、要等生效，而且对已经建立的订阅不会重新判断。后一条的做法在第五章。</p>
+<h2 id="23-身份先定死clientid-与-deviceid-同值">2.3 身份先定死：clientid 与 deviceId 同值</h2>
+<p>设备在 Broker 眼里只有一个身份：clientid。ACL 能引用它的占位符是 <code>%c</code>，含义是整串替换——把 <code>%c</code> 换成完整的 clientid，不能截前缀、不能取后几位。只要 clientid 与主题里的 <code>{deviceId}</code> 段有任何差异，<code>%c</code> 写出来的规则就永远匹配不上。由此定三条：</p>
+<ol>
+<li><code>deviceId</code> 全局唯一，形如 <code>{tenant}-{序号}</code>，例如 <code>t1-001</code>。</li>
+<li><code>clientid</code> 与 <code>deviceId</code> 完全相等，不加前缀、不加后缀、不加时间戳。</li>
+<li>ACL 里 <code>{deviceId}</code> 段一律写 <code>%c</code>，租户段写字面量。</li>
+</ol>
+<p>第 3 条容易被质疑：租户段能不能也用 <code>%c</code>？不能。设备标识里带着租户（<code>t1-001</code>），但主题的租户段是单独一层 <code>t1</code>，<code>%c</code> 只能整串吐出 <code>t1-001</code>，没法只取前半截。要么让租户段等于 <code>t1-001</code>（那它就不是租户了），要么按租户各写一段规则。我选后者，而且不手写，用脚本生成。</p>
+<p>副作用是主题里出现两次租户信息：<code>v1/t1/acme/t1-001/...</code> 里 <code>t1</code> 既是分区，又是设备身份的一部分。这点冗余是有意留的：只有 deviceId 全局唯一且等于 clientid，「设备只能发布自己那一段」才能用一条 ACL 写完，不必为每台设备单独生成规则。</p>
+<h1 id="三30-格逐格填">三、30 格逐格填</h1>
+<h2 id="31-联合表主体">3.1 联合表主体</h2>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219012638618-1429317913.png" alt="" loading="lazy"></p>
+<p>「会话与离线」这一列写的都是订阅侧。发布方不持有会话队列，它的可靠性只由 QoS 和自己有没有本地缓存决定。事件与应答的主体是平台服务，指令与配置的主体是设备，这两类主体的会话清理、踢线、过期策略完全不同，所以每一格都写清是谁的会话，不写「需要持久会话」了事。</p>
+<p>同列取值相同不是偷懒。「层级深度与版本段」五类都填 6 层、<code>v1</code> 在首层，因为这个位置由骨架决定，不由消息类决定；五行的差异只落在三处：QoS（遥测 0，其余 1）、会话（遥测与应答不需要，其余需要）、保留（只有配置保留）。写「同上」的问题不在于省字，而在于读者判断不出作者是「想过并且一致」还是「没想、抄了上一行」。</p>
+<p>六层是这套骨架的最小必需集：版本、租户、产品、设备、方向、类型。每加一层，过滤器可匹配的分支就多一段组合，ACL 的段位也要跟着往后挪一位。再细分业务就把类别放进 <code>type</code>，不要继续加深。</p>
+<h2 id="32-指令不保留配置不是事件流">3.2 指令不保留，配置不是事件流</h2>
+<p><strong>指令不能保留。</strong> 很多人把「重要」等同于「要保留」。指令是一次性动作：保留一条 <code>open-valve</code>，每台新上线的设备连上来都会立刻执行一次，哪怕是三天前发的。指令的可靠性靠会话队列，设备离线时指令进队列，重连补投，投完即删。保留会让这条动作永远「待执行」。</p>
+<p><strong>配置不是事件流。</strong> 配置看着像「变更通知」，实际是「当前状态」。事件流的语义是「发生过什么」，丢一条就少一条；状态的语义是「现在是什么」，只需要最新那一份。所以配置要保留、要过期、要用版本号去重。QoS 0 在这两种语义下都不成立：状态同步一旦丢包，设备停在一个谁也不认识的旧状态上，它自己还不知道。</p>
+<h2 id="33-六维速查怎么用错错了长什么样">3.3 六维速查：怎么用错、错了长什么样</h2>
+<p>MQTT 5.0 的默认值：<code>Clean Start=1</code>、<code>Session Expiry Interval=0</code>、发布时 <code>RETAIN=0</code>、订阅端 Maximum QoS 为 2。3.1.1 只有 <code>CleanSession</code> 布尔，没有 <code>Retain Handling</code>、没有 <code>RAP</code>、没有共享订阅。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219012642813-1388526778.png" alt="" loading="lazy"></p>
+<p>五类消息都停在 QoS 1，没有一档用 2。QoS 2 的四个报文（PUBLISH、PUBREC、PUBREL、PUBCOMP）只覆盖客户端与 Broker 这一段，端到端仍不成立：设备把消息交给串口之后掉了，协议层不会知道。相对 QoS 1，它多一个往返、多两个报文，换来的是「Broker 不重复投递」，而重复本来可以用业务幂等消掉。只有重复的代价远高于延迟、且两端都在协议范围内时，才值得上 2。</p>
+<h2 id="34-retain-handlingrap-与保留不是一回事">3.4 Retain Handling、RAP 与「保留」不是一回事</h2>
+<p><code>Retain Handling</code> 管「订阅时补不补发保留消息」：0 订阅即补发、1 仅当该订阅此前不存在时补发、2 不补发。<code>RAP</code>（Retain As Published）管「转发时 RETAIN 位保不保留」：0 转发时清 0，1 保留发布时的值。表里「保留」列填的是发布侧是否用 <code>RETAIN=1</code>，属于发布行为；这两个是消费端的订阅选项，不在 30 格内，也不归 lint 和 ACL 管，落在客户端订阅代码里。</p>
+<p>做法是封进 SDK 并定一个值：配置类订阅统一取 <code>Retain Handling</code> 0，理由是配置快照幂等，重复下发没有副作用；取 1 要依赖「这条订阅是不是新建立的」这个客户端很难自证的状态。例外是长连接上频繁重订阅，这时改取 1，避免每次重订阅都重收一遍快照。</p>
+<p><strong>QoS 0 的保留消息也能存、也能补发。</strong> 跨重启是否还在，取决于 Broker 的保留消息存储后端：EMQX 的 retainer 可配内存型或写入磁盘，内存型重启即丢（配置键以本机 <code>emqx.conf</code> 为准）。所以配置类取 QoS 1 的理由是「不能丢」，不是「QoS 0 保留不了」。</p>
+<p><strong>共享订阅不是消费组。</strong> 写法是 <code>$share/{组名}/{过滤器}</code>，不要和 <code>$queue</code> 并列：<code>$share</code> 是 MQTT 5.0 标准语法，<code>$queue</code> 是 EMQX 扩展，换 Broker 就失效。常见误解是「组内成员离线，消息会分给别人」。共享订阅改变的是同组内的投递分配，不改变会话队列归属；带持久会话的成员离线时，它那一份是否仍入队、重连后是否补投，取决于 Broker 实现（EMQX 的行为待验证）。所以共享订阅组成员统一用非持久会话，把「离线要不要收」交给上游的持久化机制。自查方法：建两个 <code>$share</code> 成员，其中一个带 <code>Session Expiry Interval</code> 100 秒后断开，看另一个是否收到全部消息、断开者重连后有没有补投。</p>
+<h2 id="35-两个可选项订阅标识符与主题别名">3.5 两个可选项：订阅标识符与主题别名</h2>
+<p>这两项不改变路由，也不改变可靠性，但影响「6 层主题 + 高频遥测」的开销。它们一旦上线再改，要动所有设备的订阅代码，放在设计阶段定最省事。</p>
+<p><strong>订阅标识符</strong>让一个订阅带数字 ID，Broker 转发时把命中的订阅 ID 放进 PUBLISH 属性。它解决「同一条消息我需要知道来自哪个订阅」的问题：平台同时订阅 <code>v1/+/+/+/up/telemetry</code> 和某租户的精确主题时，靠 ID 区分来源，不必为区分而拆出两套几乎相同的主题，主题可以少一层；代价是客户端要解析属性，SDK 得支持。</p>
+<p><strong>主题别名</strong>在连接建立后先发一次「别名→主题」映射，后续用两字节别名替代整串主题。6 层主题加租户、产品、设备 ID，一条主题动辄五六十字节，高频遥测下报头占比可观，别名能压到几个字节。限制是别名只在当前连接内有效，重连要重建；它不影响路由与 ACL，ACL 仍按真实主题判断。MQTTnet 5.2.0.1603 对发送端别名的支持情况待验证，落地前先确认 API。</p>
+<h2 id="36-这张表不管的部分">3.6 这张表不管的部分</h2>
+<p>这张表只回答「哪个主题配哪档」，给的是五类消息的取值（遥测 0，事件、指令、配置、应答都是 1）和两条判定式。</p>
+<p>投递侧：实际投递 QoS = min(发布 QoS, 该订阅被授予的 QoS)。用它解释「为什么我订的是 1，收到的消息 QoS 字段是 0」——发布侧用了 0，取小值就是 0。</p>
+<p>订阅侧：SUBACK 里的授予值 = min(订阅请求的 QoS, Broker 允许的最大 QoS)，与谁在发布、发布用几档无关。所以看到 <code>GrantedQoS0</code> 只有两种可能：订阅请求本身就是 0，或者 Broker 把上限压到了 0。别去翻发布代码。</p>
+<p>握手差异、重发与去重机制、授予值的完整对照表，属于本系列讲 QoS 档位选择的那一篇：想知道「QoS 2 到底保证到哪一步」看那篇，想知道「这条配置消息该配几档」看这张表。</p>
+<h1 id="四把规则写成代码五条判定式">四、把规则写成代码：五条判定式</h1>
+<p>表填完只是文档，要进 CI 才有约束力。五条判定式按顺序跑，任一条不过就拒绝合入：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219012646027-591852502.png" alt="" loading="lazy"></p>
+<p>第 1 条写等号而不是区间：五行都按 6 层填，ACL 也按 6 段写死，一旦放行 5 层或 7 层，ACL 的段位就对不上，权限会落到错误的前缀上。真要给内部主题留弹性，单列一条例外规则，别把主规则写成区间。</p>
+<p>第 5 条是否定式的：它约束的不是「后缀怎么写」，而是「不许用命名表达保留状态」。保留是发布时的一个标志位，写进名字就出现两个真相；一旦允许 <code>config/retained</code>，主题立刻变成 7 层，与第 1 条直接冲突。反例 <code>v1/t1/acme/t1-001/down/retained</code> 是 6 层，只会触发这一条，方便单测定位。</p>
+<p>判定式在两处执行：设计期由提交方自查，评审期由脚本统一跑。写成代码比写成文档有效。</p>
+<pre><code class="language-python">"""按联合表的五条判定式校验主题串；Python 3.9 以上可直接运行（list[str] 依赖 3.9）。"""
+
+import re
+
+# 骨架层数：与 ACL 的段位一一对应，改这里就要同步改 ACL 规则
+EXPECTED_LEVELS = 6
+
+# 版本段：只认 vN，出现 v1.0、version1 一律判错
+VERSION_PATTERN = re.compile(r"v\d+")
+
+# 不允许出现在主题名里的保留后缀：保留状态由 RETAIN 位表达
+FORBIDDEN_SUFFIX = "retained"
+
+def lint_topic(topic: str, *, is_subscription_filter: bool = False) -&gt; list[str]:
+    """检查一个主题串，返回问题列表；空列表表示通过。
+
+    is_subscription_filter=True 时按订阅过滤器校验（允许通配符），
+    默认按发布主题校验（不允许通配符）。
+    """
+    errors: list[str] = []
+    levels = topic.split("/")
+
+    # 1. 层级数：与六层骨架一致；ACL 按 6 段写死，层数一变权限就错位
+    if len(levels) != EXPECTED_LEVELS:
+        errors.append(f"层级数 {len(levels)} 不等于 {EXPECTED_LEVELS}")
+
+    # 2. 非法字符：空格与中文一律不允许，它们会让主题在不同客户端上被转义成不同字节
+    if any(ch.isspace() for ch in topic):
+        errors.append("含空格")
+    if any("\u4e00" &lt;= ch &lt;= "\u9fff" for ch in topic):
+        errors.append("含中文")
+
+    # 发布侧不允许通配符：Broker 会直接拒绝，但更希望在设计期就拦住
+    if not is_subscription_filter and ("+" in topic or "#" in topic):
+        errors.append("发布侧出现通配符")
+
+    # 3. 通配符位置：+ 独占一层；# 独占一层且必须在末层
+    for index, level in enumerate(levels):
+        if "+" in level and level != "+":
+            errors.append(f"第 {index + 1} 层 + 未独占")
+        if "#" in level and (level != "#" or index != len(levels) - 1):
+            errors.append(f"第 {index + 1} 层 # 非末层或未独占")
+
+    # 4. 版本段：首层必须是 vN，放在别的层级会让过滤器分支翻倍
+    if not VERSION_PATTERN.fullmatch(levels[0]):
+        errors.append("首层不是 vN 形式")
+
+    # 5. 保留后缀：先判存在再比较，单层输入不会越界
+    if levels[-1] == FORBIDDEN_SUFFIX:
+        errors.append("末层出现 retained 后缀；保留状态请用 RETAIN 位表达")
+
+    return errors
+
+def run_self_test() -&gt; None:
+    """每条反例只应触发它对应的那一条规则；畸形输入不能把 CI 打断。"""
+    # 7 层：只触发层级数这一条
+    assert any("层级数" in e for e in lint_topic("v1/t1/acme/t1-001/up/telemetry/extra"))
+
+    # 6 层但含中文：只触发非法字符
+    assert any("中文" in e for e in lint_topic("v1/租户A/acme/t1-001/up/telemetry"))
+
+    # 订阅过滤器里的 + 未独占：只触发通配符位置
+    assert any("未独占" in e for e in lint_topic("v1/t1/acme/t1-001/up/te+", is_subscription_filter=True))
+
+    # 版本段写成 v1.0：只触发版本段格式
+    assert any("vN" in e for e in lint_topic("v1.0/t1/acme/t1-001/up/telemetry"))
+
+    # 6 层的 retained 后缀：只触发第 5 条
+    assert any("retained" in e for e in lint_topic("v1/t1/acme/t1-001/down/retained"))
+
+    # 单层畸形输入：必须返回错误列表，而不是抛 IndexError
+    assert lint_topic("retained")
+
+    print("lint 自测通过")
+
+if __name__ == "__main__":
+    run_self_test()
+</code></pre>
+<p>调用方式：校验发布主题用 <code>lint_topic(topic)</code>，校验订阅过滤器用 <code>lint_topic(filter_, is_subscription_filter=True)</code>。</p>
+<h1 id="五acl按租户各写一段用脚本生成">五、ACL：按租户各写一段，用脚本生成</h1>
+<p>ACL 列如果只写「按 direction/type 限定」，落地时十个项目有八个会写成 <code>v1/#</code>。把每个 type 对应的规则写出来，才谈得上可执行。下面按 EMQX 文件式 ACL 写：平台账号一组，设备账号按租户各一组。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219012652967-1448386184.png" alt="" loading="lazy"></p>
+<p>三条原则：<code>{deviceId}</code> 段留给设备自己，用 <code>%c</code> 绑死，设备只能发布与 clientid 同值的那一段；<code>{tenant}</code> 段在规则里写字面量（<code>t1</code>），设备越不过自己租户的边界；<code>{product}</code> 段允许 <code>+</code>，因为产品线由业务划分，不构成安全边界。</p>
+<p>租户段必须写字面量，一多半原因是 <code>%c</code> 是整串替换，<code>t1-001</code> 换不出 <code>t1</code>；另一半是安全：如果租户段也用 <code>+</code>，一条 <code>v1/+/+/%c/up/telemetry</code> 会让 t2 的设备往 <code>v1/t1/acme/t2-001/up/telemetry</code> 发消息。按租户各写一段，这类跨租户写入在规则层就没有入口。</p>
+<p>代价是规则数随租户增长：每个租户 2 条（上行 publish、下行 subscribe），10 个租户 20 条，100 个租户 200 条；设备数增长不增加规则数，这是把维护成本挂在租户维度上的直接好处。手写 200 条必然出错，用脚本生成：</p>
+<pre><code class="language-python">"""按租户生成 EMQX 文件式 ACL 规则；输出可直接追加到 etc/acl.conf。"""
+
+import re
+import sys
+from pathlib import Path
+
+# 平台账号的规则只有一组，与租户数量无关，单独写死
+PLATFORM_RULES = """%% 平台侧：按 type 分开授权
+{allow, {username, "svc_platform"}, subscribe, ["v1/+/+/+/up/telemetry"]}.
+{allow, {username, "svc_alert"},    subscribe, ["v1/+/+/+/up/event"]}.
+{allow, {username, "svc_cmd"},      subscribe, ["v1/+/+/+/up/response"]}.
+{allow, {username, "svc_cmd"},      publish,   ["v1/+/+/+/down/cmd"]}.
+{allow, {username, "svc_config"},   publish,   ["v1/+/+/+/down/config"]}.
+"""
+
+# 要生成规则的租户列表：从配置中心或数据库读，这里写死便于演示
+TENANTS = ["t1", "t2"]
+
+def render_tenant_block(tenant: str) -&gt; str:
+    """生成一个租户的两条规则：设备只能发自己租户、自己 deviceId 的主题。"""
+    # 设备 clientid 就是 deviceId（形如 t1-001），正则里把租户段写死，跨租户设备匹配不上
+    clientid_re = rf"^{re.escape(tenant)}-[0-9A-Za-z]+$"
+
+    # %c 由 Broker 替换成 clientid，因此这一段的取值必然等于设备自己的 deviceId
+    up_topics = [
+        f"v1/{tenant}/+/%c/up/telemetry",
+        f"v1/{tenant}/+/%c/up/event",
+        f"v1/{tenant}/+/%c/up/response",
+    ]
+    down_topics = [
+        f"v1/{tenant}/+/%c/down/cmd",
+        f"v1/{tenant}/+/%c/down/config",
+    ]
+
+    # ACL 里的主题列表是 Erlang 字符串列表，每项都要带引号
+    up = ", ".join(f'"{topic}"' for topic in up_topics)
+    down = ", ".join(f'"{topic}"' for topic in down_topics)
+
+    # 每条规则以英文句点结束；%% 是 EMQX 默认 acl.conf 使用的注释符
+    return (
+        f"\n%% 租户 {tenant}\n"
+        f'{{allow, {{clientid, {{re, "{clientid_re}"}}}}, publish, [{up}]}}.\n'
+        f'{{allow, {{clientid, {{re, "{clientid_re}"}}}}, subscribe, [{down}]}}.\n'
+    )
+
+def build_acl(tenants: list[str]) -&gt; str:
+    """拼出完整文件：平台规则在前，租户规则在后，最后是可选的拒绝规则。"""
+    body = PLATFORM_RULES + "".join(render_tenant_block(t) for t in tenants)
+    # 最后一道拒绝规则必须放在最末：文件式 ACL 首条命中即返回，放在前面就永远走不到
+    footer = (
+        "\n%% 可选：最后一道拒绝规则。写了就必须放在最末\n"
+        '{deny, all, subscribe, ["#"]}.\n'
+        '{deny, all, publish, ["#"]}.\n'
+    )
+    return body + footer
+
+if __name__ == "__main__":
+    # 带参数时写入文件，不带参数时打到标准输出，便于先比对再写入
+    content = build_acl(TENANTS)
+    if len(sys.argv) &gt; 1:
+        target = Path(sys.argv[1])
+        target.write_text(content, encoding="utf-8")
+        print(f"已写入 {target}，共 {sum(1 for line in content.splitlines() if line.startswith('{'))} 条规则")
+    else:
+        print(content)
+</code></pre>
+<p>运行方式：<code>python acl_gen.py</code> 先看输出，<code>python acl_gen.py acl_devices.conf</code> 写入文件后再替换 <code>etc/acl.conf</code>。生成器的价值不在省打字，而在于「表改了、规则重新生成」，避免手抄导致的漂移。</p>
+<p>完整的 <code>etc/acl.conf</code> 长这样（注释用 <code>%%</code>，与 EMQX 默认文件的风格一致；示例只列 t1，多租户按同样格式续写）：</p>
+<pre><code class="language-text">%% 规则自上而下匹配，首条命中即返回
+
+%% 平台侧：按 type 分开授权，只读订阅与定向发布各一条
+{allow, {username, "svc_platform"}, subscribe, ["v1/+/+/+/up/telemetry"]}.
+{allow, {username, "svc_alert"},    subscribe, ["v1/+/+/+/up/event"]}.
+{allow, {username, "svc_cmd"},      subscribe, ["v1/+/+/+/up/response"]}.
+{allow, {username, "svc_cmd"},      publish,   ["v1/+/+/+/down/cmd"]}.
+{allow, {username, "svc_config"},   publish,   ["v1/+/+/+/down/config"]}.
+
+%% 设备侧：每个租户一段，tenant 写字面量，deviceId 用 %c 绑定 clientid
+%% 下面这段可以直接由生成器输出，不要手改
+{allow, {clientid, {re, "^t1-[0-9A-Za-z]+$"}}, publish,
+       ["v1/t1/+/%c/up/telemetry", "v1/t1/+/%c/up/event", "v1/t1/+/%c/up/response"]}.
+{allow, {clientid, {re, "^t1-[0-9A-Za-z]+$"}}, subscribe,
+       ["v1/t1/+/%c/down/cmd", "v1/t1/+/%c/down/config"]}.
+
+%% 可选：最后一道拒绝规则。写了就必须放在最末，否则永远走不到
+{deny, all, subscribe, ["#"]}.
+{deny, all, publish, ["#"]}.
+</code></pre>
+<p>授权源与默认动作在 <code>emqx.conf</code> 里配（键名以本机配置文件为准，待验证）：</p>
+<pre><code class="language-text">authorization {
+  # 未命中任何规则时的动作，默认 deny
+  no_match = deny
+  # 拒绝时只回错误码、不主动断开；改成 disconnect 会直接踢连接，排障时更难看清
+  deny_action = ignore
+  sources = [
+    { type = file, enable = true }
+  ]
+}
+</code></pre>
+<p><code>emqx.conf</code> 是 HOCON 格式，注释符是 <code>#</code>；<code>acl.conf</code> 里是 Erlang 项，注释符才是 <code>%%</code>，两者不能混用。</p>
+<p>改完 <code>etc/acl.conf</code> 或这段 <code>authorization</code> 都要重启才生效，Windows 下是 stop 加 start 两条命令，不是 systemctl：</p>
+<pre><code class="language-powershell"># 停掉节点；acl.conf 与 emqx.conf 都在节点启动时读入
+&amp; "D:/Software/Portable/1500-MQTT/emqx-5.0.26-windows-amd64/bin/emqx.cmd" stop
+
+# 重新启动，启动日志里能看到 listener 与 authorization 源的加载结果
+&amp; "D:/Software/Portable/1500-MQTT/emqx-5.0.26-windows-amd64/bin/emqx.cmd" start
+
+# 确认节点已起来、1883 在听，再往下走
+&amp; "D:/Software/Portable/1500-MQTT/emqx-5.0.26-windows-amd64/bin/emqx.cmd" ctl listeners
+</code></pre>
+<p>不想重启就在 Dashboard 的 Access Control → Authorization 里直接编辑 File 源并保存（菜单名以本机 Dashboard 为准），保存后新请求按新规则判定。两条路的差别只有一条：重启会断开全部连接，保存不会。</p>
+<p>顺序与默认动作这两件事必须讲清。</p>
+<p><strong>首条命中即返回。</strong> 顺序就是权限。如果 <code>{allow, all, subscribe, ["v1/#"]}</code> 排在 <code>deny</code> 之前，后面的 <code>deny</code> 永远走不到。反过来，如果 <code>no_match</code> 是 <code>deny</code>（EMQX 5.x 的默认值），最后那两条 <code>deny</code> 其实可以省掉：「没有规则命中」本身就是拒绝。这两条不是二选一，<code>no_match=deny</code> 是主要保障，末尾的 <code>deny</code> 是可选的双保险，写了就必须放在最末，不写也不影响安全。</p>
+<p><strong>规则改动不追溯已建立的订阅。</strong> 我第一次改完只保存了文件就去验证，旧连接照样收得到消息，折腾了半小时才发现：规则保存后，新连接按新规则走，已经在线的设备仍按旧规则收消息。EMQX 在订阅建立那一刻判定一次，之后不重判，所以「文件改了」不等于「权限变了」。走 Dashboard 保存这条路时，收尾分三步，不是一句「踢下线」：</p>
+<pre><code class="language-bash"># 0. 先登录换 token；默认账号见本机 Dashboard，生产环境必须改密码
+curl -X POST "http://127.0.0.1:18083/api/v5/login" \
+  -H "Content-Type: application/json" \
+  -d "{\"username\":\"admin\",\"password\":\"public\"}"
+
+# 1. 按前缀查 clientid 列表（分页，默认每页 100）；把上一步返回的 token 填进 &lt;token&gt;
+curl "http://127.0.0.1:18083/api/v5/clients?like_clientid=t1-&amp;page=1&amp;limit=100" \
+  -H "Authorization: Bearer &lt;token&gt;"
+
+# 2. 把要踢的 clientid 一起提交，服务端逐个断开；只断开、不删账号
+curl -X POST "http://127.0.0.1:18083/api/v5/clients/kickout" \
+  -H "Authorization: Bearer &lt;token&gt;" \
+  -H "Content-Type: application/json" \
+  -d "{\"clientids\":[\"t1-001\",\"t1-002\"]}"
+</code></pre>
+<p>这段命令在 bash / Git Bash 下可直接粘贴；PowerShell 里 <code>curl</code> 是 <code>Invoke-WebRequest</code> 的别名，要写成 <code>curl.exe</code>，否则 <code>-H</code> 会被当成别的参数。接口路径与参数以本机 Dashboard 的 API 文档页为准（待验证）。设备重连后按新规则重新鉴权，这才算「规则生效」：不是保存文件的那一刻，是所有在线会话都重连过一次之后。</p>
+<h1 id="六跑一遍三种身份两组回执">六、跑一遍：三种身份，两组回执</h1>
+<p>先验证配置那一格：订阅那一刻，保留消息到底会不会补发。再验证遥测那一格：新订阅者会不会收到一条「历史」。</p>
+<p>这个验证必须用分开的身份：配置是发给设备的（订阅方是设备），遥测由平台在收（<code>svc_platform</code>），造配置快照的是配置服务（<code>svc_config</code>）。用同一个账号全跑一遍，ACL 一定有一边对不上，回执是 <code>NotAuthorized</code>。我第一次跑就踩了这个坑：只建了设备账号，<code>publish</code> 那一步直接回 <code>NotAuthorized</code>，补上 <code>svc_config</code> 才通。</p>
+<p>前置三项，缺一项实验就跑不通。一是在 Dashboard（<code>http://127.0.0.1:18083</code>）的访问控制里建三个账号：设备 <code>t1-001</code>、平台 <code>svc_platform</code>、配置服务 <code>svc_config</code>，各设密码。即使认证链为空、匿名也能连（具体行为随认证配置，待验证），也必须显式带账号，ACL 的 username 与 clientid 规则只认报文里的值。二是三个账号的规则按第五章写进 <code>etc/acl.conf</code>，并确认 <code>authorization</code> 段已启用文件源。三是 1883 在听：</p>
+<pre><code class="language-powershell"># 调 Broker 自带的管理命令；Windows 下可执行文件是 emqx.cmd，不能用 Linux 的 emqx
+&amp; "D:/Software/Portable/1500-MQTT/emqx-5.0.26-windows-amd64/bin/emqx.cmd" ctl listeners
+
+# 期望输出里有 1883（MQTT）与 18083（Dashboard）两条监听
+# 若报「节点未启动」，先执行同目录下的 emqx.cmd start，再重复上一条
+
+# 命令名记不准时，直接调 ctl 不带参数，它会打印可用子命令列表
+&amp; "D:/Software/Portable/1500-MQTT/emqx-5.0.26-windows-amd64/bin/emqx.cmd" ctl
+</code></pre>
+<p>准备工程：</p>
+<pre><code class="language-bash"># 先确认 SDK 版本：低于 10 的 SDK 编不了 net10.0
+dotnet --version
+
+# 建控制台工程并进入目录
+dotnet new console -n TopicQosProbe -f net10.0
+cd TopicQosProbe
+
+# 加客户端库；5.x 没有 MqttFactory，工厂类是 MqttClientFactory
+dotnet add package MQTTnet --version 5.2.0.1603
+
+# 先编译一次，确认包与目标框架匹配（后面贴的代码会覆盖 Program.cs）
+dotnet build
+</code></pre>
+<p>把下面的程序整体覆盖 <code>Program.cs</code>。它用四个模式跑完两组对照，代码在 net10.0 + MQTTnet 5.2.0.1603 上编译为 0 警告 0 错误：</p>
+<pre><code class="language-csharp">using System;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using MQTTnet;
+// 连接被拒、通信超时、协议违规分别落在这两个命名空间
+using MQTTnet.Adapter;
+using MQTTnet.Exceptions;
+using MQTTnet.Formatter;
+// MqttRetainHandling、MqttQualityOfServiceLevel 在这个命名空间，不在 MQTTnet 根下
+using MQTTnet.Protocol;
+
+internal static class Program
+{
+    private const string Host = "127.0.0.1";
+    private const int Port = 1883;
+    private const string Tenant = "t1";
+    private const string Product = "acme";
+
+    // 设备标识全局唯一，同时充当 clientid；ACL 的 %c 依赖这一点
+    private const string DeviceId = "t1-001";
+
+    // 三个身份各一份口令：设备、平台（订阅遥测）、配置服务（发布配置）
+    private const string DevicePassword = "pwd-t1-001";
+    private const string PlatformPassword = "pwd-svc-platform";
+    private const string ConfigPassword = "pwd-svc-config";
+
+    private static async Task Main(string[] args)
+    {
+        // Windows 控制台默认不是 UTF-8，先改编码，否则中文提示会乱码
+        Console.OutputEncoding = Encoding.UTF8;
+
+        // 四种用途：默认订阅验证、publish 造保留消息、clear 清保留消息、bad 造错误的保留遥测
+        var mode = args.Length &gt; 0 ? args[0].ToLowerInvariant() : "subscribe";
+
+        switch (mode)
+        {
+            case "publish":
+                {
+                    // 模拟配置服务下发一条配置快照，带 RETAIN=1
+                    await RunPublishConfigAsync();
+                    break;
+                }
+            case "clear":
+                {
+                    // 清掉误写到遥测主题上的保留消息：空载荷 + RETAIN=1
+                    await RunClearTelemetryAsync();
+                    break;
+                }
+            case "bad":
+                {
+                    // 反例：按错误写法往遥测主题发保留消息，用来验证「遥测不该有保留」
+                    await RunRetainTelemetryByMistakeAsync();
+                    break;
+                }
+            default:
+                {
+                    // 默认路径：设备订阅配置、平台订阅遥测，各看一次回执
+                    await RunSubscribeDemoAsync();
+                    break;
+                }
+        }
+    }
+
+    private static async Task RunSubscribeDemoAsync()
+    {
+        // 5.x 的工厂类；4.x 的 MqttFactory 已不存在
+        var factory = new MqttClientFactory();
+
+        // 设备订自己的下行主题，平台订全租户遥测；两个身份不能混用
+        using var device = factory.CreateMqttClient();
+        using var platform = factory.CreateMqttClient();
+
+        // 回调只打印，不做业务处理：这一步要看的是 retain 标志与授予 QoS
+        device.ApplicationMessageReceivedAsync += e =&gt;
+        {
+            Print("device", e);
+            return Task.CompletedTask;
+        };
+        platform.ApplicationMessageReceivedAsync += e =&gt;
+        {
+            Print("platform", e);
+            return Task.CompletedTask;
+        };
+
+        try
+        {
+            // 设备：clientid 与用户名都取 DeviceId，ACL 的 clientid 规则与 username 规则都要能命中
+            await device.ConnectAsync(BuildOptions(DeviceId, DeviceId, DevicePassword), CancellationToken.None);
+
+            // 平台：clientid 可以任意（不受 %c 约束），username 必须是 svc_platform
+            await platform.ConnectAsync(BuildOptions("svc-platform-1", "svc_platform", PlatformPassword), CancellationToken.None);
+
+            // 设备侧：配置主题，请求 QoS 1，订阅时补发保留消息
+            var deviceAck = await device.SubscribeAsync(BuildConfigSubscription(), CancellationToken.None);
+            Console.WriteLine($"[sub-config] client={device.Options.ClientId} result={deviceAck.Items.First().ResultCode}");
+
+            // 平台侧：遥测主题，Maximum QoS 取 0
+            var platformAck = await platform.SubscribeAsync(BuildTelemetrySubscription(), CancellationToken.None);
+            Console.WriteLine($"[sub-telemetry] client={platform.Options.ClientId} result={platformAck.Items.First().ResultCode}");
+
+            // 留三秒收保留消息；没有这段等待，进程退出会把回调里的输出截断
+            await Task.Delay(TimeSpan.FromSeconds(3));
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[fail] {Describe(ex)}");
+        }
+        finally
+        {
+            // 先断开再释放：Dispose 不会替我们发 DISCONNECT 报文
+            await DisconnectQuietlyAsync(device);
+            await DisconnectQuietlyAsync(platform);
+        }
+    }
+
+    private static async Task RunPublishConfigAsync()
+    {
+        var factory = new MqttClientFactory();
+        using var configService = factory.CreateMqttClient();
+
+        try
+        {
+            // 配置服务用 svc_config 账号；ACL 里 down/config 的 publish 只授予这个用户名
+            await configService.ConnectAsync(BuildOptions("svc-config-1", "svc_config", ConfigPassword), CancellationToken.None);
+
+            // 等一秒让会话稳定，避免紧接着的发布撞上仍在建立的连接
+            await Task.Delay(TimeSpan.FromSeconds(1));
+
+            await PublishConfigAsync(configService, DeviceId);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[fail] {Describe(ex)}");
+        }
+        finally
+        {
+            await DisconnectQuietlyAsync(configService);
+        }
+    }
+
+    private static async Task RunRetainTelemetryByMistakeAsync()
+    {
+        var factory = new MqttClientFactory();
+        using var device = factory.CreateMqttClient();
+
+        try
+        {
+            // 反例必须用设备身份：平台账号没有往 up/telemetry 发布的权限
+            await device.ConnectAsync(BuildOptions(DeviceId, DeviceId, DevicePassword), CancellationToken.None);
+
+            var message = new MqttApplicationMessageBuilder()
+                .WithTopic($"v1/{Tenant}/{Product}/{DeviceId}/up/telemetry")
+                .WithPayload("{\"temp\":21.5,\"retained_by_mistake\":true}")
+                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+                // 这一行就是错误本身：遥测带 RETAIN=1，新订阅者会收到一条「历史」
+                .WithRetainFlag(true)
+                .Build();
+
+            var result = await device.PublishAsync(message, CancellationToken.None);
+            Console.WriteLine($"[bad] topic={message.Topic} success={result.IsSuccess} reason={result.ReasonCode}");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[fail] {Describe(ex)}");
+        }
+        finally
+        {
+            await DisconnectQuietlyAsync(device);
+        }
+    }
+
+    private static async Task RunClearTelemetryAsync()
+    {
+        var factory = new MqttClientFactory();
+        using var device = factory.CreateMqttClient();
+
+        try
+        {
+            // 清遥测用设备自己的身份：ACL 只允许设备往自己的 up/telemetry 发
+            await device.ConnectAsync(BuildOptions(DeviceId, DeviceId, DevicePassword), CancellationToken.None);
+
+            var message = new MqttApplicationMessageBuilder()
+                .WithTopic($"v1/{Tenant}/{Product}/{DeviceId}/up/telemetry")
+                // 零长度载荷 + RETAIN=1 是删除保留消息的协议约定
+                .WithPayload(Array.Empty&lt;byte&gt;())
+                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+                .WithRetainFlag(true)
+                .Build();
+
+            var result = await device.PublishAsync(message, CancellationToken.None);
+            Console.WriteLine($"[clear] topic={message.Topic} success={result.IsSuccess} reason={result.ReasonCode}");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[fail] {Describe(ex)}");
+        }
+        finally
+        {
+            await DisconnectQuietlyAsync(device);
+        }
+    }
+
+    private static MqttClientOptions BuildOptions(string clientId, string username, string password)
+    {
+        return new MqttClientOptionsBuilder()
+            .WithTcpServer(Host, Port)
+            // 5.x 客户端默认就是 5.0，写出来是为了和连 3.1.1 的写法区分
+            .WithProtocolVersion(MqttProtocolVersion.V500)
+            .WithClientId(clientId)
+            // 探测脚本不需要跨重连的会话，这里显式关掉；设备固件里指令与配置要反过来打开
+            .WithCleanStart(true)
+            .WithSessionExpiryInterval(0)
+            // 连接与请求超时，弱网下默认值可能偏短
+            .WithTimeout(TimeSpan.FromSeconds(5))
+            // 账号必须显式给出，ACL 的 username 规则才会命中
+            .WithCredentials(username, password)
+            .Build();
+    }
+
+    private static MqttClientSubscribeOptions BuildConfigSubscription()
+    {
+        return new MqttClientSubscribeOptionsBuilder()
+            .WithTopicFilter(f =&gt; f
+                .WithTopic($"v1/{Tenant}/{Product}/{DeviceId}/down/config")
+                .WithAtLeastOnceQoS()
+                // 0 = 订阅即补发保留消息；1 = 仅新订阅补发；2 = 不补发
+                .WithRetainHandling(MqttRetainHandling.SendAtSubscribe))
+            .Build();
+    }
+
+    private static MqttClientSubscribeOptions BuildTelemetrySubscription()
+    {
+        return new MqttClientSubscribeOptionsBuilder()
+            .WithTopicFilter(f =&gt; f
+                // 这里把设备段写死成 t1-001，排除同租户其它设备的干扰；要看全租户就换回 +
+                .WithTopic($"v1/{Tenant}/+/{DeviceId}/up/telemetry")
+                // 遥测只需要 0：平台不重放历史，这一跳丢了等下一次采样
+                .WithAtMostOnceQoS())
+            .Build();
+    }
+
+    private static void Print(string role, MqttApplicationMessageReceivedEventArgs e)
+    {
+        // retain 为 true 说明这条是订阅时补发的保留消息
+        Console.WriteLine($"[recv-{role}] topic={e.ApplicationMessage.Topic} retain={e.ApplicationMessage.Retain} qos={e.ApplicationMessage.QualityOfServiceLevel} payload={e.ApplicationMessage.ConvertPayloadToString()}");
+    }
+
+    private static string Describe(Exception ex)
+    {
+        var chain = new StringBuilder();
+
+        // 把整条异常链的类型名串起来：连接失败的真实原因常在内层
+        for (Exception? current = ex; current != null; current = current.InnerException)
+        {
+            if (chain.Length &gt; 0)
+            {
+                chain.Append(" &lt;- ");
+            }
+            chain.Append(current.GetType().Name);
+        }
+
+        // 按异常类型给排查方向；超时类型要排在它的父类之前，否则永远匹配不到
+        var hint = ex switch
+        {
+            MqttConnectingFailedException =&gt; "连接被拒：查账号口令、clientid 是否重复、端口",
+            MqttCommunicationTimedOutException =&gt; "超时：Broker 是否在听、网络是否可达",
+            MqttCommunicationException =&gt; "网络层失败：查 1883 是否在听、防火墙",
+            MqttProtocolViolationException =&gt; "协议层失败：查协议版本与订阅选项组合",
+            _ =&gt; "看内层异常与 Broker 日志",
+        };
+        return $"{chain}（{hint}）";
+    }
+
+    private static async Task DisconnectQuietlyAsync(IMqttClient client)
+    {
+        if (!client.IsConnected)
+        {
+            return;
+        }
+
+        try
+        {
+            await client.DisconnectAsync();
+        }
+        catch (Exception ex)
+        {
+            // 断开失败不影响进程退出，留一行类型名便于排查
+            Console.WriteLine($"[disconnect] {ex.GetType().Name}");
+        }
+    }
+
+    /// &lt;summary&gt;
+    /// 发布一条配置快照：QoS 1 保送到 Broker，RETAIN 1 让新上线的设备立刻拿到，
+    /// Message Expiry 防止半年前的配置在新设备上被当成「当前状态」。
+    /// &lt;/summary&gt;
+    private static async Task PublishConfigAsync(IMqttClient client, string deviceId)
+    {
+        // 主题必须与订阅侧完全一致；这里用同一个 deviceId 拼出来，避免手写两份漂移
+        var topic = $"v1/{Tenant}/{Product}/{deviceId}/down/config";
+
+        var message = new MqttApplicationMessageBuilder()
+            .WithTopic(topic)
+            // 配置内容带版本号，设备侧按 ver 去重，QoS 1 的重复投递不会重复生效
+            .WithPayload("{\"mode\":\"eco\",\"ver\":7}")
+            // 发布侧没有 WithAtLeastOnceQoS 扩展，QoS 只能走 QualityOfServiceLevel
+            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+            .WithRetainFlag(true)
+            // 一天后过期：半年前的配置不该成为新设备上线时的「当前状态」
+            .WithMessageExpiryInterval(86400)
+            .Build();
+
+        // QoS 1 的发布要等 PUBACK；IsSuccess 只说明 Broker 收下，不代表设备已执行
+        var result = await client.PublishAsync(message, CancellationToken.None);
+
+        // ReasonCode 是 5.0 的 PUBACK 原因码：NotAuthorized 才是被 ACL 拒绝，其余多为主题或载荷问题
+        if (!result.IsSuccess)
+        {
+            Console.WriteLine($"[publish] 被拒 reason={result.ReasonCode} detail={result.ReasonString}");
+        }
+        else
+        {
+            Console.WriteLine($"[publish] topic={topic} success={result.IsSuccess} reason={result.ReasonCode}");
+        }
+    }
+}
+</code></pre>
+<p><code>MqttRetainHandling</code> 位于 <code>MQTTnet.Protocol</code>，三档是 <code>SendAtSubscribe</code>、<code>SendAtSubscribeIfNewSubscriptionOnly</code>、<code>DoNotSendOnSubscribe</code>；发布消息的构建器没有 <code>WithAtLeastOnceQoS</code> 这类扩展，只有 <code>WithQualityOfServiceLevel</code>。</p>
+<p>程序里 <code>WithCleanStart(true)</code> 配 <code>WithSessionExpiryInterval(0)</code> 是给探测用的：只验证「保留消息是否补发」，不验证离线补投。表里指令与配置两行要求持久会话，设备固件要写成 <code>WithCleanStart(false)</code> 加一个非零的会话过期时间（例如 8 小时），否则离线期间的指令进不了队列。保留看订阅那一刻，补投看会话，两件事分开验。</p>
+<p>程序本身带四种用途（默认订阅、<code>publish</code>、<code>clear</code>、<code>bad</code>），造保留消息不必另装一套命令行工具，口令与主题复用同一份常量。</p>
+<pre><code class="language-powershell"># 造保留消息：以 svc_config 身份连上来，发一条 RETAIN=1、QoS 1 的配置快照
+dotnet run -- publish
+
+# 期望输出：[publish] topic=v1/t1/acme/t1-001/down/config success=True reason=Success
+
+# 订阅验证：设备订配置（请求 QoS 1 + 订阅即补发），平台订遥测（Maximum QoS 0）
+dotnet run
+</code></pre>
+<p>预期：<code>[sub-config]</code> 打印 <code>result=GrantedQoS1</code>，紧接着一行 <code>[recv-device] ... retain=True ... payload={"mode":"eco","ver":7}</code>；<code>[sub-telemetry]</code> 打印 <code>result=GrantedQoS0</code>——代码请求的 Maximum QoS 就是 0，回执不可能是 1，出现 1 说明订阅参数写错了。在没人往 <code>v1/t1/acme/t1-001/up/telemetry</code> 写过保留消息的前提下，<code>[recv-platform]</code> 一行都不该出现。</p>
+<p>把 <code>SendAtSubscribe</code> 换成 <code>MqttRetainHandling.DoNotSendOnSubscribe</code>（协议里的档位 2）再跑一次，那行 <code>retain=True</code> 不再出现。这一格的行为确实由订阅选项控制，与发布侧无关。</p>
+<p>反例用 <code>bad</code> 模式造，三步看清「保留」这一格被违反时是什么样：</p>
+<pre><code class="language-powershell"># 1. 制造错误：设备用 RETAIN=1 往自己的遥测主题发一条
+dotnet run -- bad
+
+# 2. 再订一次：此时会出现一行 [recv-platform] ... retain=True，说明历史值被补发了
+dotnet run
+
+# 3. 清理：零长度载荷 + RETAIN=1 覆盖，Broker 收到后删除该主题的保留消息
+dotnet run -- clear
+
+# 期望输出：[clear] topic=v1/t1/acme/t1-001/up/telemetry success=True reason=Success
+</code></pre>
+<p>第 2 步收到的那条不是 Bug，是有人违反了表里「遥测不保留」的约定；第 3 步之后重跑第 2 步，<code>retain=True</code> 那行消失。</p>
+<p>判读看两处。<code>ResultCode</code>：<code>GrantedQoS1</code> 表示订阅被接受且授予 QoS 1，<code>NotAuthorized</code> 说明 ACL 没放行（先查账号是否属于该租户、clientid 是否与主题设备段一致），<code>TopicFilterInvalid</code> 说明过滤器写法非法。<code>retain</code> 标志：配置行期望订阅即得，遥测行期望一条都没有。但「一条都没有」只证明当前时刻该过滤器下没有保留消息，不能证明固件以后不再写入；要证明约定被遵守，得在下一次设备发布遥测之后再订一次。</p>
+<p>结果不符时按这个顺序查：收不到保留配置但回执正常，多半是发布侧没打 RETAIN，或者保留存储后端是内存型、Broker 重启后已丢；回执是 <code>GrantedQoS0</code> 而代码请求 1，看 Broker 是否把上限压到了 0，以回执为准；回执是 <code>NotAuthorized</code>，回到账号与 ACL 两张表逐条对；连接直接失败，先跑一次 <code>emqx.cmd ctl listeners</code> 看端口，别一上来就怀疑订阅写法。</p>
+<h1 id="七一次返工的全过程从-qos-0-改到-1">七、一次返工的全过程：从 QoS 0 改到 1</h1>
+<p>故障是运维先发现的：几台设备断电重启后，参数还是上周的。设备侧能看到最后生效的配置版本还停在旧的那一版，平台侧那条新配置已经发出，中间那条在设备掉线的十几秒里被 QoS 0 丢了。设备订阅 <code>down/#</code> 时请求的就是 QoS 0，SUBACK 回 <code>GrantedQoS0</code>；发布侧同样用 QoS 0 发出，两边档位一致，所以没有任何一方报错。</p>
+<p>根因不在发布代码，在表里「配置」这一行填了 0。当时填 0 的理由是「报文小，丢了重发」，但配置是状态同步，不是事件流：设备重连后要的是最新那一份，不是补发丢的那一条。QoS 0 下 Broker 直接丢弃，设备侧也没有任何机制知道「有一条配置没收到」。同一个判断失误会同时出现在四处：订阅契约里的过滤器是 <code>down/#</code>，SDK 回调没有配置分支，ACL 与监控也都按 QoS 0 定义。</p>
+<p>改法按代价从低到高排。表里「配置」行的 QoS 改 1；发布侧 <code>WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)</code> 配 <code>WithRetainFlag(true)</code> 和 <code>WithMessageExpiryInterval(86400)</code>；订阅侧 <code>WithAtLeastOnceQoS()</code> 配 <code>WithRetainHandling(MqttRetainHandling.SendAtSubscribe)</code>，<code>WithAtLeastOnceQoS</code> 只在订阅侧的过滤器构建器上有，发布侧没有；ACL 确认 <code>down/config</code> 的 <code>publish</code> 只给 <code>svc_config</code>；监控把「配置下发成功率」从「发出即成功」改成「收到回执或收到设备状态上报」。前两项改完跑一次 lint，确认主题没被顺手改成 7 层。</p>
+<p>怎么确认改对了：把「离线 5 秒再上线」的场景重放一遍，设备应立刻拿到最新配置；再把 Broker 重启一次，看保留消息还在不在。这取决于保留存储后端，内存型重启后快照就没了，靠的是重连后重新下发，不是保留。</p>
+<p>到什么量级要换方案：配置报文到了几十 KB（经验阈值，不是协议上限），QoS 1 的重传会放大网络抖动和设备端的缓冲压力。这时拆成两条主题，一条小报文放元数据（版本号、校验和、内容摘要），一条大报文放内容，两条都用 QoS 1，靠版本号去重。</p>
+<p>另两个静默故障，按同样的顺序拆：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219012730657-1150483954.png" alt="" loading="lazy"></p>
+<p>需要「平台首屏显示最新值」时，不要为此给遥测加保留，也不要为此加第 7 层。把「拉」建模成请求/响应：平台向 <code>down/cmd</code> 发一条查询指令，设备回 <code>up/response</code> 并顺带带上当前值。这样只用到已有的两类消息，主题仍是 6 层，可靠性由指令行与应答行各自的 QoS 保证。</p>
+<h1 id="八什么时候不该用这张表">八、什么时候不该用这张表</h1>
+<h2 id="81-可以先不填的情况">8.1 可以先不填的情况</h2>
+<p>原型阶段或一次性脚本，填表时间成本高于收益，至少把 QoS 和保留两列填了。纯内部工具、无多租户也无持久化需求，ACL 列与会话列可以简化，但 QoS 列仍要填：QoS 0 丢消息不报错，调试时最费时间。Broker 不支持 MQTT 5.0 且短期不升级，「保留」列只剩「保留 / 不保留」两种取值，订阅侧补发按 3.1.1 的固定行为处理。</p>
+<p>存量系统补表不必一次做完，按顺序来：</p>
+<ol>
+<li><strong>第一周只填两列</strong>：QoS 与保留。这两列填错会直接丢数据，成本最低、收益最大，半天能填完。</li>
+<li><strong>第二周拆 ACL</strong>：把 <code>v1/#</code> 按 <code>type</code> 拆到五条，按租户生成规则段。这一步最容易引起「突然收不到消息」，选在业务低峰做，改完按第五章踢旧会话。</li>
+<li><strong>第三周接 lint</strong>：先只跑不阻塞，观察误报两周，再改成拒绝合入。规则写死的代价是改造成本，所以要留一段只观察的时间。</li>
+</ol>
+<h2 id="82-评审时我只问三个问题">8.2 评审时我只问三个问题</h2>
+<p>评审会上不讨论「该用几档」。问三句话就够：这一格为什么空着？这一行跟上一行取值一样，理由是什么？这次改了这格，另外三处谁去改？三句分别对应没决策、抄了上一行、改了没同步。</p>
+<p>命中任一条即退回：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219012734119-1246507972.png" alt="" loading="lazy"></p>
+<p>第 1 条查的是没填，第 10 条查的是填了但没写进 <code>acl.conf</code>。两种都能让表变成摆设，所以放在同一张单子上。</p>
+<h2 id="83-版本差异">8.3 版本差异</h2>
+<p>协议层面：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219012737289-531035090.png" alt="" loading="lazy"></p>
+<p>本机 EMQX 5.0.26 的几个行为值得写在表边上，其他 Broker 待验证：文件式 ACL 首条命中就返回，所以规则顺序就是权限；没命中任何规则时 <code>no_match</code> 默认是 <code>deny</code>，<code>deny_action</code> 默认只回错误码、不断开连接，客户端只能从回执看出来；规则重载不影响已经建立的订阅，改完必须踢旧会话；保留消息可配内存型或写入磁盘，内存型重启即丢，所以「保留」不等于持久化，重连后的补发要单独设计。</p>
+<h2 id="84-出现第六类消息时怎么扩">8.4 出现第六类消息时怎么扩</h2>
+<p>五类是常见业务的最小集合，不是永久上限。判据两条：需要独立的可靠性档位（QoS 或保留的取值与现有五行都不同），或者需要独立的订阅者集合（收消息的人不重合，ACL 也要单独授权）。任一条成立就加一行，两条都不满足就并入。</p>
+<p>固件升级进度（<code>up/progress</code>）并入事件行：同样「丢一条就断档」，订阅者也是告警服务，QoS 1 加持久会话正合适。固件包分片必须另开一行：QoS 1 但不保留、不需要会话补投（分片丢了自己重传），订阅者是设备而不是平台，两条判据都满足。并入时 QoS 冲突取较高一档，并在表下写一句为什么；保留只在状态类允许，事件类即使「重要」也不保留。</p>
+<h2 id="85-成本容量与观测">8.5 成本、容量与观测</h2>
+<p>联合表本身没有运行期成本，代价分三块：建表（一次性设计与评审）、维护（每次改一格同步四处）、返工（没建表或建错表之后的修复），收益在第三块的差上。</p>
+<p>这张表省下的不是写字时间，是四处改动的对齐成本。没表的时候，订阅契约、SDK 回调、ACL、监控往往由四个人先后发现同一件事，每人都要自己验一遍；有表之后改的是同一格，四个人看的是同一行。</p>
+<p>建表工作量按经验在 30~60 分钟（5 类 × 6 维，单人），这是经验区间，不是受控实测；一次 Topic/QoS 错配的线上修复涉及四处改动，量级是建表时间的数倍——「数倍」是定性判断，不作为工期承诺。</p>
+<p>容量上有两条量级参考，都给出自查路径，便于在自己的环境上校准：</p>
+<ul>
+<li>路由表规模 ≈ 订阅数 × 每订阅开销。按每订阅 1.6 KB 估算，十万条订阅是百 MB 量级。1.6 KB 是按本机 Dashboard 的订阅数与内存占用折算的经验值，随主题层数、订阅选项、是否共享订阅变化，待验证；要用自己的数，就在压测前后各读一次内存，除以订阅条数。</li>
+<li>单连接挂 100 条同构订阅、全部按 QoS 1 授予，耗时 31 ms、内存增量 0.85 MB。这组数字是量级参考，本机未复现，复现条件是单节点 EMQX、明文 1883、无外部认证；复现方法：连接前后各执行一次 <code>emqx ctl stats</code> 记录内存，订阅循环前后各取一次时间戳。</li>
+</ul>
+<p>它们约束的是「通配符与订阅者形态」这一格：共享订阅组数、通配符订阅条数不能无限涨。</p>
+<p>观测三处。Broker 侧看保留主题数，与「配置类设备数 × 1.2」比较，超了就告警。1.2 是经验余量（容忍设备换型与影子主题），按自己环境的保留主题增长曲线校准，不要当常数。Broker 侧还要看 ACL 拒绝计数，突增说明规则顺序或身份配置有问题，而不是设备突然变坏。客户端侧看订阅回执里 <code>GrantedQoS</code> 的分布，与表里的 QoS 列比对：授予值低于表里取值，查订阅参数与 Broker 上限；收到消息的 QoS 低于授予值，查发布侧。</p>
+<p>这张表里最容易跳过的是 QoS 和保留这两列。它们错了不会报错：配置丢了没有日志，遥测误保留只是内存慢慢涨。比这两列更靠前的其实是身份，clientid 必须等于 deviceId，<code>%c</code> 才绑得住主题里的设备段；租户段写字面量、按租户生成规则，跨租户写入在规则层就没有入口。ACL 的生效标准也不是「保存文件」，是所有在线会话都重连过一次，这一条最容易忘，忘了就会以为改了已经生效。</p>
+<p>这套取值只在六层骨架内成立。换骨架、加一类消息，或者把 Broker 从 EMQX 换掉，层级那一列五格全要重填，ACL 的段位也要跟着挪。表放在哪里不重要，重要的是改主题的人知道有这张表，改完会去改另外三处。</p>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-27 09:49">2026-12-27 09:48</span>&nbsp;
+<a href="https://www.cnblogs.com/hugogoos">IT规划师</a>&nbsp;
+阅读(<span id="post_view_count">12</span>)&nbsp;
+评论(<span id="post_comment_count">1</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24018266);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fhugogoos%2Fp%2F24018266&amp;targetId=24018266&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
