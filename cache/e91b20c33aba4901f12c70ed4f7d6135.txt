@@ -1,0 +1,437 @@
+
+	<h1 class="postTitle"><a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/yinjia/p/24046604" title="发布于 2026-12-27 12:07">
+    
+
+    <span role="heading" aria-level="2">【高阶语法篇15-并发与异步编程】必知必会：Python GIL 全局解释器锁与多线程、多进程选型</span>
+    
+
+</a>
+</h1>
+	<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>面试里有一个高频题：「Python 的多线程是不是鸡肋？」</p>
+<p>回答通常停在「因为 GIL，多线程只能用一个核」——背下来容易，但面试官追问一句就露馅：</p>
+<ul>
+<li>那为什么多线程爬虫、多线程调接口确实变快了？</li>
+<li>既然只有一个线程在跑，为什么共享余额不加锁还是会被扣成负数？</li>
+<li><code>x += 1</code> 到底安不安全？</li>
+<li>为什么有的库（比如 <code>hashlib</code>）在多线程里不卡，<code>json.dumps</code> 却会卡住别人？</li>
+</ul>
+<p>这一篇不做概念复述，直接用可运行的数字把这几个问题说清楚，最后给一张选型表：什么任务用线程、什么任务用协程、什么任务必须上多进程。</p>
+<p>配套源码在 <code>03_async_await/</code>，两个文件都能直接跑：</p>
+<pre><code class="language-bash">cd 03_async_await
+python demo_05_gil_basic.py
+python demo_06_gil_pitfalls.py
+</code></pre>
+<blockquote>
+<p>环境：Python 3.11+（<code>ProcessPoolExecutor</code> 相关示例在 3.11+ 均可跑）。本文实测输出来自 Python 3.13.14（Windows 64 位，22 核 CPU），耗时数据随机器负载波动 ±0.05s 左右。</p>
+</blockquote>
+<hr>
+<h2 id="一gil-是什么一个进程只有一把锁">一、GIL 是什么：一个进程只有一把锁</h2>
+<p>GIL 的全称是 <strong>Global Interpreter Lock（全局解释器锁）</strong>。先说清楚它管什么：</p>
+<blockquote>
+<p>在 CPython 里，<strong>同一个进程内，同一时刻只有一个线程能执行 Python 字节码</strong>。线程想执行代码，必须先拿到 GIL；执行完一段或主动让出后，下一个线程才能拿到。<br>
+<img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261222154057022-1526712857.png" alt="image" loading="lazy"><br>
+把它想成一间只有一把钥匙的机房：三个线程都在门口排队，只有拿着钥匙的那一个能进去执行 Python 代码，另外两个只能挂起等待。</p>
+</blockquote>
+<p>几个必须知道的事实：</p>
+<ul>
+<li><strong>GIL 是 CPython 的实现细节，不是 Python 语言标准</strong>。Jython、IronPython 没有 GIL；CPython 3.13 也有实验性的 free-threaded 构建（<code>--disable-gil</code>）。但日常说的「Python」几乎都是 CPython。</li>
+<li><strong>为什么要有 GIL</strong>：CPython 用引用计数管理内存，每个对象的引用计数都需要线程安全地增减；早期为了让单线程性能尽量高、也让大量 C 扩展不必考虑线程安全，就用一把全局锁把字节码执行串行化。换句话说，GIL 是「用多核并行能力换单线程简单和快」的历史选择。</li>
+<li><strong>它管的是字节码，不是你的业务</strong>。后面第五节会看到：GIL 只保证「一条字节码不被另一条字节码插队」，并不保证「检查余额 → 扣减余额」这两步整体不被打断。</li>
+</ul>
+<p>线程什么时候换人？两个时机：</p>
+<ol>
+<li><strong>时间片到期</strong>：默认每 <strong>5ms</strong>（<code>sys.getswitchinterval()</code> 返回 <code>0.005</code>），当前线程检查一下有没有别人在等，有就让出；</li>
+<li><strong>主动让出</strong>：执行 <code>time.sleep()</code>、等网络/文件 IO、等锁、<code>Thread.join()</code> 等阻塞操作时，线程在进入等待前就把 GIL 放了，别人可以立刻进来。</li>
+</ol>
+<p>所以图里的时间线是「线程 A 跑 5ms → 线程 B 跑 5ms → 线程 C 跑 5ms」，而不是三个线程同时跑。</p>
+<p><code>demo_05_gil_basic.py</code> 的第一个函数 <code>demo_cpu_threads_vs_processes()</code> 做了一件纯计算的事：把一个整数累加 600 万次，约 0.3s，没有任何 IO：</p>
+<pre><code class="language-python">def _cpu_task(n):
+    total = 0
+    for i in range(n):
+        total += i
+    return total
+</code></pre>
+<p>用三种方式跑 2 个这样的任务：</p>
+<pre><code># BAD 思路：以为多开线程就能用满多核
+serial = [_cpu_task(n), _cpu_task(n)]
+
+with ThreadPoolExecutor(max_workers=2) as ex:
+    thread_result = list(ex.map(_cpu_task, [n, n]))
+
+# GOOD：CPU 密集交给多进程，两个核同时算
+with ProcessPoolExecutor(max_workers=2) as ex:
+    list(ex.map(_cpu_task, [n, n]))  # 预热，排除创建子进程的一次性开销
+    process_result = list(ex.map(_cpu_task, [n, n]))
+</code></pre>
+<p>实际输出：</p>
+<pre><code>[1] CPU 密集 2 个任务：串行 / 2 线程 / 2 进程
+  串行            = 0.60s
+  2 线程          = 0.59s  &lt;- 和串行差不多，没变快
+  2 进程（预热后）= 0.30s  &lt;- 耗时约为串行的一半
+  结果一致: True
+</code></pre>
+<p><img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261222154248922-889646160.png" alt="image" loading="lazy"><br>
+看数字：串行 0.60s，2 线程 <strong>0.59s</strong>——一点没快；2 进程 <strong>0.30s</strong>，直接减半。原因就在图 1 的时间片轮转里：两个线程抢一把 GIL，A 算 5ms 让给 B、B 算 5ms 让给 A，<strong>同一时刻只有一个线程在算</strong>，总时间当然还是两个任务相加。而两个进程各有一把 GIL（每个进程一个解释器），两个核真正同时算。</p>
+<p>两个细节必须说明，不然容易误读数据：</p>
+<ul>
+<li><strong>为什么要「预热」进程池</strong>？看上面代码，进程池创建后先跑了一轮 <code>ex.map(...)</code> 不计时，然后才计时第二轮。如果没预热，第一次会把「启动子进程 + 子进程导入模块」的时间算进去：在 Windows 上新建一个 2 进程的 <code>ProcessPoolExecutor</code> 通常要 0.7s 到 2s。这一项成本我们在第六节细说。</li>
+<li><strong>为什么串行和 2 线程都被「预热」过</strong>？计时前先跑了一次 <code>_cpu_task(n)</code>，让字节码特化先完成，避免「第一次跑总是偏慢」干扰对比。如果不预热，串行那一次可能是 0.79s，看数据会误以为 2 线程快了 20%。</li>
+</ul>
+<p>结论：<strong>CPU 密集任务判断的是核数，不是线程数。</strong> 线程开 8 个、26 个，在 CPython 里也还是轮流用一个核。</p>
+<hr>
+<h2 id="三实测二io-密集任务线程把等待叠起来">三、实测二：IO 密集任务，线程把「等待」叠起来</h2>
+<p>同样是并发，把任务换成「等 0.2s」——<code>demo_io_threads()</code> 用 <code>time.sleep(0.2)</code> 模拟一次网络请求的等待：</p>
+<pre><code class="language-python">def _io_task(_):
+    time.sleep(0.2)
+    return "ok"
+
+# BAD：串行，等完一个再等下一个
+for i in range(4):
+    _io_task(i)
+
+# GOOD：sleep 时释放 GIL，4 个等待重叠在一起
+with ThreadPoolExecutor(max_workers=4) as ex:
+    list(ex.map(_io_task, range(4)))
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[2] IO 密集 4 个任务（各等 0.2s）：串行 vs 4 线程
+  串行            = 0.80s
+  4 线程          = 0.20s  &lt;- 约等于一个任务的等待时间
+</code></pre>
+<p>串行 0.80s，4 线程 0.20s——4 倍加速。为什么这次线程又行了？</p>
+<p>因为 <strong>sleep 期间线程并没有在算，它在等</strong>。等之前它把 GIL 释放了，另外 3 个线程可以拿 GIL 去发出自己的请求、然后也进入等待。4 个 0.2s 的等待在时间轴上完全重叠，总耗时只等于最慢的那一个。扩展到真实场景：网络请求、查数据库、读文件，线程 99% 的时间都在等 IO，GIL 是空着的，多开线程当然有用。</p>
+<p><code>demo_gil_released_while_sleeping()</code> 把「睡眠让出 GIL」单独拆出来看：线程 A 睡 0.3s，线程 B 同时跑一个 0.1s 的 CPU 任务：</p>
+<pre><code class="language-python"># BAD：串行，先睡 0.3s 再算 0.1s，总耗时相加
+time.sleep(0.3)
+_cpu_task(2_000_000)
+
+# GOOD：sleep 让出 GIL，B 的 CPU 任务在 A 睡着时完成
+a = threading.Thread(target=sleeper)   # 睡 0.3s
+b = threading.Thread(target=worker)    # 算 0.1s
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[3] 线程 A 睡 0.3s 期间，线程 B 的 0.1s CPU 任务照常跑完
+  BAD  串行  = 0.40s
+  GOOD 并行  = 0.30s，A 醒来 @0.30s，B 完成 @0.10s
+</code></pre>
+<p>B 在 0.10s 就完成了，A 到 0.30s 才醒——<strong>B 的计算是在 A 睡觉时执行的</strong>。这就是「IO 等待可以重叠、CPU 计算不能重叠」的直观版本。</p>
+<blockquote>
+<p>顺带一句：IO 密集场景除了线程，还可以用第 13、14 篇讲的 <code>asyncio</code> 协程。协程的并发粒度更小、没有线程切换开销；但如果用的是同步库（<code>requests</code>、<code>pymysql</code>、<code>boto3</code>），线程是改造成本最低的选择。第四节讲完 GIL 释放，再给完整选型。</p>
+</blockquote>
+<hr>
+<h2 id="四哪些操作会释放-gil哪些不会">四、哪些操作会释放 GIL，哪些不会</h2>
+<p>「IO 会释放 GIL」听起来很美好，但<strong>不是所有耗时操作都会释放</strong>——这一点决定了同样丢给线程池，有的任务不卡别人，有的直接把整个事件循环/线程池卡死。</p>
+<p><code>demo_06_gil_pitfalls.py</code> 用「心跳线程」来测：后台线程每 5ms 醒一次，记录两次醒来之间的最大间隔。如果某个操作期间其他线程完全没机会运行，心跳的最大间隔就会接近这个操作的耗时。</p>
+<pre><code class="language-python">def _run_with_heartbeat(fn):
+    """执行 fn 的同时跑一个 5ms 心跳线程，返回 fn 耗时与心跳最大间隔。"""
+    gaps = []
+    stop = {"flag": False}
+
+    def heartbeat():
+        last = time.perf_counter()
+        while not stop["flag"]:
+            time.sleep(0.005)
+            now = time.perf_counter()
+            gaps.append(now - last)
+            last = now
+
+    hb = threading.Thread(target=heartbeat)
+    hb.start()
+    time.sleep(0.02)
+    base = time.perf_counter()
+    fn()
+    cost = time.perf_counter() - base
+    stop["flag"] = True
+    hb.join()
+    return cost, max(gaps)
+</code></pre>
+<p>同一套心跳，测两个 0.3s 级别的操作：</p>
+<ul>
+<li><code>json.dumps</code> 一个 17MB 的大对象；</li>
+<li><code>hashlib.sha256</code> 算 50MB 数据的摘要。</li>
+</ul>
+<pre><code class="language-python"># BAD：json.dumps 是持 GIL 的 C 实现，跑 0.3s 期间心跳线程一步都走不了
+cost_bad, gap_bad = _run_with_heartbeat(lambda: json.dumps(payload))
+
+# GOOD：hashlib 处理大块数据时会释放 GIL，心跳线程照常运行
+cost_good, gap_good = _run_with_heartbeat(lambda: hashlib.sha256(blob).digest())
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[1] 不是所有耗时操作都释放 GIL：看另一个线程的心跳最大间隔
+  BAD  json.dumps 17MB 对象 -&gt; 耗时 0.27s，心跳最大间隔 0.28s（其他线程被卡住）
+  GOOD hashlib.sha256 50MB -&gt; 耗时 0.05s，心跳最大间隔 0.01s（其他线程没被卡）
+  是否释放 GIL 由 C 扩展自己决定：不确定的耗时调用就放进进程池，别放进线程池
+</code></pre>
+<p><code>json.dumps</code> 耗时 0.27s，心跳最大间隔 0.28s——<strong>这 0.27s 里心跳线程一次都没跑成</strong>，整个进程像被冻住；<code>sha256</code> 耗时 0.05s，心跳最大间隔只有 0.01s，其他线程照常运行。</p>
+<p><img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261222154326672-1974417553.png" alt="image" loading="lazy"><br>
+按经验可以分成两类：</p>
+<table>
+<thead>
+<tr>
+<th>会释放 GIL（等待型）</th>
+<th>不释放 / 中途不让出（计算型）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>time.sleep()</code></td>
+<td>纯 Python 循环、大量字节码计算（每 5ms 才会切一次，仍只用一个核）</td>
+</tr>
+<tr>
+<td>网络 IO：socket、<code>requests</code>、<code>httpx</code> 等响应</td>
+<td>大对象 <code>json.dumps</code>（C 实现全程持 GIL）</td>
+</tr>
+<tr>
+<td>文件读写、磁盘 IO</td>
+<td>正则灾难性回溯（一次很长的 C 调用）</td>
+</tr>
+<tr>
+<td>等锁：<code>Lock.acquire</code>、<code>Queue.get</code>、<code>Thread.join</code></td>
+<td>未主动释放 GIL 的第三方 C 扩展</td>
+</tr>
+<tr>
+<td><code>hashlib</code> 处理大块数据、<code>zlib</code>、<code>numpy</code> 大运算等</td>
+<td>大列表排序、大块内存拷贝等纯内存操作</td>
+</tr>
+</tbody>
+</table>
+<p>注意第二列第一行的严格说法：纯 Python 循环不是「永远卡住」，它每 5ms 会让出一次，只是<strong>让出来别的线程也只能轮流算</strong>，所以对 CPU 任务没有加速；而大对象 <code>json.dumps</code> 这种<strong>一次性的长 C 调用</strong>中途根本不让出，其他线程是被整段卡住，连响应都做不到。</p>
+<p>实战结论只有一句：<strong>不确定一个耗时调用会不会释放 GIL，就把它放进进程池，而不是线程池。</strong> 线程池只适合「确定会等的 IO」。<code>asyncio.to_thread</code> 也是同理：它只是换到线程里跑，绕不开 GIL，只适合小规模阻塞 IO。</p>
+<hr>
+<h2 id="五gil-不等于线程安全余额被扣成了--1">五、GIL 不等于线程安全：余额被扣成了 -1</h2>
+<p>这是最容易被面试官抓住的一题：「既然同一时刻只有一个线程在跑，那共享变量不加锁是不是也安全？」</p>
+<p><code>demo_gil_not_thread_safe()</code> 直接给答案。账户初始余额 100，两个线程各尝试扣 200 次；「检查余额」和「扣减」之间模拟一次查库/校验（<code>time.sleep(0.001)</code>，会让出 GIL）：</p>
+<pre><code class="language-python">BALANCE = 100
+
+def _withdraw_bad(times):
+    global BALANCE
+    for _ in range(times):
+        if BALANCE &gt; 0:            # 检查
+            time.sleep(0.001)      # 模拟查库/校验：这里会让出 GIL
+            BALANCE -= 1           # 扣减
+</code></pre>
+<pre><code class="language-python"># GOOD：检查 + 扣减整体加锁，中间不会被别的线程插入
+def _withdraw_good(times, lock):
+    global BALANCE
+    for _ in range(times):
+        with lock:
+            if BALANCE &gt; 0:
+                time.sleep(0.001)
+                BALANCE -= 1
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[4] GIL 不保证线程安全：余额 100，两个线程各尝试扣 200 次
+  BAD  不加锁 -&gt; 最终余额 = -1（正确应为 0，被扣成了负数）
+  GOOD 加 Lock -&gt; 最终余额 = 0
+</code></pre>
+<p>余额被扣成了 <strong>-1</strong>：两个线程都看到「余额大于 0」，各自让出 GIL 去查库，回来后各自执行 <code>-= 1</code>，于是一次余额被扣了两次。</p>
+<p>问题出在哪？<strong>GIL 只保证字节码不并发，不管「检查 + 修改」这种业务组合的原子性</strong>。只要检查和使用之间有任何可能让出 GIL 的点——查数据库、调接口、<code>sleep</code>、甚至等锁——别的线程就能插进来。</p>
+<p>那为什么很多人写「<code>x += 1</code> 多线程也没出过问题」？因为在 CPython 里，<code>x += 1</code> 可能恰好由几条连续的字节码完成，中间没有 GIL 切换检查点，看起来像原子的。但这是<strong>实现细节，不是语言保证</strong>：换个解释器版本、换成函数调用、换成 <code>if balance &gt; 0: balance -= 1</code>，就可能出问题。线上代码不能靠这个巧合。</p>
+<p>正确做法：</p>
+<ul>
+<li>共享可变状态用 <code>threading.Lock</code> 保护（<code>with lock:</code> 比手动 <code>acquire</code>/<code>release</code> 安全）；</li>
+<li>能用不可变数据或「每个线程各算各的、最后合并」就不要共享；</li>
+<li>跨进程没有共享内存，更不能用线程锁——那是第六节的内容。</li>
+</ul>
+<hr>
+<h2 id="六多进程也不是万能五个必须知道的约束">六、多进程也不是万能：五个必须知道的约束</h2>
+<p>既然 CPU 密集要上进程，那是不是「进程 = 全能解」？<code>demo_06_gil_pitfalls.py</code> 里剩下的四个坑，加上启动成本，就是多进程的代价。</p>
+<h3 id="61-子线程的异常不会让调用方失败">6.1 子线程的异常不会让调用方失败</h3>
+<pre><code class="language-python">def _crash():
+    raise ValueError("用例执行失败")
+
+# BAD：with 正常退出，主流程以为任务成功；异常只存在 Future 里
+with ThreadPoolExecutor(max_workers=1) as ex:
+    future = ex.submit(_crash)
+print(f"future.exception() = {future.exception()!r}")
+
+# GOOD：显式 result() 把异常抛回调用方
+with ThreadPoolExecutor(max_workers=1) as ex:
+    future = ex.submit(_crash)
+    try:
+        future.result()
+    except ValueError as e:
+        print(f"future.result() 抛出 ValueError: {e}")
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[2] 线程里的异常不会让主流程失败：不取 result() 就完全看不到
+  BAD  主流程无异常，future.exception() = ValueError('用例执行失败')
+  GOOD future.result() 抛出 ValueError: 用例执行失败
+</code></pre>
+<p><code>submit()</code> 返回的 <code>Future</code> 把异常存了起来，不调用 <code>result()</code> / <code>exception()</code> 就没人知道任务挂了——<code>with</code> 块还会正常退出。批量任务里「失败了却以为成功」比直接报错更可怕。用 <code>as_completed</code> 或 <code>map</code> 逐个 <code>result()</code>，或者统一收集 <code>future.exception()</code>。</p>
+<h3 id="62-进程之间内存隔离子进程改的全局变量主进程看不到">6.2 进程之间内存隔离：子进程改的全局变量主进程看不到</h3>
+<pre><code class="language-python">SHARED = "主进程原值"
+
+def _change_shared(_):
+    global SHARED
+    SHARED = "子进程改的值"
+    return SHARED
+
+with ProcessPoolExecutor(max_workers=1) as ex:
+    child_value = ex.submit(_change_shared, None).result()
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[3] 进程之间内存隔离：子进程改了全局变量，主进程看不到
+  BAD  子进程返回=子进程改的值，主进程 SHARED=主进程原值
+  GOOD 用返回值带回主进程 -&gt; SHARED=子进程改的值
+</code></pre>
+<p>每个进程有独立的内存空间，子进程改的是它自己那份 <code>SHARED</code>，主进程里还是原值。<strong>结果必须通过返回值（或 <code>Queue</code> / <code>Manager</code> / <code>Value</code>）显式带回来</strong>；线程里用 <code>Lock</code> 保护的变量，跨进程也不共享，需要 <code>multiprocessing</code> 提供的共享对象或直接用 Redis、数据库。</p>
+<h3 id="63-进程池的任务函数必须能-pickle">6.3 进程池的任务函数必须能 pickle</h3>
+<pre><code class="language-python">def _double(x):
+    return x * 2
+
+with ProcessPoolExecutor(max_workers=1) as ex:
+    ex.submit(lambda x: x * 2, 21).result()   # BAD：lambda 无法被子进程还原
+    print(ex.submit(_double, 21).result())    # GOOD：模块顶层的普通函数
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[4] 进程池的任务函数必须能 pickle：lambda / 局部函数提交就报错
+  BAD  lambda -&gt; AttributeError: Can't get local object 'demo_process_pickle.&lt;locals&gt;.&lt;lambda&gt;'
+  GOOD 顶层函数 _double(21) -&gt; 42
+</code></pre>
+<p>Windows 上的进程由 <code>spawn</code> 方式创建：子进程重新启动一个解释器、重新 import 你的模块，再按名字找到任务函数去执行。所以：</p>
+<ul>
+<li>提交的函数必须是<strong>模块顶层可 import 的普通函数</strong>，不能是 <code>lambda</code>、不能是函数内定义的局部函数；</li>
+<li>参数和返回值都要能 <code>pickle</code>（文件句柄、数据库连接、生成器不行）；</li>
+<li>脚本入口必须写 <code>if __name__ == "__main__":</code>，否则 Windows 下会<strong>递归启动子进程</strong>报 <code>RuntimeError</code>。</li>
+</ul>
+<h3 id="64-daemon-线程被主线程退出强杀">6.4 daemon 线程被主线程退出强杀</h3>
+<pre><code class="language-python"># GOOD：普通线程 + join，主线程等它把收尾做完
+t = threading.Thread(target=flush_log_good)
+t.start()
+t.join()
+
+# BAD：daemon 线程要 0.2s 写日志，主线程 0.05s 就退出，print 永远不会出现
+t = threading.Thread(target=flush_log_bad, daemon=True)
+t.start()
+time.sleep(0.05)
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[5] daemon 线程：主线程一结束就被终止，收尾逻辑不会执行
+  GOOD 非 daemon + join -&gt; 日志刷盘完成
+  BAD  -&gt; 主线程结束，daemon 被直接终止，日志丢失
+</code></pre>
+<p><code>daemon=True</code> 的线程被设计成「主线程退出就跟着结束，不做收尾」。写日志、刷缓冲、发通知这类必须完成的收尾，不能放在 daemon 线程里；用普通线程 + <code>join()</code>，或者 <code>ThreadPoolExecutor</code> 配合 <code>shutdown(wait=True)</code>（<code>with</code> 块自动就是）。这条规律在 <code>asyncio</code> 里同样成立：第 13 篇的 <code>create_task</code> 不 <code>await</code> 会被收尾取消，本质是一回事。</p>
+<h3 id="65-进程池的启动成本">6.5 进程池的启动成本</h3>
+<p>新建一个 <code>ProcessPoolExecutor</code> 在 Windows 上要 <strong>0.7s 到 2s</strong>（每个子进程都要重新启动解释器、import 模块）；第一次创建比复用慢得多。所以：</p>
+<ul>
+<li>进程池要复用（模块级单例或在服务启动时创建），不要每个请求建一次；</li>
+<li>任务本身要足够大（单次至少几十毫秒、最好上百毫秒），总耗时能覆盖启动成本；</li>
+<li>短任务用线程或串行；任务特别大时还要考虑 <code>chunksize</code> 和数据来回拷贝的成本（第 16 篇讲）。</li>
+</ul>
+<h2 id="七怎么选一张决策图--选型表">七、怎么选：一张决策图 + 选型表</h2>
+<p>把前面所有实测结论合起来，选型只需要问两个问题：<strong>任务在等还是在算？共享状态多不多？</strong><br>
+<img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261222154407060-498834944.png" alt="image" loading="lazy"></p>
+<table>
+<thead>
+<tr>
+<th>任务类型</th>
+<th>首选</th>
+<th>备选</th>
+<th>原因</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>大量网络请求 / 等数据库，已用 async 栈</td>
+<td><code>asyncio</code> 协程（第 13、14 篇）</td>
+<td>线程池</td>
+<td>等待时让出，单线程可挂几千个协程</td>
+</tr>
+<tr>
+<td>同步库（<code>requests</code>、<code>pymysql</code>、<code>boto3</code>）的 IO 等待</td>
+<td>线程 / <code>ThreadPoolExecutor</code></td>
+<td><code>to_thread</code> 包装进协程</td>
+<td>等待时释放 GIL，几十到几百并发足够</td>
+</tr>
+<tr>
+<td>CPU 密集：大循环、加解密、图像、压缩</td>
+<td>多进程 / <code>ProcessPoolExecutor</code></td>
+<td>拆小数据分片</td>
+<td>多进程各有一把 GIL，才能用满多核</td>
+</tr>
+<tr>
+<td>混合：既有重计算又有 IO</td>
+<td>进程 + 线程/协程分层</td>
+<td>计算单独拆服务</td>
+<td>进程吃 CPU，进程内线程做 IO</td>
+</tr>
+<tr>
+<td>不确定是否释放 GIL 的耗时调用</td>
+<td>进程池</td>
+<td>单独进程</td>
+<td>线程池会被它整段卡住（见 <code>json.dumps</code>）</td>
+</tr>
+</tbody>
+</table>
+<p>再加三条「横切」规则：</p>
+<ol>
+<li><strong>共享可变状态一律加锁或改为不共享</strong>；跨进程用返回值 / <code>Queue</code> / <code>Manager</code> / Redis，线程锁跨不了进程；</li>
+<li><strong>不要用线程去加速 CPU 计算</strong>（0.60s → 0.59s，白忙）；</li>
+<li><strong>多进程看两项成本</strong>：启动开销、数据要 picklable 且来回拷贝；短任务、小训练集不值得。</li>
+</ol>
+<hr>
+<h2 id="八面试速答">八、面试速答</h2>
+<p><strong>Q1：GIL 是什么？为什么 Python 要有 GIL？</strong><br>
+CPython 全局解释器锁，保证同一进程内同一时刻只有一个线程执行 Python 字节码。历史原因是 CPython 用引用计数管理内存（计数增减要线程安全），同时为了让大量 C 扩展默认线程安全、单线程性能更好。GIL 是 CPython 的实现细节，不是语言标准。</p>
+<p><strong>Q2：为什么多线程对 IO 密集有效，对 CPU 密集无效？</strong><br>
+IO 密集任务大部分时间在等（网络、磁盘、sleep），等待前会释放 GIL，其他线程可以执行、多个等待可以重叠；CPU 密集任务需要一直执行字节码，GIL 下只能轮流用一个核，总耗时不变甚至更慢。多进程每个进程各有一把 GIL，才能真正并行。</p>
+<p><strong>Q3：有了 GIL，<code>x += 1</code> 还需要加锁吗？</strong><br>
+需要。GIL 只保证单条字节码不被并发执行，不保证「检查 + 修改」这类组合操作原子。<code>if balance &gt; 0: balance -= 1</code> 中间只要有让出 GIL 的点（查库、调接口、sleep），两个线程就会都通过检查、重复扣减。<code>x += 1</code> 碰巧安全是 CPython 的实现细节，不能依赖。</p>
+<p><strong>Q4：哪些操作会释放 GIL？</strong><br>
+<code>time.sleep</code>、阻塞型网络 IO、文件读写、等锁 / <code>Queue.get</code>、<code>join</code>，以及主动释放 GIL 的 C 扩展（<code>hashlib</code> 大块数据、<code>zlib</code>、<code>numpy</code> 大运算等）。纯 Python 循环每 5ms 会让出一次（但只能轮流用一核）；大对象 <code>json.dumps</code>、正则灾难性回溯这类长 C 调用中途不让出，会把其他线程整段卡住。</p>
+<p><strong>Q5：多进程有什么代价/坑？</strong><br>
+每个进程独立解释器和内存：启动成本几十毫秒到 2s；参数和返回值要能 pickle（顶层函数，不能 lambda / 局部函数）；全局变量、线程锁不共享，结果要显式返回；Windows 下入口要写 <code>if __name__ == "__main__"</code>；数据大时拷贝成本高。</p>
+<p><strong>Q6：线程、协程、进程怎么选？</strong><br>
+IO 等待为主：高并发且已异步选协程，同步库选线程；CPU 计算为主：选多进程；混合型分层组合；共享状态用锁，跨进程用队列/Redis。核心判断标准：任务在「等」还是在「算」。</p>
+<p>一句话总结：<strong>GIL 把「同一时刻只能有一个线程算 Python 代码」这件事定死了，但它不阻止线程在等待时让位，也不保护你的业务原子性。CPU 任务用多进程，IO 任务用线程或协程，共享状态用锁。</strong></p>
+<hr>
+<h2 id="写在最后">写在最后</h2>
+<p>很多人对 GIL 的印象停在「Python 多线程是假的」，这不对。线程在<strong>等 IO</strong> 时会把 GIL 让出来，所以爬虫、接口批量调用、混合读写这些场景里多线程/协程是真加速；线程在<strong>算 CPU</strong> 时抢 GIL，所以多线程算大循环是白忙。真正决定选型的是任务在「等」还是在「算」。</p>
+<p>还有一点比 GIL 本身更重要：<strong>它不管你的业务逻辑</strong>。余额扣成负数、库存超卖、状态被写乱，这些不会因为「有 GIL」就消失——<code>if</code> 判断和 <code>-= 1</code> 之间只要有一次 IO 或锁等待，别的线程就能插进来。</p>
+<p>下一篇把这一篇的结论落到现成的工具上：<code>concurrent.futures</code> 的 <code>ThreadPoolExecutor</code> 和 <code>ProcessPoolExecutor</code> 怎么用、<code>submit</code> 和 <code>map</code> 的区别、<code>Future</code> 的状态与取消、<code>chunksize</code> 怎么调，以及线程池重入死锁、<code>map</code> 异常中断、<code>with</code> 退出阻塞这些工程坑。</p>
+<hr>
+<h2 id="下一篇">下一篇</h2>
+<p><strong>第 16 篇 · 线程池与进程池：<code>concurrent.futures</code> 高性能调度实战</strong></p>
+<p>线程和进程每次手动创建、<code>join</code>、取返回值、处理异常都很啰嗦。下一篇讲标准库 <code>concurrent.futures</code> 的统一接口：<code>ThreadPoolExecutor</code> 与 <code>ProcessPoolExecutor</code> 共享一套 <code>submit</code> / <code>map</code> / <code>Future</code> / <code>wait</code> API，什么时候用 <code>map</code>、什么时候用 <code>submit + as_completed</code>、<code>Future.cancel()</code> 为什么对正在跑的任务无效、<code>with</code> 退出为什么会被卡住，以及进程池的 <code>chunksize</code> 和五个常见坑。</p>
+<blockquote>
+<p>系列共 40 篇，本篇是模块三「并发与异步编程」第 3 篇。</p>
+</blockquote>
+<hr>
+<h2 id="项目实战延伸">项目实战延伸</h2>
+<ul>
+<li>在自研的AITest智能接口测试平台后端里，GIL 和这几条选型规则直接对应几个设计决定：
+<ul>
+<li><strong>接口执行主链路走协程，而不是多线程</strong>：批量执行用例时，每个请求步骤绝大多数时间在等 HTTP 响应，用 <code>asyncio</code> 协程 + 信号量限流、单请求超时，单线程就能同时挂起几十个等待；换线程也能跑，但协程的并发粒度和超时/取消语义更好管。</li>
+<li><strong>CPU 计算和 IO 等待分开处理</strong>：执行引擎里真正的计算只有变量提取、断言比对和报告序列化，单次很短，放在协程里不会造成瓶颈；但生成大报告、序列化大对象这类操作属于「不释放 GIL 的长调用」，不会放在事件循环的线程里硬扛，而是拆小、或交给独立进程处理。</li>
+<li><strong>对象存储等同步 SDK 的包装</strong>：底层 SDK 是同步阻塞的，上传下载放进线程池执行；因为这属于等待型 IO，能释放 GIL，不会卡住整个事件循环。</li>
+<li><strong>Celery worker 的多进程模型</strong>：后台异步任务用进程级并发（prefork），每个 worker 是独立进程，各自拥有独立的解释器和 GIL，把机器上的 CPU 核用起来；每个 worker 内再跑自己的事件循环。</li>
+<li><strong>共享状态的处理</strong>：执行进度计数、停止标记在进程内用锁或协程单线程模型保护；跨进程共享的只能是任务状态存储（数据库 / Redis），不会试图在线程或进程之间共享内存变量。</li>
+</ul>
+</li>
+</ul>
+<hr>
+<h2 id="写在系列之后">写在系列之后</h2>
+<p>本篇的2个 Demo 均可直接运行，完整源码获取方式：</p>
+<p>Gitee仓库源码 → <a href="https://gitee.com/jasoncode-aitest/python-advanced" target="_blank" rel="noopener nofollow">https://gitee.com/jasoncode-aitest/python-advanced</a></p>
+<p>示例仓库地址，本篇对应 <code>03_async_await/demo_05_gil_basic.py</code>、<code>03_async_await/demo_06_gil_pitfalls.py</code></p>
+
+
+</div>
+<div id="MySignature" role="contentinfo">
+    <div>作者：<a href="http://www.cnblogs.com/yinjia/" target="_blank">Jason</a></div>
+<div>出处：<a href="http://www.cnblogs.com/yinjia/" target="_blank">http://www.cnblogs.com/yinjia/</a></div>
+<div>本文版权归作者和博客园共有，欢迎转载，但未经作者同意必须保留此段声明，且在文章页面明显位置给出原文连接，否则保留追究法律责任的权利。 </div>
+</div>
+<div class="clear"></div>
+
+	<div class="postDesc">posted on 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-27 12:07">2026-12-27 12:07</span>&nbsp;
+<a href="https://www.cnblogs.com/yinjia">JasonCode编程</a>&nbsp;
+阅读(<span id="post_view_count">31</span>)&nbsp;
+评论(<span id="post_comment_count">1</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24046604);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fyinjia%2Fp%2F24046604&amp;targetId=24046604&amp;targetType=0" target="_blank">举报</a>
+</div>
