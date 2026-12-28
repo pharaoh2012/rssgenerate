@@ -1,0 +1,471 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/hugogoos/p/24021086" title="发布于 2026-12-28 11:28">
+    
+
+    <span role="heading" aria-level="2">MQTT 订阅体系 | Topic 设计反模式与评审 Checklist</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                <div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>第一次被 Topic 咬，是设备量从两千涨到一万那阵。给客户演示「按租户看历史数据」，才发现每台设备的主题末层都塞了秒级时间戳，通配符一挂，订阅树当场多出几十万条路径，翻页翻了半分钟。联调阶段一切正常——真正的账单都在设备上量、产品迭代到第三版、有人要按租户查半年前数据的时候一起到。</p>
+<h1 id="三个现象与五条判据">三个现象与五条判据</h1>
+<p><strong>现象 A：越权收到，而且是「成功」的。</strong> 在 EMQX 5.0.26 上开两条连接：A 订阅 <code>#</code>，B 向 <code>v1/t1/p1/dev001/up/telemetry</code> 发一条 QoS1 消息，A 立刻收到——这条消息属于 <code>t1</code> 租户。更麻烦的是订阅回执：<code>GrantedQoS1</code>。订阅成功、投递成功，通道上没有一处报错，只有隔离失效了。</p>
+<p><strong>现象 B：查不动、清不掉。</strong> 主题名写成 <code>.../up/telemetry/1712345678</code>，用秒级时间戳做末层。半年后同一设备的主题散在上千个末层：前缀通配订阅一挂，订阅树上就多出上千条路径；开了 RETAIN，保留区再压上千条常驻消息。没人说得清哪条是「当前状态」，清理时也不敢整片删。</p>
+<p><strong>现象 C：一行过滤器，两种事故。</strong> 设计稿写 <code>v1/+/p1/+/up/telemetry</code>。上线两个月后：该收的没收到——某服务订 <code>#</code> 想收 <code>$SYS</code>，一条没来，因为 <code>#</code> 不匹配以 <code>$</code> 开头的主题；不该收的收到了——某租户网关重启后收到另一个租户的遥测。两次都回滚不了：主题一发出，固件、规则引擎、ACL、库表映射都跟着走。</p>
+<p>三个现象背后是同一个误判：Topic 是字符串，但它是三方共享的<strong>路由契约</strong>——发布者按它写，订阅者按它匹配，Broker 的路由表按它建索引。改一个层级，动的不是一行配置，而是固件、服务订阅、ACL、规则引擎、库表映射、监控看板这六类下游；任何一处没跟上，故障表现都是「设备在线但数据不落地」。这也是 Topic 评审值得单独占一次会的理由：它是这条链上唯一一个在写下第一行主题名之前就能生效的环节。</p>
+<p>五条现场判据：</p>
+<ol>
+<li>看到 <code>{deviceId}</code> 独占一层或顶在最前，就查这一层能不能被一条通配符扫穿。</li>
+<li>看到末层是时间戳、自增序号、随机串，就查主题总数与保留消息数是否随写入一直涨。</li>
+<li>看到层级深到十层以上，就查匹配开销与订阅配额。</li>
+<li>看到 Payload 里带 <code>target</code>、<code>type</code> 这类路由字段，就查订阅端是否在收全量之后二次分发。</li>
+<li>看到有人订 <code>#</code>、<code>v1/#</code>、<code>v1/+/p1/+/up/#</code>，就查 ACL 有没有按租户、方向、类型、设备逐段限定。</li>
+</ol>
+<h1 id="一反模式是怎么长出来的">一、反模式是怎么长出来的</h1>
+<p>反模式不是「字符串写错了」，而是「命名 → 契约 → ACL → 订阅 → 保留 → 治理」这条链上，某一环把<strong>路由维度、隔离维度或生命周期维度压扁了</strong>。压扁不当场报错，只在某一环以故障显形，所以全部带潜伏期：单机、十台设备、单元测试都正常，随设备数、消息量、版本数逐级放大。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219112249358-2093369447.png" alt="" loading="lazy"></p>
+<p><strong>触发点</strong>在第一行：写第一版模板时记录 1 就生效，后面每一环只是放大代价。<strong>阻塞点</strong>两处：评审会是唯一能在记录 1 之前生效的环节；ACL 是最后一道机器拦截——订 <code>#</code> 能不能被拒，取决于 ACL 有没有按方向、类型逐段限定。</p>
+<p>代价为什么落在内存与 CPU 上，看 Broker 的数据结构。EMQX 把订阅按层级组织成树，节点对应一层并挂着订阅者列表，一条订阅就是从根到某节点的路径。发布时从根逐层<strong>全等比较</strong>，遇 <code>+</code> 展开该层全部子节点，遇 <code>#</code> 收下整棵子树。层数越深多一层比较，路径越碎节点越多，通配符越靠前候选分支越多。</p>
+<p>一个容易搞反的地方：<strong>主题名被发布出去，不会在订阅树上建节点。</strong> 树的形状由订阅决定，没被订阅覆盖的路径就不存在，发一万条也一样。保留消息由 retainer 按主题单独存放，与订阅树不共享节点（存储方式按目标版本核对）。这解释了「主题数涨了、路由条目没涨」是常态，也解释了只盯主题总数看不出越权订阅——越权订阅恰恰是让树长出来的动作。</p>
+<p>十条反模式只由五个开关决定，评审时先看这五个，比逐条比对快：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219112252301-533295704.png" alt="" loading="lazy"></p>
+<p>只有「层级语义」必须靠人判断，其余四个都能落成配置或规则。评审就是让一条主题依次穿过五道闸：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219112255839-1541884550.png" alt="" loading="lazy"></p>
+<p>这五道闸按返工代价排序：改一层主题名，固件要重烧、服务要重发、ACL 要重写；改一条 ACL 只是一次配置推送；下线一个旧前缀，得等固件全量升级完。层级和语义放最前，因为改它们当天就能改；治理放最后，因为那时候改一次要排一个版本窗。</p>
+<p><strong>版本线索</strong>：<code>+</code>/<code>#</code> 匹配规则、发布侧禁通配符两版一致，同一套 lint 可同时校 3.1.1 与 5.0。差异在「拿什么拦」：共享订阅标准写法、订阅选项、订阅标识符、Response Topic 都是 5.0 才有，3.1.1 只有报文里的请求 QoS，逐项见附录。升级协议不修复设计缺陷：5.0 的订阅选项能缓解「收到自己的消息」「订阅被补发旧值」，改不了主题结构把隔离维度压扁的事实。</p>
+<h1 id="二十条反模式症状根因修复验证">二、十条反模式：症状、根因、修复、验证</h1>
+<p>先看全貌，再逐条拆。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219112259458-1528135642.png" alt="" loading="lazy"></p>
+<p>「联合取值表」是五类消息 × 六个维度（层级、命名、通配符、租户隔离、版本、配额）的取值矩阵；填不满的格子通常就是第 5 条的现场证据——一类消息在某维度没有取值，说明它被塞进了别人的主题里。</p>
+<h2 id="反模式-1设备-id-当唯一层级">反模式 1：设备 ID 当唯一层级</h2>
+<ul>
+<li><strong>症状</strong>：我在一个两千台设备的项目上见过 <code>device/{deviceId}</code> 这种写法，后来设备涨到十万，<code>device/</code> 下挂了十万个分支，按产品聚合时找不到维度可切，只能拿通配符扫全树。</li>
+<li><strong>根因</strong>：把设备身份当路由维度。设备 ID 是最细的一维，放最上层，所有聚合都变成遍历；ACL 也无法用一条前缀表达「这个租户能看哪些设备」。</li>
+<li><strong>修复</strong>：粗维度放前——<code>v1/{tenant}/{product}/{deviceId}/{direction}/{type}</code>，设备 ID 固定第 4 层。判据：设备 ID 那层左右至少各有一层稳定维度。</li>
+<li><strong>验证</strong>：一条 ACL 前缀能否覆盖整租户；必须逐设备写才管得住，就是层级排错了。再用越权凭据订阅，回执应为 <code>NotAuthorized</code>。</li>
+</ul>
+<h2 id="反模式-2用时间戳做主题">反模式 2：用时间戳做主题</h2>
+<ul>
+<li><strong>症状</strong>：<code>.../up/telemetry/20261219103000</code>、<code>.../{yyyyMMdd}/telemetry</code>、<code>ts/{epochMillis}</code>。按一台设备 10 秒一条算，一天就是 8640 个主题，一千台设备一天 864 万个；开了 RETAIN，这 864 万条还都常驻在内存和磁盘里。</li>
+<li><strong>根因</strong>：把 MQTT 主题当<strong>存储分区键</strong>。主题是路由路径，不存储、不分区（与 Kafka 的 Topic 模型完全不同）；时间属于 Payload，或落库后按时间分区。retained 每主题只留一条，按小时分桶后新订阅者拿到的是「跨桶拼接的旧快照」。</li>
+<li><strong>修复</strong>：时间戳留 Payload，如 <code>{"ts":1766111400,"v":23.6}</code>；按时间检索、归档、清理交给桥接之后的 Kafka 或库表。</li>
+<li><strong>验证</strong>：lint 用正则拦时间戳层级；主题总数与保留消息数的周环比同时上涨即命中。路由条目数只在有前缀通配订阅时才跟着涨，单看它会把这类反模式漏掉。</li>
+</ul>
+<h2 id="反模式-3超深层级">反模式 3：超深层级</h2>
+<ul>
+<li><strong>症状</strong>：<code>v1/acme/prod/therm/gen2/fw3/cn/sh/a01/line2/d-001/up/telemetry/temp/c</code>，九到十二层，每层都有人说「少这层以后不好查」。通配符难写，ACL 规则冗长易错。</li>
+<li><strong>根因</strong>：把元数据全摊进层级，误以为层数越多越清晰。每多一层，每条订阅的路径多一个节点、多一轮比较；<code>+</code> 靠前还要展开该层全部子节点。</li>
+<li><strong>修复</strong>：只保留参与路由与 ACL 判断的维度，其余进 Payload 或物模型。骨架默认 6 段；lint 上限 7 段只为给类型细分留余量，第 7 段必须写进契约表并说明理由。</li>
+<li><strong>验证</strong>：逐层问「ACL 或订阅过滤器会按它切吗」，答不出的一层就是该砍的；上线后看配额占用率与匹配耗时是否回落。</li>
+</ul>
+<h2 id="反模式-4payload-里藏路由信息">反模式 4：Payload 里藏路由信息</h2>
+<ul>
+<li><strong>症状</strong>：主题统一发到 <code>v1/t1/p1/+/up/all_data</code> 或 <code>data/in</code>，「发给谁、什么类型」藏在 Payload 的 <code>target</code> / <code>type</code> 里；订阅端收全量，再在代码里 <code>if (type == "alarm")</code> 过滤。</li>
+<li><strong>根因</strong>：把 MQTT 当「带推送能力的 HTTP」，放弃 Broker 路由。订阅者被迫订大过滤器，路由判断从 Broker 挪到每个消费进程，规则引擎、ACL、监控指标都失去主题维度这个切分依据。</li>
+<li><strong>修复</strong>：把要路由的维度上浮到主题层级，让 Broker 分发；Payload 只留业务数据。订阅过滤器能表达的分流，不要留给 <code>if</code>。</li>
+<li><strong>验证</strong>：翻订阅侧代码，看有没有「订一条、应用里 switch 分流」；抓包统计客户端收到总量与实际处理量的比例，无效占比高就是路由藏在 Payload 里。</li>
+</ul>
+<h2 id="反模式-5单-topic-万能复用">反模式 5：单 Topic 万能复用</h2>
+<ul>
+<li><strong>症状</strong>：全系统只有一条主题，<code>app/msg</code> 或者 <code>v1/acme/bridge/main</code>，遥测、事件、指令、配置、应答全靠 Payload 里的 <code>type</code> / <code>cmd</code> 区分。新同事接手第一句就问：这条主题到底有几种消息？</li>
+<li><strong>根因</strong>：图省事，也是「Topic 定了不能改」的另一面——干脆只定一条。五类语义无法用主题级的 QoS、会话、保留、ACL 分别对待：保留消息只留一条，多类互相覆盖，「最新状态」失效；指令应答与遥测混流，关联靠全量扫描。</li>
+<li><strong>修复</strong>：按五类消息拆主题，每类可靠性档位独立定。桥接组件在入口做一次分发，不在出口做聚合。</li>
+<li><strong>验证</strong>：能否只对「指令」类开 QoS1 与会话、其余走 QoS0；拿联合取值表逐格填，填不满就是拆得不够。</li>
+</ul>
+<h2 id="反模式-6通配符越权订阅">反模式 6：通配符越权订阅</h2>
+<ul>
+<li><strong>症状</strong>：生产上出现裸 <code>#</code>、<code>v1/#</code>、<code>v1/+/p1/+/up/telemetry</code>；租户级客户端把租户段写成 <code>+</code>，真机表现是「不该收的收到了」，订阅回执还是成功的。另一类表现是订 <code>#</code> 想收 <code>$SYS</code> 却一条没有。</li>
+<li><strong>根因</strong>：把通配符的便捷用在隔离边界上；ACL 常常只做到「能不能发布」，没做到「能订阅哪个过滤器」。一条 <code>#</code> 订阅让每条发布消息都进它的投递通道，先被压垮的是内存与派发线程。</li>
+<li><strong>修复</strong>：订阅必须显式写死租户段（<code>v1/{tenant}/#</code>），业务过滤器从租户段之后起步；根级 <code>#</code> 只给内部运维身份，配独立凭据、白名单与配额；调试过滤器上线前删掉，不进仓库。</li>
+<li><strong>验证</strong>：用一个租户的凭据订阅 <code>#</code> 与 <code>v1/+/p1/+/up/telemetry</code>，能收到别的租户消息即越权；同时看回执与 ACL 拒绝日志。</li>
+</ul>
+<h2 id="反模式-7把共享订阅当队列">反模式 7：把共享订阅当队列</h2>
+<ul>
+<li><strong>症状</strong>：把 <code>$share/g1/v1/acme/+/+/up/telemetry</code> 当成 Kafka 消费组，期望消息持久、回放、堆积。实际是消费端重启期间的消息直接丢，业务漏处理。</li>
+<li><strong>根因</strong>：混淆共享订阅与消息队列。<code>$share</code> 只是把广播改成组内竞争分发：同组每条只投一份，跨组各一份，不自带持久化与回溯。消息在消费者离线期间的去留由会话与 QoS 决定。</li>
+<li><strong>修复</strong>：实时负载均衡用 <code>$share</code>；要堆积、回溯、重放的流量桥接到真正的队列系统，桥接点放在入口。两个前提写进契约：一是分发方式可配，<code>broker.shared_subscription_strategy</code> 可取 <code>round_robin</code>、<code>random</code>、<code>sticky</code>、<code>hash_clientid</code>、<code>hash_topic</code>，只有 <code>round_robin</code> 逐条轮询（按 5.0 文档为默认值，本机未逐项核对，按待验证处理）；二是「成员宕机不丢消息」依赖 QoS1 加持久会话，QoS0 没有重投机制，成员一断那段就丢了。这是 EMQX 5.0.26 上的实测与实现行为，不外推到其他 Broker，也不是持久化承诺。</li>
+<li><strong>验证</strong>：断开一个组成员，看消息是否被接管、是否丢失——QoS1 加持久会话下应不丢，QoS0 下会丢。再停掉全部消费端持续发布，恢复后确认能否拿到离线消息，拿不到就说明这场景不该用共享订阅。</li>
+</ul>
+<h2 id="反模式-8版本号位置错">反模式 8：版本号位置错</h2>
+<ul>
+<li><strong>症状</strong>：升级那天最典型的表现是设备在线、数据不落地。两种错法：版本段埋在中间（<code>tenant/product/v1/device/...</code>），升级时无法用前缀整体替换；版本段在头部，但升级只改了发布端，订阅端、ACL、规则引擎仍指向 <code>v1</code>——ACL 按 <code>v1/</code> 授权，<code>v2</code> 全量拒收。后者更常见。</li>
+<li><strong>根因</strong>：把版本段当开关，不当契约。版本一变等于换了一棵子树，双写、分批切换、下线清单一步没走。</li>
+<li><strong>修复</strong>：版本段固定最前，配套双写过渡、分批切换、旧前缀下线清单。放头部本身是对的，错的是没有并行期。</li>
+<li><strong>验证</strong>：模拟一次升级，看新旧主题能否在路由表共存、旧主题能否单独下线；双写窗口内旧前缀是否仍有订阅者。</li>
+</ul>
+<h2 id="反模式-9空层级与尾随斜杠滥用">反模式 9：空层级与尾随斜杠滥用</h2>
+<ul>
+<li><strong>症状</strong>：<code>v1/acme//d-001/up/telemetry</code>、<code>.../telemetry/</code>。按 <code>/</code> 切层后空字符串也是合法一层：<code>a//b</code> 是三层，与 <code>a/b</code> 互不匹配，订阅方按两层写过滤器就永远收不到。</li>
+<li><strong>根因</strong>：拼接时变量为空直接拼了 <code>/</code>，或习惯性在末尾补 <code>/</code>；本地测试「看起来也能收到」，就带上了生产。两端 SDK 容忍度不一致，表现就是「发布成功、订阅无声」。</li>
+<li><strong>修复</strong>：拼装统一走一个函数，任一层为空即抛异常；禁止连续 <code>/</code> 与首尾 <code>/</code>，写进 lint。</li>
+<li><strong>验证</strong>：同一逻辑主题分别用 <code>a/b</code> 与 <code>a//b</code> 发布，看是否命中同一订阅，命中不同即存在空层。</li>
+</ul>
+<h2 id="反模式-10幽灵-retained">反模式 10：幽灵 retained</h2>
+<ul>
+<li><strong>症状</strong>：设备下线、产品退市，保留消息还挂在 Broker 上（如 <code>v1/acme/therm/d-001/up/alarm</code> 留着半年前的告警）。新订阅者一订就收到「当前告警」，运维还以为是数据新鲜。</li>
+<li><strong>根因</strong>：retained 的设计是「每主题只留最新一条、新订阅者立即拿到」，适合状态快照；但它没有内置 TTL，也没人负责清零。加 RETAIN 只要在发布时多一个参数，清掉却要走发布通道发一条空 Payload——很多团队的下线流程里根本没有这一步，设备退了、主题还在。</li>
+<li><strong>修复</strong>：只有状态类允许 retained，事件类、指令类一律不保留；清零走标准动作——向同一主题发布<strong>空 Payload + RETAIN=1</strong>；下线流程加一步「清保留」。</li>
+<li><strong>验证</strong>：列出全部保留消息按发布时间排序，追溯不到主人的一批就是幽灵；对比保留消息数与在线设备数的差值。跨重启是否存活取决于 <code>retainer.backend.storage_type</code>（<code>ram</code> 全丢、<code>disc</code> 存活），默认值按目标版本配置文件核对。</li>
+</ul>
+<h2 id="什么时候能看见靠什么拦住">什么时候能看见，靠什么拦住</h2>
+<p>七条评审阶段就能看出来（设备 ID 独占层级、时间戳做层、超深层级、Payload 藏路由、单主题混装、越权过滤器、空层级），三条要等运行或治理才显形（共享订阅当队列等消费端重启，版本号位置错等升级，幽灵 retained 等设备下线）。</p>
+<p>评审通过只是把问题写进了记录。真正让越权订阅消失的是当天就把 ACL 前缀和订阅配额配上——我们那次评审提了七条，ACL 拖了两周才配，这两周里越权订阅一直在跑，回执全是 <code>GrantedQoS1</code>。</p>
+<h1 id="三六维-20-项评审-checklist">三、六维 20 项评审 Checklist</h1>
+<p>每个新方案、每次主题变更，逐项打勾。「所属闸」列对应五道闸，方便按闸分轮过。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219112302624-1951536254.png" alt="" loading="lazy"></p>
+<p>二十项按闸分三轮过：层级四项一轮，通配符与租户隔离七项一轮，版本与配额六项一轮。命中下表任意一条当场打回，不允许「有条件通过」：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219112305995-316364501.png" alt="" loading="lazy"></p>
+<p>其余项允许「有条件通过」：最多带 1~3 个低风险项上线，每项写明责任人、修复时间点、替代措施。这个分级排除了「全都不许过」与「全都可以过」两个极端——评审最常见的失效，是所有问题都被判成「上线后再看」。</p>
+<p>拿开篇的时间戳反例（<code>.../up/telemetry/{yyyyMMddHHmmss}</code>）走一遍：层级维第 4 项不通过（时间戳做层），通配符维第 10 项不通过（末层随写入增长，命中集合无上界），配额维第 19 项不通过（开了 RETAIN 且每条常驻，清理流程没写）。第 4 项属高危，不论开没开 RETAIN 都当场否决；此例恰好开了 RETAIN，第 19 项跟着不通过。</p>
+<h1 id="四把清单变成机器能拦的规则">四、把清单变成机器能拦的规则</h1>
+<p>20 项里有 12 项能写成代码，剩下 8 项只能靠人在会上问。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219112309194-802355140.png" alt="" loading="lazy"></p>
+<p>覆盖项去重后 12 项：1、3、4、5、6、7、8、9、12、15、18、20。剩下 2、10、11、13、14、16、17、19 项机器判不了——设备 ID 是否唯一层级看聚合需求，命中集合看业务量级，根级通配符给谁看身份体系，ACL 前缀能否表达看租户模型，越权用例是否真跑过看日志，并行期够不够长看流程，retained 有没有人清看责任人。机器能判形式，判不了「这条主题明年还改不改得动」。</p>
+<p>别一次全挂：第 1 个月只挂纯格式类（R1、R2、R3、R7、R8），零误报，先养成「提交即报错」；第 2 个月补语义类（R4、R5、R6、R11），挂前先统一五类消息的定义与枚举；第 3 个月再上需要基线的 R9、R10、R12。</p>
+<p>ACL 落到 Broker 侧，四条原则：<strong>上行按三段</strong>（<code>{tenant}</code> 定谁能看哪一片、<code>{direction}</code> 分上下行、<code>{type}</code> 分类别，前缀形如 <code>v1/{tenant}/#</code>，一条覆盖一个租户的全部设备）；<strong>下行精确到设备</strong>（<code>v1/{tenant}/{product}/{deviceId}/down/{type}</code> 里的 <code>{deviceId}</code> 不能省，否则同租户内一台设备能订另一台的 <code>down</code> 主题，截获或伪造指令——上行可以宽，下行不能宽）；<strong>与模板同源发布</strong>（ACL 与契约表、lint 规则一起进版本库）；<strong>越权用例进回归集</strong>（低权限凭据点 <code>#</code>、A 租户凭据订 B 租户前缀、A 设备凭据订 B 设备的 <code>down</code>，每次改 ACL 都跑，回执必须是 <code>NotAuthorized</code>）。</p>
+<p>下面这段代码跑在 net10.0 控制台工程里（顶层语句，不需要 class 与 Main），Broker 用本机 EMQX 5.0.26，监听 <code>127.0.0.1:1883</code>。发布与订阅放在同一个程序里，先验发布侧校验，再验订阅回执：</p>
+<pre><code class="language-bash"># 建一个控制台工程：.NET 10 的 SDK 默认目标框架就是 net10.0
+dotnet new console -n TopicAudit
+
+# 进入工程目录，后面的命令都在这里执行
+cd TopicAudit
+
+# 锁定客户端库版本：5.x 与 4.x 的 API 差异很大，不锁版本代码无法复现
+dotnet add package MQTTnet --version 5.2.0.1603
+
+# 把下面的 C# 贴进 Program.cs，然后运行
+dotnet run
+</code></pre>
+<pre><code class="language-csharp">using System;
+using System.Threading.Tasks;
+using MQTTnet;
+using MQTTnet.Formatter;
+using MQTTnet.Protocol;
+
+// 四类错误都在线上出过：通配符进主题名、空层级、$ 前缀、空主题
+// 校验放在发布出口，不放进业务代码——放业务里，总有人自己拼 MqttApplicationMessage 绕过去
+static void EnsurePublishableTopicName(string topicName)
+{
+    if (string.IsNullOrWhiteSpace(topicName))
+        throw new ArgumentException("主题名为空", nameof(topicName));
+
+    if (topicName.Contains('+') || topicName.Contains('#'))
+        throw new ArgumentException($"主题名不得包含通配符：{topicName}", nameof(topicName));
+
+    if (topicName.StartsWith('/') || topicName.EndsWith('/') || topicName.Contains("//"))
+        throw new ArgumentException($"主题名存在空层级：{topicName}", nameof(topicName));
+
+    if (topicName.StartsWith('$'))
+        throw new ArgumentException($"业务主题不得以 $ 开头：{topicName}", nameof(topicName));
+}
+
+// 5.x 没有 MqttFactory，客户端统一由 MqttClientFactory 创建
+var factory = new MqttClientFactory();
+var client = factory.CreateMqttClient();
+
+var options = new MqttClientOptionsBuilder()
+    .WithTcpServer("127.0.0.1", 1883)
+    .WithClientId("topic-audit")
+    // 5.x 默认协议版本是 5.0.0；连 3.1.1 必须显式改成 MqttProtocolVersion.V311
+    .WithProtocolVersion(MqttProtocolVersion.V500)
+    // 5 秒够本机握手用；连公网 Broker 要放大，否则网络抖一下就抛 OperationCanceledException
+    .WithTimeout(TimeSpan.FromSeconds(5))
+    // Broker 开了账号认证时放开下面这行
+    // .WithCredentials("device", "secret")
+    .Build();
+
+try
+{
+    await client.ConnectAsync(options);
+
+    var topic = "v1/acme/thermostat/dev001/up/telemetry";
+    EnsurePublishableTopicName(topic);
+
+    var message = new MqttApplicationMessageBuilder()
+        .WithTopic(topic)
+        // 遥测走 QoS1：QoS0 在断链时静默丢消息，这条通道不能接受
+        .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+        // 时间戳放 Payload，不进主题名：主题是路由路径，不是时间分区
+        .WithPayload("{\"ts\":1766111400,\"v\":21.5}")
+        // 只有状态类才置 RETAIN；遥测按约定不保留，显式写 false
+        .WithRetainFlag(false)
+        .Build();
+
+    var result = await client.PublishAsync(message);
+    Console.WriteLine($"发布结果：IsSuccess={result.IsSuccess}");
+
+    // 租户段写死、只让设备段通配：这就是「租户内全部设备」的形态
+    var topicFilter = new MqttTopicFilterBuilder()
+        .WithTopic("v1/acme/thermostat/+/up/telemetry")
+        .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+        .Build();
+
+    var subscribeOptions = new MqttClientSubscribeOptionsBuilder()
+        .WithTopicFilter(topicFilter)
+        .Build();
+
+    var ack = await client.SubscribeAsync(subscribeOptions);
+
+    // 一条 SUBSCRIBE 可带多个过滤器，逐条看回执；只取第一条会漏判
+    foreach (var item in ack.Items)
+    {
+        // 属性名是 ResultCode：GrantedQoS1 表示授权到 QoS1，NotAuthorized 表示被 ACL 拒
+        Console.WriteLine($"授权结果：{item.ResultCode}");
+    }
+}
+catch (OperationCanceledException)
+{
+    throw;
+}
+catch (Exception ex)
+{
+    Console.WriteLine($"操作失败：{ex.Message}");
+    throw;
+}
+finally
+{
+    // 先尝试正常断开；断开本身失败也要保证客户端被释放
+    try
+    {
+        await client.DisconnectAsync();
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"断开失败，继续释放：{ex.Message}");
+    }
+    finally
+    {
+        // 同步释放：报 CS1061 说明该版本只提供异步释放，换成 await client.DisposeAsync()
+        client.Dispose();
+    }
+}
+</code></pre>
+<p>预期输出 <code>发布结果：IsSuccess=True</code> 与一行 <code>授权结果：GrantedQoS1</code>。把 <code>topic</code> 改成 <code>v1/acme/+/up/telemetry</code>，异常在 <code>EnsurePublishableTopicName</code> 处抛出，走不到发布；含通配符的发布仍成功，说明校验没接进发布路径，或有人绕开统一出口自己拼了 <code>MqttApplicationMessage</code>。订阅侧：<code>NotAuthorized</code> 是越权订阅的现场证据，<code>TopicFilterInvalid</code> 表示过滤器写法非法（如 <code>a/#/b</code>）。</p>
+<p>契约表是源头，先用脚本把能自动判的规则跑一遍。脚本按 Python 3.9 及以上写（注解用 <code>typing</code> 里的 <code>List</code>、<code>Dict</code>、<code>Set</code>），读 <code>topic</code> 列，有 <code>filter</code> 列就一并检查订阅过滤器：</p>
+<pre><code class="language-python">"""契约表静态检查：结构类 R1/R2/R3/R7/R8，取值类 R4/R5，过滤器 R9/R10。
+
+用法：python topic_lint.py &lt;契约表.csv&gt;
+退出码：0 全部通过，1 发现问题，2 输入不对（缺参数、缺 topic 列）。
+"""
+import csv
+import re
+import sys
+from typing import Dict, List, Set
+
+# 层级上限：骨架 6 段，多留一段给类型细分
+MAX_DEPTH = 7
+# 主题名的长度上限，按 UTF-8 编码后的字节数算
+MAX_BYTES = 65535
+# 版本段只认 v1、v12 这种形式，且必须落在首段
+VERSION = re.compile(r"^v\d+$")
+# 方向层与类型层的取值，ACL 规则与契约表的类别列都按它对齐
+DIRECTIONS = {"up", "down"}
+TYPES = {"telemetry", "event", "cmd", "cfg", "ack"}
+
+# 层级下标从 0 起算，骨架为 version/tenant/product/deviceId/direction/type
+# 这里只约束固定的两层，租户与产品要靠契约表补枚举
+ENUMS: Dict[int, Set[str]] = {4: DIRECTIONS, 5: TYPES}
+
+def check_topic(topic: str) -&gt; List[str]:
+    """检查发布侧主题名，返回问题列表；空列表表示通过。"""
+    problems: List[str] = []
+
+    # 空主题先返回：下面的 levels[0] 会因为下标越界抛异常
+    if not topic:
+        return ["主题为空"]
+
+    # 通配符只允许出现在订阅侧，发布侧出现就是拼装逻辑写错了
+    if "+" in topic or "#" in topic:
+        problems.append("发布侧主题名含通配符")
+
+    if topic != topic.strip():
+        problems.append("主题首尾有空白")
+
+    # 连续斜杠与首尾斜杠都会切出空层级，与订阅端的层数对不上
+    if topic.startswith("/") or topic.endswith("/") or "//" in topic:
+        problems.append("存在空层级或首尾斜杠")
+
+    levels = topic.split("/")
+    if len(levels) &gt; MAX_DEPTH:
+        problems.append(f"层级 {len(levels)} 超过上限 {MAX_DEPTH}")
+
+    # 版本段固定在首段，埋到中间就没法整段替换
+    if not VERSION.match(levels[0]):
+        problems.append("首段不是版本段")
+
+    # 业务主题不得占用 $ 开头的系统命名空间
+    if topic.startswith("$"):
+        problems.append("业务主题不得以 $ 开头")
+
+    if any(ord(ch) &lt; 0x20 or ch == "\x7f" for ch in topic):
+        problems.append("含控制字符")
+
+    if topic != topic.lower():
+        problems.append("含大写字母")
+
+    # 协议按字节计长，不是按字符数
+    if len(topic.encode("utf-8")) &gt; MAX_BYTES:
+        problems.append("主题超过 65535 字节")
+
+    # 方向层与类型层必须落在枚举里；层数不足时跳过，交给 R1 去判
+    for index, allowed in ENUMS.items():
+        if len(levels) &gt; index and levels[index] not in allowed:
+            problems.append(f"第 {index + 1} 段取值 {levels[index]!r} 不在枚举内")
+
+    return problems
+
+def check_filter(topic_filter: str) -&gt; List[str]:
+    """检查订阅过滤器，覆盖 R9/R10 两条规则。"""
+    problems: List[str] = []
+    levels = topic_filter.split("/")
+
+    # 裸 # 起步等于订阅全网消息，只有平台侧账号才允许
+    if levels[0] == "#":
+        problems.append("过滤器从根级 # 起步")
+
+    # 首层就是 + 等于把租户位让给通配符，跨租户就是这么来的
+    if levels[0] == "+":
+        problems.append("通配符顶到首层")
+
+    # # 只能在末位，否则后面的层级永远不会被匹配
+    if "#" in levels and levels.index("#") != len(levels) - 1:
+        problems.append("# 未在末位")
+
+    # + 与 # 必须独占整层，a/b+ 与 a/b# 都是非法写法
+    for level in levels:
+        if "+" in level and level != "+":
+            problems.append(f"+ 未独占整层：{level}")
+        if "#" in level and level != "#":
+            problems.append(f"# 未独占整层：{level}")
+
+    return problems
+
+def main(path: str) -&gt; int:
+    """返回 0 表示全部通过，1 表示有问题，2 表示输入本身不对。"""
+    bad = 0
+    with open(path, newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh)
+
+        # 列名不对就报错：否则一行都没读也会被判成「全部通过」
+        if not reader.fieldnames or "topic" not in reader.fieldnames:
+            print("契约表缺少 topic 列", file=sys.stderr)
+            return 2
+
+        # 契约表里常用空行分组，空行不算错误
+        has_filter = "filter" in reader.fieldnames
+
+        for row in reader:
+            topic = (row.get("topic") or "").strip()
+
+            if not topic:
+                continue
+
+            # 每命中一条打印一行，便于在 CI 日志里直接定位到主题
+            for problem in check_topic(topic):
+                print(f"{topic}: {problem}")
+                bad += 1
+
+            if has_filter:
+                topic_filter = (row.get("filter") or "").strip()
+                if topic_filter:
+                    for problem in check_filter(topic_filter):
+                        print(f"{topic_filter}: {problem}")
+                        bad += 1
+
+    # 有任何一条问题就返回 1，让 CI 的退出码能区分通过与不通过
+    return 1 if bad else 0
+
+if __name__ == "__main__":
+    # 参数缺失时给用法并以 2 退出，避免被 CI 当成「发现问题」或「全部通过」
+    if len(sys.argv) != 2:
+        print("用法：python topic_lint.py &lt;契约表.csv&gt;", file=sys.stderr)
+        sys.exit(2)
+    sys.exit(main(sys.argv[1]))
+</code></pre>
+<p>契约表里只要有一列叫 <code>topic</code> 就能跑。下面这份四行表覆盖三种典型命中，可以直接粘到终端：</p>
+<pre><code class="language-bash"># 造一份四行契约表：一行合法、一行空层级、一行类型越界、一行过滤器写错
+cat &gt; topic_contract.csv &lt;&lt;'CSV'
+topic,filter
+v1/acme/thermostat/dev001/up/telemetry,v1/acme/thermostat/+/up/telemetry
+v1/acme//dev001/up/telemetry,
+v1/acme/thermostat/dev001/up/all_data,
+v1/acme/thermostat/dev001/up/telemetry,v1/#/telemetry
+CSV
+
+# 跑一遍：合法行不出声，问题行按「主题: 问题」的格式打印
+python topic_lint.py topic_contract.csv
+
+# 取上一条命令的退出码：0 通过、1 有问题、2 用法或文件错误
+echo "exit=$?"
+</code></pre>
+<p>预期输出三行命中，末行是 <code>exit=1</code>：</p>
+<pre><code class="language-text">v1/acme//dev001/up/telemetry: 存在空层级或首尾斜杠
+v1/acme/thermostat/dev001/up/all_data: 第 6 段取值 'all_data' 不在枚举内
+v1/#/telemetry: # 未在末位
+exit=1
+</code></pre>
+<p>Windows 上 <code>python</code> 若指向应用商店占位程序，换成 <code>py -3</code>；脚本只用标准库。退出码要分开处理：2 当成 1，配置写错会挡住所有人；2 当成 0，空表会悄悄通过。接进流水线按三步：先只告警不阻断，跑一周看误报；误报要么改规则，要么在契约表加一列豁免并写明理由与到期时间；再转阻断，命中行号贴进 PR。R4 依赖契约表里的枚举，没有枚举列时脚本只能判到「方向与类型不在五类内」。</p>
+<p>临界值定下来，规则才有边界：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219112329298-1900477383.png" alt="" loading="lazy"></p>
+<p>层级上限、订阅配额、报文大小上限都跟 Broker 配置相关，这里只给查法：查目标版本 Dashboard 的订阅面板与配置项。</p>
+<h1 id="五评审会怎么开">五、评审会怎么开</h1>
+<p>评审会要能拦住问题，靠三件事：有输入物料、有否决权、有验收人。缺一条就退成信息同步。</p>
+<p><strong>输入物料五样</strong>：契约表（模板、方向、类别、QoS、是否保留、ACL 意图、订阅者形态）；层级图（每层取值域与来源、层数、版本段位置）；lint 规则草案与命中示例；ACL 规则草案（含跨租户、同租户跨设备两类拒绝用例，存量改造再加迁移计划）；规模预估（单租户与单连接订阅数、retained 量级、通配符占比）——配额闸就判这组数。评审人先按 20 项自评，把判「否」的项连同证据带到会上；这一步决定会议是 60 分钟还是 3 小时。</p>
+<p>五个人必须到：提方案的人讲，架构、运维、安全三方逐项打勾，所有会发布或订阅这套主题的团队派一个人，最后要有一个能签字的人，外加一个记录。会后当天发出四样东西：签字 Checklist、否决项返工单（判据 / 修复方向 / 责任人 / 复评时间）、修订后的契约表、交付物确认。</p>
+<p>议程按 60 分钟排，只有 30 分钟就砍掉规模测算，别砍逐项确认：</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219112332188-1100857403.png" alt="" loading="lazy"></p>
+<p>决议三选一：<strong>通过</strong>（无否决项，其余全勾）；<strong>有条件通过</strong>（无否决项，最多 3 个为「否」，每项写责任人、修复时间点、替代措施）；<strong>打回</strong>（命中任意否决项，重做后复评）。否决必须给出具体判据，不接受「感觉不太好」——这条双向生效，也保护设计者不被模糊意见拖住。</p>
+<p>打回后三件事决定流程能不能活：一条否决项一张返工单，进缺陷系统而非会议纪要；复评只看改过的项与关联项，不重开其他项；同一否决项两次不通过，升级到架构负责人定方案。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219112335626-1789091083.png" alt="" loading="lazy"></p>
+<p>三种场景可简化：一次性原型与纯本地调试只跑 lint，主题标「非生产」；单租户、设备千级以内、固件不常迭代，可省配额闸的详细预判，保留层级与语义两道闸；无改主题权限的存量系统只审新前缀。只要满足「多租户」或「设备长期在线且有固件迭代」任一条，五道闸全过——这两种情况下改主题的代价会指数上升，评审是唯一还能便宜改动的时点。</p>
+<h1 id="六新项目要交的五样东西">六、新项目要交的五样东西</h1>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219112339011-394328508.png" alt="" loading="lazy"></p>
+<p>契约表、ACL 规则、迁移计划都进版本库，随固件与服务一起评审、一起变更。改一处要同步四处：契约表、lint 规则、ACL 规则、监控项；只改一处，剩下三处会在某个深夜以故障形式提醒你——上线前把所有主题名改一遍却没动 ACL 的那次，表现就是设备全部掉线、Broker 日志一片拒绝。</p>
+<p>一次主题变更影响六类下游：固件与网关（拼装函数、版本常量、重连重订阅）、服务端订阅（过滤器、解析映射）、ACL 规则、规则引擎（SQL 的 FROM 子句）、库表映射（主题到表 / 字段、分区键）、监控看板（过滤条件与告警）。变更前照着点名，有一类没人认领就缺一环；验证统一是「新旧两边对得上」——新前缀有量、旧前缀不增、越权回执仍是 <code>NotAuthorized</code>。</p>
+<p>存量系统分四步，每步有门槛：<strong>只读盘点</strong>（导出前缀分布、订阅数、保留消息数、ACL 规则数做基线快照，不改线上配置）；<strong>新旧双写</strong>（两边各发一份，窗口覆盖一个完整固件版本的分批推送）；<strong>分批切订阅</strong>（按租户或产品切，看旧前缀订阅数是否下降、消费延迟是否稳定，不稳就停在那批）；<strong>下线旧前缀</strong>（旧前缀订阅数为 0、保留消息清零、ACL 拒绝数为 0、错误率回到基线，四项同时满足才删；回滚就是把订阅切回去，旧 ACL 保留不少于两周）。最容易被跳过的是第一步：没有基线快照，第四步的「清零」就没有对照物。</p>
+<h1 id="七代价反模式值多少钱">七、代价：反模式值多少钱</h1>
+<ul>
+<li><strong>路由表内存</strong>：时间戳层级、超深层级、空层级都让路径数与节点数膨胀。按每订阅约 1.6 KB 估，订阅总量 × 1.6 KB 就是内存去处；比万级实测的 1.34 KB 高，是有意取保守值。幽灵 retained 另占一份。</li>
+<li><strong>匹配与网络</strong>：越权通配符与重叠订阅让单条消息命中大量无关订阅，先吃紧的是 CPU 与派发线程；Payload 藏路由则把无关消息投到客户端再丢。</li>
+<li><strong>变更返工</strong>：换前缀要动六类下游，未做计时实测，只给影响面清单。</li>
+</ul>
+<p>实测环境：EMQX 5.0.26（erts 12.3.2.11）、MQTT 5.0、MQTTnet 5.2.0.1603、.NET 10、本机 127.0.0.1。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219112342560-919047039.png" alt="" loading="lazy"></p>
+<p>这条线可以自己复算：内存量级 ≈ 订阅数 × 单订阅开销，100 万 × 1.6 KB ≈ 1.6 GB，与实测同量级；节点量级 ≈ 订阅数 × 平均深度，100 万条、平均 6 层就是 600 万个节点位置。多一层贵在这里：每条路径都多一个节点，每层多一轮全等比较。</p>
+<p>监控项在第六节那张表里已经列全，这里只说各自的用途：主题总数周环比看的是只增不减的结构；保留消息数与在线设备数的差值，看的是幽灵 retained；订阅总数加一条重连峰值，重连风暴会瞬间顶到配额；单连接配额占用率、通配符占比、单条消息平均命中订阅数，看的是被放大的过滤器；路由条目数这一项，主题涨而路由不涨说明还没有覆盖性订阅，两者同涨说明通配符正在把离散主题变成路由分支；ACL 拒绝次数与明细，看的是有人在试宽通配符或跨设备订阅。阈值按各自平台基线自查。</p>
+<h1 id="八全系列-10-篇关键判据">八、全系列 10 篇关键判据</h1>
+<p>遇到具体现象先在这张表里定位，再回对应篇章看推导。</p>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219112345787-29193027.png" alt="" loading="lazy"></p>
+<p>这张表是「先定位再读」，不是通读。十篇串成一条判据链，任何一环的现象都能顺着「看到 X 就查 Y」找到出处。</p>
+<h1 id="九结论与边界">九、结论与边界</h1>
+<ol>
+<li><strong>反模式是潜伏期故障，不是字符串问题。</strong> 小规模测试正常不代表生产规模正常；七条评审阶段能看见，拦不拦得住取决于 ACL、配额、lint 与下线流程。</li>
+<li><strong>评审要有输入物料、有否决权、有验收人。</strong> 缺一条就退成签字会；「有条件通过」最多带 3 个低风险项，且写明责任人与时间点。</li>
+<li><strong>清单要拆成两半。</strong> 能机器判的进 lint 与 CI，判不了的（隔离是否合理、命中集合是否可接受、并行期是否够）留在会上问。</li>
+<li><strong>上行可以宽，下行必须窄。</strong> 下行 ACL 精确到设备，最容易被忽略，代价也最高。这个宽窄前提是租户段在前两层；如果同一租户内多个产品共用一套凭据，上行也得收到产品层，否则隔离就只剩租户这一级。</li>
+</ol>
+<p>我在评审会上问得最多的五句，基本每次都有一两句能问住人：这条主题去掉设备 ID 还剩几层？这个层级一年后会变吗？这条通配符最大能命中多少主题？换个租户的凭据，这条订阅还能收到数据吗？这条 retained 谁负责清零？</p>
+<p>边界：容量结论的条件是 EMQX 5.0.26 + MQTTnet 5.2.0.1603；共享订阅的组内分发、retained 跨重启存活取决于 Broker 实现与配置，换 Broker 需重测。返工工时与拦截率属影响面推断，未做计时实测。层级上限、订阅配额、报文大小上限是配置相关项，给的是查法不是精确值。</p>
+<h1 id="附录两版协议的可用性对照">附录：两版协议的可用性对照</h1>
+<p><img src="https://img2024.cnblogs.com/blog/386841/202612/386841-20261219112348961-274273915.png" alt="" loading="lazy"></p>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-28 11:28">2026-12-28 11:28</span>&nbsp;
+<a href="https://www.cnblogs.com/hugogoos">IT规划师</a>&nbsp;
+阅读(<span id="post_view_count">49</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24021086);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fhugogoos%2Fp%2F24021086&amp;targetId=24021086&amp;targetType=0" target="_blank">举报</a>
+</div>
+        

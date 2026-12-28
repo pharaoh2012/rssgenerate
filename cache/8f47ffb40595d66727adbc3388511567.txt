@@ -1,0 +1,279 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/doiito/p/24098781" title="发布于 2026-12-28 13:10">
+    
+
+    <span role="heading" aria-level="2">CogniviumDB 接入与工具层深度解析：多协议、多语言、Agent 入口，统一到一套失败关闭的治理边界</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                <div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<h1 id="cogniviumdb-接入与工具层深度解析多协议多语言agent-入口统一到一套失败关闭的治理边界">CogniviumDB 接入与工具层深度解析：多协议、多语言、Agent 入口，统一到一套失败关闭的治理边界</h1>
+<blockquote>
+<p>很多数据库的“接入层”是事后拼上去的：HTTP 一套校验，gRPC 另一套，SDK 各写各的，MCP 再复制一遍。CogniviumDB 的接入与工具层走了一条更严格的路：HTTP/JSON、gRPC、C ABI、Rust 嵌入式、五语言 SDK 与 MCP，最终都汇聚到<strong>同一套协议版本、请求安全上下文、授权 SPI、错误 envelope 与资源边界</strong>之上。这篇文章拆解它是如何做到的，以及为什么这套设计值得你关注。</p>
+</blockquote>
+<hr>
+<h2 id="一为什么值得关注">一、为什么值得关注？</h2>
+<p>如果你正在构建需要暴露给<strong>应用、服务和 AI Agent</strong> 的知识系统，你一定会遇到这些分叉问题：</p>
+<ul>
+<li>协议版本不一致，客户端升级后服务端静默按旧语义执行；</li>
+<li>授权逻辑在每种接入面重复实现，<strong>一处遗漏就成为提权通道</strong>；</li>
+<li>gRPC 流式查询把结果无界缓存到内存，客户端不消费就 OOM；</li>
+<li>SDK 自动重试、自动追页，<strong>调用方失去对一致性语义的控制</strong>；</li>
+<li>MCP 工具白名单形同虚设，或者<strong>审批凭据被写入日志</strong>。</li>
+</ul>
+<p>CogniviumDB 的接入与工具层的核心哲学可以概括为一句话：</p>
+<blockquote>
+<p><strong>显式、失败关闭、可回滚、可审计。协议版本不匹配在业务路由前拒绝；缺失或非法凭据在请求边界失败；分页与会话令牌绑定凭据、租户、策略代际、进程状态与传输会话，不能跨调用方转移；错误、调试输出和 SDK 字符串表示不泄漏凭据、私钥、查询文本或 TLS 材料。</strong></p>
+</blockquote>
+<hr>
+<h2 id="二定位与边界它是什么不是什么">二、定位与边界：它是什么，不是什么</h2>
+<p>接入与工具层位于所有核心业务层之上，承担两类职责：<strong>协议转换</strong>（HTTP/JSON、gRPC、C ABI、MCP stdio、Rust 方法调用汇聚到同一 Engine 与授权模型）与<strong>边界治理</strong>（协议版本、Bearer 凭据、用途与工作区上下文、deadline、请求/响应上限、资源预算、传输绑定、敏感信息脱敏与失败后的资源回收）。</p>
+<p><img alt="mermaid diagram" loading="lazy" data-src="https://img2024.cnblogs.com/blog/3807434/202612/3807434-20261228130639595-675591939.png" class="lazyload"></p>
+<p><strong>它刻意不做的事</strong>（同样重要）：</p>
+<ul>
+<li><strong>不替代授权策略本身</strong>：接入层执行认证、提取上下文、检查能力位与约束，但租户、主体、能力和策略代际由 <code>AuthorizationProvider</code> 或相应的可重载授权实现给出。<strong>它不把单一 API Key 映射当作完整的企业 IAM</strong>；</li>
+<li><strong>不重新定义查询语言或业务规则</strong>：gRPC、C ABI 和 SDK 都复用 v1 JSON/Engine 契约；protobuf 只提供有界流式封装，Arrow C Stream 只改变结果交付格式，<strong>不产生第二套查询语义</strong>；</li>
+<li><strong>不承诺无界能力</strong>：请求体、响应、SQL、分页、流帧、FFI 输入输出、MCP 帧和 JSON 嵌套深度均有限额；<strong>超限时失败关闭或返回可重试的背压错误，而不是默默扩内存</strong>；</li>
+<li><strong>不自动替调用方决定一致性</strong>：SDK 不自动追页、不自动重试写入、不自动刷新 CAS 或推进游标；<strong><code>409</code> 游标错误要求调用方重新决定从头读取还是终止</strong>；</li>
+<li><strong>不把工具适配器当作数据库服务</strong>：<code>cognivium-mcp</code> 不直接打开数据库目录，只通过稳定 HTTP API 访问；<strong>当前仅支持 stdio，远程 transport 在认证、Origin、代理信任与限流门禁完成前保持禁用</strong>。</li>
+</ul>
+<hr>
+<h2 id="三公共线上契约所有接入面共享的规则">三、公共线上契约：所有接入面共享的规则</h2>
+<p>多个接入面共享下列线上规则，避免每种语言或适配器产生分叉：</p>
+<table>
+<thead>
+<tr>
+<th>契约</th>
+<th>规则</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>协议版本</strong></td>
+<td>HTTP 头 <code>x-cognivium-protocol-version</code>，当前值 <code>1</code>。请求省略视为兼容默认；<strong>出现非空且不等于 <code>1</code> 的值在认证前失败</strong>。所有 HTTP 响应回写当前版本。gRPC 遇到不支持的版本以 <code>Unimplemented</code> 拒绝</td>
+</tr>
+<tr>
+<td><strong>认证</strong></td>
+<td>Bearer 凭据使用单个 <code>Authorization</code> 头；<strong>必须是 8 到 16,384 字节的 token-safe ASCII</strong>，且恰好使用 <code>Bearer </code> 前缀。删除治理还需要独立的 <code>x-cognivium-approval-authorization</code></td>
+</tr>
+<tr>
+<td><strong>请求上下文</strong></td>
+<td>可选 <code>x-cognivium-purpose</code> 与 <code>x-cognivium-workspace</code>，每个值 <strong>1 到 128 字节并匹配 <code>[A-Za-z0-9._:-]+</code></strong>；重复头或非法值失败关闭</td>
+</tr>
+<tr>
+<td><strong>错误 envelope</strong></td>
+<td>JSON 错误体包含 <code>code</code>、<code>retryable</code>、<code>message</code>、<code>trace_id</code>（UUID v7）和 <code>details</code>；查询失败可在 <code>details.query_receipt_v1</code> 中附带<strong>不超过 32 KiB</strong> 的紧凑回执</td>
+</tr>
+<tr>
+<td><strong>幂等与分页</strong></td>
+<td>写操作要求调用方提供稳定 <code>Idempotency-Key</code>；读操作不接受无意义的幂等键。分页返回不透明 <code>continuation</code>，<strong>是否结束由 <code>complete</code> 或对应页协议的终态字段决定，而不是由空行决定</strong>。分页游标过期返回带明确代码的 <code>409</code></td>
+</tr>
+<tr>
+<td><strong>缓存与敏感信息</strong></td>
+<td><code>401</code>/<code>403</code>、授权提供方不可用、查询页、SQL 与 gRPC 响应使用 <strong><code>Cache-Control: no-store</code></strong>；<code>401</code> 附带 <code>WWW-Authenticate: Bearer</code>。SDK 的 <code>Debug</code>/字符串表示、错误和日志<strong>不输出 Bearer、请求正文、私钥或证书内容</strong></td>
+</tr>
+</tbody>
+</table>
+<p><strong>只有 <code>Error::Backpressure</code> 会把 <code>retryable</code> 设为 <code>true</code></strong>；其余错误即使调用方可以修正请求，也不会被误标为“稍后重试即可”。</p>
+<hr>
+<h2 id="四httpjson-v1中间件顺序与授权管线">四、HTTP/JSON v1：中间件顺序与授权管线</h2>
+<h3 id="41-中间件从外到内">4.1 中间件从外到内</h3>
+<ol>
+<li><strong><code>protocol_version</code></strong>：检查请求头，决定是否继续；响应统一附带当前版本头；</li>
+<li><strong><code>TraceLayer::new_for_http()</code></strong>：生成 HTTP 层跟踪信息；</li>
+<li><strong><code>CatchPanicLayer::new()</code></strong>：把处理器 panic 转为服务器错误，<strong>避免连接处理线程直接崩溃</strong>；</li>
+<li><strong><code>DefaultBodyLimit::max(max_body_bytes)</code></strong>：请求体硬上限；<code>cogniviumd</code> 默认 2 MiB，hook-trust 轮换路由另用自身更小的专用上限；</li>
+<li><strong>路由处理器及其提取器</strong>：认证、上下文校验、deadline/分页/资源预算、Engine 调用和响应编码。</li>
+</ol>
+<p><code>/health/ready</code> 同时检查数据库 ready、外部代数门禁、授权器可用性、对象安全租户状态和 TLS transport 可用性，<strong>未通过时返回 <code>503</code> 与 <code>not_ready</code></strong>。<code>/metrics</code> 要求 <code>metrics.read</code>，返回数据库、授权和传输三个维度的快照。</p>
+<h3 id="42-授权管线的严格顺序">4.2 授权管线的严格顺序</h3>
+<p><code>Action</code> 定义了 <strong>30 个稳定能力字符串</strong>（<code>knowledge.read</code>、<code>schema.manage</code>、<code>memory.manage</code>、<code>query.execute</code>、<code>deletion.govern</code>、<code>retention.manage</code>、<code>security.policy.manage</code> 等）。请求进入处理器时，授权提取器执行：</p>
+<ol>
+<li>从明确的 <code>Authorization</code> 头解析唯一 Bearer 凭据，<strong>拒绝缺失、重复或不符合 token-safe ASCII 的值</strong>；</li>
+<li>从 <code>x-cognivium-purpose</code> / <code>x-cognivium-workspace</code> 读取可选上下文，<strong>拒绝重复或非法字符</strong>；</li>
+<li>以当前 action 构造 <code>RequestSecurityContext</code>，确定资源域并交给 <code>authorizer.authorize(...)</code>；</li>
+<li>生成 <code>AuthorizedPrincipal</code>，包含租户、主体、有效能力位图、策略代际、上下文摘要、可选凭据到期时间和<strong>绑定后的传输会话身份</strong>。上下文摘要绑定数据库身份、授权器代际、mTLS/SPIFFE 身份、TLS 叶证书指纹等要素，<strong>使同一 Bearer 不能跨不同数据库或传输会话复用</strong>；</li>
+<li><strong>在读取请求体之前完成授权</strong>；处理器随后才解析 JSON 或 protobuf 请求体。<strong>未授权请求不会触发业务解析和大对象分配</strong>。</li>
+</ol>
+<p><img alt="mermaid diagram" loading="lazy" data-src="https://img2024.cnblogs.com/blog/3807434/202612/3807434-20261228130642943-1726007016.png" class="lazyload"></p>
+<p><strong>删除治理路由使用双主体提取器</strong>：主 Bearer 来自 <code>Authorization</code>，审批 Bearer 来自 <code>x-cognivium-approval-authorization</code>。<strong>两者必须属于同一租户、不同主体、同一策略代际</strong>，并在同一授权器快照下通过 <code>authorize_pair</code>；任一条件不满足都返回 <code>403</code>。<strong>授权器不可用时返回 <code>AUTHORIZATION_PROVIDER_UNAVAILABLE</code> 并附带 <code>no-store</code>，而不是退化为允许</strong>。</p>
+<hr>
+<h2 id="五grpc-流式查询帧所有权与背压">五、gRPC 流式查询：帧所有权与背压</h2>
+<h3 id="51-两条-grpc-路径">5.1 两条 gRPC 路径</h3>
+<p>gRPC 使用两个独立的 protobuf 服务：<code>QueryService.StreamPages</code>（服务端流式分页）与 <code>SqlService.Execute</code>（一元受限只读 SQL）。<strong>gRPC 路由只接受 HTTP/2</strong>，<code>content-type</code> 必须为 <code>application/grpc</code> 或 <code>application/grpc+proto</code>；若出现 <code>grpc-encoding</code>，<strong>只允许 <code>identity</code></strong>。请求体采用标准 gRPC 五字节前缀，<strong>长度必须与声明精确匹配</strong>。</p>
+<p><code>grpc-timeout</code> <strong>只允许单个值</strong>，支持 <code>H/M/S/m/u/n</code> 单位；<strong>它与客户端/服务端预算取最早截止点</strong>。所有错误通过 HTTP/2 trailers 的 <code>grpc-status</code> 返回，<strong>只有白名单中的资源代码会作为 <code>grpc-message</code> 暴露</strong>。</p>
+<h3 id="52-流式分页的背压与资源所有权">5.2 流式分页的背压与资源所有权</h3>
+<p><code>StreamPages</code> 当前要求请求经过<strong>对象安全启用路径</strong>（否则返回 <code>FAILED_PRECONDITION</code>），并需要 TLS 传输会话与 <code>query.execute</code> 能力。它的实现是一个<strong>受门控的后台页生产任务 + HTTP body 流</strong>：</p>
+<ul>
+<li><strong>工作门控</strong>：全局分页工作信号量，<strong>容量取可用并行度的二分之一并封顶为 16</strong>，避免查询流占满所有执行线程；</li>
+<li><strong>单页排队</strong>：每个流只通过<strong>容量为 1</strong> 的 mpsc 通道向发送端排队一页，生产者必须等待前一帧被 HTTP/2 层取走，<strong>从而把客户端消费速度反向传播为背压，而不是无限缓存页面</strong>；</li>
+<li><strong>帧所有权</strong>：每一页先构造包含编码字节、<strong>内存预留（<code>MemoryReservation</code>）</strong>、wire witness 和期限的 <code>FrameOwner</code>。<strong>只有 readiness 与查询 witness 复核通过后，才把数据帧交给 HTTP/2；若复核失败、期限耗尽或 body 被 drop，<code>PendingFrame</code> 会回滚页面会话并释放预留</strong>；</li>
+<li><strong>续页会话清理</strong>：生产者跟踪最新和前一页的 continuation token，下一帧产生后旧 token 被替换；<strong>流 drop 时取消当前及前一页会话</strong>，防止放弃的流继续占用查询页容量；</li>
+<li><strong>截止时间与完成</strong>：总期限覆盖请求解析、帧生产、工作信号量等待、客户端消费和发送。<strong>成功流在发送带有 <code>complete</code> 的最后一页后送出 <code>grpc-status: 0</code>；客户端必须同时看到该页完成标记和最终状态 <code>0</code> 才能判定成功</strong>。</li>
+</ul>
+<p><img alt="mermaid diagram" loading="lazy" data-src="https://img2024.cnblogs.com/blog/3807434/202612/3807434-20261228130644605-307451837.png" class="lazyload"></p>
+<p><strong>这种结构把“结果正确性”与“传输背压”放在同一个所有权对象里</strong>：业务数据不能脱离资源预算被复制到无界队列，取消或断连也不会留下可被再次利用的分页能力。</p>
+<h3 id="53-受限只读-sql">5.3 受限只读 SQL</h3>
+<p>SQL 由 <code>sql</code> feature 控制。<strong>请求上限</strong>：<code>deadline_ms</code> 1–30,000 ms，<code>max_rows</code> 1–10,000，<strong>SQL 文本上限 16 KiB</strong>。<strong>只读边界</strong>：拒绝 <code>COPY</code>、文件 I/O、<code>read_csv</code>、DDL、切换租户与不支持的会话参数。<strong>额外资源域</strong>：请求携带 <code>retrieval</code> 时需要 <code>retrieval.execute</code>，携带 <code>graph</code> 时需要 <code>semantic.read</code>；<strong>启用对象策略时，SQL 不接受这两种额外输入，而是通过受治理的 SQL 路径执行</strong>。</p>
+<hr>
+<h2 id="六c-abi句柄缓冲区与安全会话">六、C ABI：句柄、缓冲区与安全会话</h2>
+<p>C ABI 当前版本为 <strong>v1.9</strong>。核心模型：</p>
+<ul>
+<li><strong>句柄</strong>：<code>CogniviumHandle</code> 是注册表中的<strong>非零、单调且不复用</strong>的 64 位标识。注册表<strong>最多保留 4,096 项</strong>；<code>close</code> 移除句柄并使后续操作返回 <code>INVALID_HANDLE</code>；</li>
+<li><strong>缓冲区</strong>：<code>CogniviumBuffer</code> 包含数据指针、长度和 <code>allocation_id</code>；<strong>调用方必须对非空输出调用 <code>buffer_free</code> 恰好一次</strong>。全局<strong>最多保留 65,536 个输出缓冲区，总量上限 512 MiB</strong>；<code>RESOURCE_EXHAUSTED</code> 提示降低并发或先释放旧缓冲区；</li>
+<li><strong>输入/输出上限</strong>：打开配置 64 KiB；单次 execute 输入 <strong>16 MiB</strong>；单次结果 <strong>64 MiB</strong>；进程级在途输入总预算 <strong>256 MiB</strong>。<strong>输入被复制进清零的 <code>OwnedInput</code> 后才解析，避免持有调用方指针或保留未清零容量</strong>；</li>
+<li><strong>状态码</strong>：<code>OK=0</code>、<code>INVALID_ARGUMENT=1</code>、<code>INVALID_HANDLE=2</code>、<code>INVALID_OPERATION=3</code>、<code>DATABASE_ERROR=4</code>、<code>INVALID_BUFFER=5</code>、<code>INTERNAL_ERROR=6</code>、<code>RESOURCE_EXHAUSTED=7</code>、<code>PANIC=255</code>。<strong>每个导出函数都用 <code>catch_unwind</code> 包裹；生产构建使用 <code>panic=abort</code>，因此 panic 不会跨越 C 边界展开</strong>。</li>
+</ul>
+<p><strong>操作 ID 1 到 28</strong> 覆盖查询、写入、GraphRAG、Resource CRUD、Memory CRUD/列表/搜索/清理、outbox/ack、删除记录与 hold、Memory 反馈/审核/裁决/合并等；<strong>v1.9 在尾部增加 26 到 28 的反馈裁决及查询操作，旧的 1 到 25 保持数值和语义稳定</strong>。</p>
+<p><strong>安全会话的分层</strong>：普通打开不启用对象安全写入治理；<strong>带安全锚的打开要求 <code>api_keys</code> 与绝对路径 <code>security_anchor_control_file</code> 同时提供</strong>，此时 Resource upsert/delete 要求 <code>initiator_bearer_token</code>，删除 hold 建立/解除<strong>要求同时提供 <code>initiator_bearer_token</code> 与 <code>approval_bearer_token</code></strong>，由 Engine 和 API 授权层执行与 HTTP 路由相同的双主体、同租户、异主体、同策略代际检查。<strong>主体、租户、authority 和 policy generation 均从凭据与会话派生，不会接受 body 中的提权字段</strong>。</p>
+<p><code>cognivium_v1_query_arrow</code> 打开一个<strong>认证的 Arrow C Stream</strong>，<strong>每次 <code>get_next</code> 都重新认证原始 Bearer</strong>，并最多返回一个受治理批次。<strong>每个返回的 <code>ArrowArray</code> 必须独立释放，即使它已经在 <code>stream.release</code> 或 <code>close</code> 之后</strong>。</p>
+<hr>
+<h2 id="七五语言-sdk共享契约与显式分页">七、五语言 SDK：共享契约与显式分页</h2>
+<p>Rust、Go、Java、Python、TypeScript 五个客户端共享同一套 HTTP/JSON v1 契约：</p>
+<ul>
+<li><strong>发送并校验协议版本头</strong>；<strong>响应缺少协议版本或版本不匹配会被视为协议错误</strong>；</li>
+<li><strong>默认只允许 HTTPS，禁止重定向，不自动重试非幂等调用</strong>；只有调用方显式允许时才可在 loopback 地址使用 HTTP；</li>
+<li><strong>共享 <code>sdk/contract</code> 中的路径转义、错误 envelope、未知字段保真、分页、SQL、保留管理与 C ABI 清单</strong>；各语言用同一组 Golden fixture 做线格式和边界验证；</li>
+<li><strong>Bearer token、<code>Authorization</code> 值和请求正文不会出现在 SDK 对象的字符串表示、Debug 输出或错误文本中</strong>。</li>
+</ul>
+<p><strong>分页 helper 的铁律</strong>：</p>
+<ul>
+<li><code>query_page</code> 固定调用 <code>POST /v1/query/pages</code> 且<strong>不发送幂等键</strong>；</li>
+<li><strong>续页只发送不透明 <code>continuation</code>，不得再次指定 execution 策略</strong>；SDK <strong>不解析、记录或跨进程保存分页能力</strong>；</li>
+<li><strong><code>complete</code> 是终止依据，而非空 <code>rows</code></strong>；未完成的流式页可能返回 <code>total_rows: null</code>；</li>
+<li><strong><code>409</code> 搭配 <code>QUERY_PAGE_EXPIRED</code> 表示 TTL、回收、租户或服务进程变化导致会话失效，调用方必须从头开始完整查询，不能把旧页与新页拼接</strong>；</li>
+<li>Schema catalog 与语义派生分页同样<strong>保持原 <code>limit</code>、<code>maximum_output_bytes</code> 与 <code>deadline_ms</code></strong>；<code>409</code> 不自动重试或切换代际。</li>
+</ul>
+<p><strong>写入、SQL、索引与保留管理 helper</strong> 采用“<strong>原样映射、显式幂等</strong>”原则：需要幂等的写操作<strong>强制调用方提供稳定的原始 <code>Idempotency-Key</code></strong>（长度 1–64），读操作拒绝无意义的幂等键。<strong>SDK 不会自动生成重试键或在超时后重放</strong>。</p>
+<hr>
+<h2 id="八mcp默认只读白名单与私有双审批流">八、MCP：默认只读、白名单与私有双审批流</h2>
+<p><code>cognivium-mcp</code> 是一个 <strong>stdio MCP 服务器</strong>，不直接打开数据库目录，而是复用 Rust SDK 通过稳定 HTTP API 与 <code>cogniviumd</code> 通信。它要求客户端支持 MCP 协议修订 <strong><code>2026-07-28</code></strong> 的 <code>server/discover</code> 与逐请求 <code>_meta</code> 协商。</p>
+<h3 id="81-工具白名单与默认只读">8.1 工具白名单与默认只读</h3>
+<p><strong>默认工具全部只读，共五个</strong>：<code>cognivium_query</code>、<code>cognivium_graph_rag</code>、<code>cognivium_memory_search</code>、<code>cognivium_memory_feedback_search</code>、<code>cognivium_semantic_export</code>。提供三个只读 MCP 资源用于启动诊断。<strong>部署者必须通过 <code>--tools</code> 传入精确 allowlist；不在 allowlist 中的工具不会出现在能力目录中，也不会被执行</strong>。</p>
+<p><strong>写入类、保留/审计管理类与删除治理类工具全部默认关闭，必须显式启用</strong>。写入工具每次调用必须提供调用方生成的稳定 <code>idempotency_key</code>；<strong>subject 与 authority 始终取自绑定 token，而不是工具参数</strong>。审计工具必须提供 <code>expected_tenant</code> 用于核对响应租户，<code>after_seq</code>/<code>through_seq</code> 使用规范十进制字符串；<strong>不自动重试或推进游标</strong>。<strong>scrub 是 fresh 只读物理检查，不接受 key/approval，不缓存或重放成功，断连不代表后台检查已停止</strong>。</p>
+<h3 id="82-限额与背压">8.2 限额与背压</h3>
+<table>
+<thead>
+<tr>
+<th>参数</th>
+<th>默认值</th>
+<th>语义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>MAX_REQUEST_BYTES</code></td>
+<td>4 MiB</td>
+<td>单个 stdio 帧和上游请求上限</td>
+</tr>
+<tr>
+<td><code>MAX_RESULT_BYTES</code></td>
+<td>1 MiB（最大 16 MiB）</td>
+<td>完整 tool result 上限</td>
+</tr>
+<tr>
+<td><code>MAX_CONCURRENT_REQUESTS</code></td>
+<td>32</td>
+<td>上游绑定请求的硬准入；<strong>无等待队列</strong></td>
+</tr>
+<tr>
+<td><code>MAX_CONCURRENT_APPROVAL_RESOLVES</code></td>
+<td>8（1–64）</td>
+<td>独立审批解析准入</td>
+</tr>
+</tbody>
+</table>
+<p><strong>并发请求槽满时 tool 立即返回可重试的 <code>SERVER_BUSY</code>，动态 health 返回协议错误，不建立等待队列</strong>；客户端应使用有界退避，而不是无界并发重放。<strong>Bearer token 只能从 <code>--token-env</code> 指定的环境变量读取，不能作为命令行参数传入</strong>。</p>
+<h3 id="83-私有双审批流审批凭据永不进入工具参数">8.3 私有双审批流：审批凭据永不进入工具参数</h3>
+<p>建立或解除删除保留使用<strong>独立的双主体治理通道</strong>。模型只提交删除 ID、原始请求对象和 opaque 审批引用；<strong>主 Bearer 来自环境变量，独立审批 Bearer 只能由管理员权限的私有 grant 文件提供，不能出现在 tool 参数、MCP <code>_meta</code>、URL、日志或响应中</strong>。</p>
+<p><img alt="mermaid diagram" loading="lazy" data-src="https://img2024.cnblogs.com/blog/3807434/202612/3807434-20261228130646934-460312488.png" class="lazyload"></p>
+<p><strong>授权文件在启动时读取一次，运行中不热更新</strong>；替换后需要受控重启。<strong>同一引用只能在有效期内重试完全相同的请求</strong>，最终幂等与冲突仍由数据库 revision CAS 裁决；<strong>MCP 不自动刷新审批或重放不同请求</strong>。</p>
+<hr>
+<h2 id="九当前状态与开放门禁production-preview-的诚实清单">九、当前状态与开放门禁：Production Preview 的诚实清单</h2>
+<p>README 将当前阶段明确标为 <strong>Production Preview — not GA and not a turnkey certified production release</strong>，并将“SDKs / C ABI / MCP / gRPC”整体列为 <strong>Partial</strong>。项目社区规模尚小，但文档与验证框架在持续产出，适合早期关注和反馈。</p>
+<table>
+<thead>
+<tr>
+<th>接入面</th>
+<th>当前状态</th>
+<th>已实现与仍需补齐</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>HTTP/JSON v1</strong></td>
+<td>已实现并进入软件验证范围</td>
+<td>路由、协议头、授权上下文、错误 envelope、分页与运维接口存在；整体安全/存储/保留仍受上层 Partial 门禁约束</td>
+</tr>
+<tr>
+<td><strong>gRPC 查询/SQL</strong></td>
+<td>Partial</td>
+<td>有界 <code>StreamPages</code> 与可选一元 SQL 已实现并有专项验证；<strong>持久 cgroup 负载、P50/P99、连接规模和 24 小时 soak 仍开放</strong></td>
+</tr>
+<tr>
+<td><strong>嵌入式 Rust / C ABI</strong></td>
+<td>Partial</td>
+<td>Rust API 完整可用；C ABI v1.9 覆盖 28 个操作与 Arrow C Stream，但<strong>管理面导出、跨版本消费者 fixture、Valgrind 和长 ABI soak 未完成</strong></td>
+</tr>
+<tr>
+<td><strong>五语言 SDK</strong></td>
+<td>Partial</td>
+<td>共享契约、分页、SQL、索引、保留 helper 在已声明切片内通过；<strong>完整类型化响应、所有管理端点、长期兼容矩阵、包签名/SBOM/发布仍未全部关闭</strong></td>
+</tr>
+<tr>
+<td><strong>MCP</strong></td>
+<td>Partial</td>
+<td>stdio、默认只读工具、白名单、写/保留/审计工具、双审批与 TLS/mTLS 已有实现和专项验证；<strong>远程 transport 仍在认证、Origin、代理信任与限流门禁完成前禁用</strong></td>
+</tr>
+<tr>
+<td><strong>守护进程与运维</strong></td>
+<td>Partial</td>
+<td><code>serve</code>/加密服务、备份恢复、检查点、复制与运维命令可用；<strong>完整加密/保留生命周期、自动故障转移和整体生产认证仍在推进</strong></td>
+</tr>
+</tbody>
+</table>
+<p><strong>开放门禁</strong>包括：完整 SDK 类型化与管理面覆盖、长期兼容与供应链（包签名/SBOM）、C ABI 生产完备性（Valgrind/泄漏扫描与长 soak）、gRPC 生产性能与长稳、MCP 远程传输、原生 ARM64 运行时与独立安全审计，以及上层数据路径的物理 HDD/断电/ENOSPC 认证。</p>
+<hr>
+<h2 id="十为什么值得支持这个项目">十、为什么值得支持这个项目</h2>
+<p>读完这份文档，你会看到一种<strong>罕见的多接入面工程纪律</strong>：</p>
+<ul>
+<li><strong>认证与授权在读取请求体之前完成</strong>——未授权请求不会触发业务解析和大对象分配；</li>
+<li><strong>上下文摘要绑定数据库身份、授权器代际、mTLS/SPIFFE 身份与 TLS 叶证书指纹</strong>——<strong>同一 Bearer 不能跨不同数据库或传输会话复用</strong>；</li>
+<li><strong>gRPC 流式分页的帧所有权把结果正确性与传输背压放在同一个对象里</strong>——取消或断连不会留下可被再次利用的分页能力；</li>
+<li><strong>C ABI 的输入被复制进清零的 <code>OwnedInput</code> 后才解析</strong>，<strong>输出缓冲区释放后结构被清零</strong>，<strong>panic 不会跨越 C 边界展开</strong>；</li>
+<li><strong>SDK 不自动追页、不自动重试、不自动刷新 CAS</strong>——<strong><code>409</code> 要求调用方重新决定从头读取还是终止</strong>；</li>
+<li><strong>MCP 的审批凭据只能来自私有 grant 文件</strong>，<strong>不能出现在 tool 参数、<code>_meta</code>、URL、日志或响应中</strong>；</li>
+<li><strong>默认只读、工具白名单、显式幂等、<code>no-store</code> 与 <code>trace_id</code></strong> 构成了可审计的调用边界。</li>
+</ul>
+<p>如果你在做：</p>
+<ul>
+<li><strong>多协议 API 网关</strong>（HTTP + gRPC + FFI 统一治理）</li>
+<li><strong>AI Agent 工具接入</strong>（MCP 白名单、审批流、stdio 帧安全）</li>
+<li><strong>SDK 设计与跨语言契约</strong>（分页语义、错误保真、不自动重试）</li>
+<li><strong>嵌入式数据库的 C ABI 边界</strong>（句柄、缓冲区、panic 隔离、安全会话）</li>
+</ul>
+<p>CogniviumDB 的接入与工具层设计值得你深入研究。</p>
+<p>👉 <strong>项目地址：<a href="https://github.com/doiito/CogniviumDB" target="_blank" rel="noopener nofollow">https://github.com/doiito/CogniviumDB</a></strong><br>
+👉 <strong>接入与工具层技术文档：<a href="https://github.com/doiito/CogniviumDB/blob/main/docs/wiki/ACCESS_TOOLING_OVERVIEW.md" target="_blank" rel="noopener nofollow">https://github.com/doiito/CogniviumDB/blob/main/docs/wiki/ACCESS_TOOLING_OVERVIEW.md</a></strong></p>
+<p>如果这套设计对你有启发，欢迎 <strong>star</strong> 支持，也欢迎参与讨论与贡献。Production Preview 阶段的反馈尤为宝贵——尤其是你在真实负载下遇到的 gRPC 流背压、C ABI 缓冲区生命周期、SDK 分页语义、MCP 工具白名单与双审批流相关问题。</p>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0.0006944444444444445" data-date-updated="2026-12-28 13:11">2026-12-28 13:10</span>&nbsp;
+<a href="https://www.cnblogs.com/doiito">doiito</a>&nbsp;
+阅读(<span id="post_view_count">26</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24098781);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fdoiito%2Fp%2F24098781&amp;targetId=24098781&amp;targetType=0" target="_blank">举报</a>
+</div>
+        

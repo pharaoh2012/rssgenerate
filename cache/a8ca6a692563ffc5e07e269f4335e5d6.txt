@@ -1,0 +1,440 @@
+
+	<h1 class="postTitle"><a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/yinjia/p/24046717" title="发布于 2026-12-28 13:15">
+    
+
+    <span role="heading" aria-level="2">【高阶语法篇16-并发与异步编程】线程池与进程池：`concurrent.futures` 高性能调度实战</span>
+    
+
+</a>
+</h1>
+	<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>上一篇把 GIL 和选型讲清了：IO 等在「等」，用线程；CPU 在「算」，用进程。</p>
+<p>但真动手写，手搓 <code>threading.Thread</code> 或 <code>multiprocessing.Process</code> 很啰嗦：建线程、<code>start()</code>、<code>join()</code>、收集返回值、接住异常、取消没跑的任务、控制并发数……每个脚本都要重写一遍。</p>
+<p>标准库 <code>concurrent.futures</code> 把这些琐事收进了一个统一接口：<strong><code>ThreadPoolExecutor</code> 和 <code>ProcessPoolExecutor</code> 用的是同一套 <code>submit</code> / <code>map</code> / <code>Future</code> / <code>wait</code> API</strong>——换线程和换进程，几乎只改一个类名。</p>
+<p>这一篇把四件事讲透：</p>
+<ul>
+<li><code>submit</code> 返回的 <code>Future</code> 到底是什么、怎么取结果、怎么取消；</li>
+<li><code>map</code>、<code>as_completed</code>、<code>wait</code> 三种拿结果的方式分别适合什么场景；</li>
+<li>线程池和进程池的参数怎么定（<code>max_workers</code>、<code>chunksize</code>、<code>with</code> 的退出语义）；</li>
+<li>五个只在工程里才会踩到的坑。</li>
+</ul>
+<p>配套源码在 <code>03_async_await/</code>，两个文件都能直接跑：</p>
+<pre><code class="language-bash">cd 03_async_await
+python demo_07_futures_basic.py
+python demo_08_futures_pitfalls.py
+</code></pre>
+<blockquote>
+<p>环境：Python 3.11+（<code>shutdown(cancel_futures=True)</code>、<code>ThreadPoolExecutor</code> 线程 daemon 语义等均按 3.11+ 说明）。本文实测输出来自 Python 3.13.14（Windows 64 位，22 核 CPU），耗时数据随机器负载波动 ±0.05s 左右。</p>
+</blockquote>
+<hr>
+<h2 id="一先看懂模型submit-返回一张取货单">一、先看懂模型：<code>submit</code> 返回一张取货单</h2>
+<p><code>demo_07_futures_basic.py</code> 的第一个函数 <code>demo_threadpool_io()</code> 是最小用法——4 个各等 0.2s 的任务：</p>
+<pre><code class="language-python">def _io_task(_):
+    time.sleep(0.2)
+    return "ok"
+
+# BAD：串行，等完一个再等下一个
+for i in range(4):
+    _io_task(i)
+
+# GOOD：4 个线程同时等，总耗时约等于一个任务
+with ThreadPoolExecutor(max_workers=4) as ex:
+    results = list(ex.map(_io_task, range(4)))
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[1] IO 密集 4 个任务（各 0.2s）：串行 vs ThreadPoolExecutor(4).map
+  BAD  串行      = 0.80s
+  GOOD 线程池(4) = 0.20s，map 结果按输入顺序 = ['ok', 'ok', 'ok', 'ok']
+</code></pre>
+<p>从 0.80s 到 0.20s。但在用 <code>map</code> 之前，先花一分钟把 <code>submit</code> 的工作模型看明白——后面所有用法都是它的组合：<br>
+<img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261222154639484-1619403452.png" alt="image" loading="lazy"><br>
+一次 <code>ex.submit(task, arg)</code> 发生五件事：</p>
+<ol>
+<li><strong>主线程</strong>把任务和参数交出去，<strong>立刻</strong>拿到一个 <code>Future</code> 对象（可以理解成取货单），主线程不等结果，可以继续提交下一个；</li>
+<li>任务进入<strong>任务队列</strong>，等一个空闲 worker；</li>
+<li>线程池里是 <strong>worker 线程</strong>，进程池里是 <strong>worker 子进程</strong>，它从队列取出任务执行；</li>
+<li>执行完，把<strong>返回值或异常</strong>写进这个 <code>Future</code>；</li>
+<li>主线程用 <code>future.result()</code> 取货：已经完成就直接返回；还没完成就<strong>阻塞等待</strong>；任务里抛了异常，<code>result()</code> 会把异常重新抛出来。</li>
+</ol>
+<p><code>Future</code> 有四个状态：</p>
+<table>
+<thead>
+<tr>
+<th>状态</th>
+<th>含义</th>
+<th>怎么进入</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>PENDING</code></td>
+<td>在队列里排队，还没被 worker 取走</td>
+<td><code>submit</code> 后</td>
+</tr>
+<tr>
+<td><code>RUNNING</code></td>
+<td>worker 正在执行</td>
+<td>worker 从队列取到任务</td>
+</tr>
+<tr>
+<td><code>FINISHED</code></td>
+<td>执行结束，结果或异常已写入</td>
+<td>正常返回 / 抛异常</td>
+</tr>
+<tr>
+<td><code>CANCELLED</code></td>
+<td>被取消，不会执行</td>
+<td>排队时调用 <code>cancel()</code> 返回 <code>True</code></td>
+</tr>
+</tbody>
+</table>
+<p>所以看并发程序，不要只盯着线程 / 进程本身，先看 <strong>Future 什么时候从 PENDING 走到 FINISHED</strong>——<code>as_completed</code>、<code>wait</code>、<code>result(timeout)</code> 都是围绕这个状态做文章。</p>
+<hr>
+<h2 id="二map-保序-vs-submit--as_completed-按完成顺序">二、<code>map</code> 保序 vs <code>submit + as_completed</code> 按完成顺序</h2>
+<p><code>ex.map(fn, items)</code> 是最省事的写法：提交一批、按<strong>输入顺序</strong>返回结果，而且迭代时是「按位置逐个取货」，不用自己管 Future。看 <code>demo_submit_as_completed()</code> 的对照——三条延迟不同的用例：</p>
+<pre><code class="language-python">CASES = (("TC-001", 0.30), ("TC-002", 0.10), ("TC-003", 0.20))
+
+def _request(case_id, delay):
+    time.sleep(delay)
+    return f"{case_id}:200"
+</code></pre>
+<pre><code class="language-python"># map：按输入顺序返回，总耗时等于最慢的那一条
+ordered = list(ex.map(_request, [c for c, _ in CASES], [d for _, d in CASES]))
+
+# as_completed：按完成顺序返回，每完成一个处理一个
+future_map = {ex.submit(_request, cid, delay): cid for cid, delay in CASES}
+finished = []
+for future in as_completed(future_map):
+    finished.append(future_map[future])   # 用 future 反查 case_id
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[2] map 保序 vs submit + as_completed 按完成顺序：三条延迟不同的用例
+  GOOD map 保序（0.30s）= ['TC-001:200', 'TC-002:200', 'TC-003:200']
+  GOOD as_completed 完成顺序（0.30s）= ['TC-002', 'TC-003', 'TC-001']
+</code></pre>
+<p>注意两件事：</p>
+<ul>
+<li><code>map</code> 支持传多个可迭代对象：<code>ex.map(fn, [c for c, _ in CASES], [d for _, d in CASES])</code> 等价于对 <code>CASES</code> 里的 <code>(case_id, delay)</code> 逐个 <code>fn(*pair)</code>；结果列表和输入下标一一对应，哪怕 TC-002 先跑完，它也排在下标 1；</li>
+<li><code>as_completed</code> 返回的迭代器<strong>每完成一个就产出一个 Future</strong>，顺序是 <code>TC-002 (0.10s) → TC-003 (0.20s) → TC-001 (0.30s)</code>。但它不告诉你这个 Future 对应哪条用例——必须自己准备 <code>future_map</code> 用 Future 反查 <code>case_id</code>，不能靠位置。</li>
+</ul>
+<p><img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261222154703183-1999397783.png" alt="image" loading="lazy"><br>
+第三种是 <code>wait()</code>：它不返回结果，只返回「哪些完成了、哪些还没」：</p>
+<pre><code class="language-python">done, pending = wait(pending, return_when=FIRST_COMPLETED)
+</code></pre>
+<p><code>demo_wait_first_completed()</code> 用 <code>while pending</code> 循环，每完成一条就处理一条：</p>
+<pre><code class="language-text">[5] wait(FIRST_COMPLETED)：每完成一条就处理一条，适合实时推进度
+  GOOD 处理顺序 = ['TC-002', 'TC-003', 'TC-001']
+  对比：wait() 默认 return_when=ALL_COMPLETED，会等全部结束才返回
+</code></pre>
+<p>三者的选型一句话：</p>
+<ul>
+<li><strong>结果要和输入一一对位</strong>（批量报表、按顺序入库）→ <code>map</code>；</li>
+<li><strong>完成一个处理一个、还要逐条容错</strong>（推进度、边跑边写报告）→ <code>submit + as_completed</code>；</li>
+<li><strong>想自己控制批次</strong>（比如先跑 10 个、按完成情况动态补任务）→ <code>submit + wait</code>。</li>
+</ul>
+<p>还要记住 <code>map</code> 的一个限制：<strong>它是按位置吐结果的，迭代到失败的那一条时抛异常，后面的结果就拿不到</strong>——第六节坑 1 会看到。</p>
+<hr>
+<h2 id="三future看状态超时取消">三、Future：看状态、超时、取消</h2>
+<p><code>demo_future_state()</code> 把 Future 常用的三个动作演示了一遍。线程池只有一个 worker，先提交一个 0.3s 的慢任务，再提交一个排队任务：</p>
+<pre><code class="language-python">with ThreadPoolExecutor(max_workers=1) as ex:
+    running = ex.submit(time.sleep, 0.3)
+    queued = ex.submit(time.sleep, 0.1)
+
+    running.done()                    # False
+    running.result(timeout=0.05)      # 等 0.05s 还没完成 -&gt; TimeoutError
+    running.cancel()                  # False：已经在运行，取消不了
+    queued.cancel()                   # True：还在排队，取消成功
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[3] Future 状态：result(timeout) 会抛超时；cancel() 只对排队中的任务有效
+  刚提交: running.done() = False
+  running.result(timeout=0.05) -&gt; TimeoutError（0.05s 内还没跑完）
+  BAD  running.cancel() = False（已在运行）
+  GOOD queued.cancel()  = True（还在排队）
+  queued.cancelled() = True，running.done() = False
+</code></pre>
+<p>几个容易混的点：</p>
+<ul>
+<li><strong><code>done()</code></strong>：只要任务结束（完成、抛异常、被取消）都返回 <code>True</code>，不关心成功没成功；</li>
+<li><strong><code>cancelled()</code></strong>：专门判断是不是被取消；</li>
+<li><strong><code>cancel()</code></strong>：只在任务还处于 <code>PENDING</code>（排队中）时返回 <code>True</code>；已经 <code>RUNNING</code> 的返回 <code>False</code>。<strong>它取消不了正在运行的任务</strong>——线程池和进程池都没有「强行杀线程」的能力，想要超时中断，只能用 <code>asyncio.wait_for</code>（第 14 篇）或给任务自己加取消检查；</li>
+<li><strong><code>result(timeout=...)</code></strong>：超时抛 <code>TimeoutError</code>，但<strong>任务还在继续跑</strong>，不会因此停止。<code>result()</code> 不带超时会一直阻塞到任务结束——批量任务里建议总是带超时，或者用 <code>as_completed</code> 做异步收集；</li>
+<li>对已取消的 Future 调 <code>result()</code>，会抛 <code>concurrent.futures.CancelledError</code>（继承自 <code>Exception</code>，注意和 <code>asyncio.CancelledError</code> 不是一个类）。</li>
+</ul>
+<h2 id="四进程池cpu-密集的正确打开方式">四、进程池：CPU 密集的正确打开方式</h2>
+<p><code>concurrent.futures</code> 的进程池接口和线程池一模一样，只换类名。<code>demo_processpool_cpu()</code> 用 4 个各约 0.25s 的纯计算任务做对照：</p>
+<pre><code class="language-python">def _cpu_task(n):
+    total = 0
+    for i in range(n):
+        total += i
+    return total
+</code></pre>
+<pre><code class="language-python"># 串行
+[_cpu_task(n) for _ in range(4)]
+
+# BAD：4 个线程抢一把 GIL
+with ThreadPoolExecutor(max_workers=4) as ex:
+    list(ex.map(_cpu_task, [n] * 4))
+
+# GOOD：4 个核同时算；先预热，再计时
+with ProcessPoolExecutor(max_workers=4) as ex:
+    list(ex.map(_cpu_task, [n] * 4))          # 预热 4 个 worker
+    list(ex.map(_cpu_task, [n] * 4))          # 计时这一轮
+</code></pre>
+<p>实际输出：</p>
+<pre><code>[4] CPU 密集 4 个任务（每个约 0.25s）：线程池没加速，进程池按核数并行
+  串行            = 0.99s
+  BAD  ThreadPool(4)  = 0.97s  &lt;- 4 个线程抢一把 GIL
+  GOOD ProcessPool(4) = 0.27s  &lt;- 4 个核同时算（已预热）
+</code></pre>
+<p><img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261222154813597-1978294002.png" alt="image" loading="lazy"><br>
+把 IO 密集的对比也放进同一张图，结论就很清楚：</p>
+<ul>
+<li><strong>IO 密集</strong>（4 个 0.2s 等待）：串行 0.80s，线程池 0.20s，进程池 0.20s <strong>但另加 0.7s 起的启动成本</strong> → 用线程池；</li>
+<li><strong>CPU 密集</strong>（4 个 0.25s 计算）：串行 0.99s，线程池 0.97s，进程池 0.27s → 用进程池。</li>
+</ul>
+<p>进程池有两个线程池没有的成本，必须提前知道：</p>
+<ol>
+<li><strong>启动成本</strong>：Windows 上创建一个 4 worker 的 <code>ProcessPoolExecutor</code> 要 0.7s 到 2s，每个子进程都要重启解释器、import 模块。所以进程池一定要<strong>复用</strong>（模块级创建或服务启动时建一次），不要每个请求新建；单个任务也要足够大（几十毫秒以上）才划得来。</li>
+<li><strong>数据要 pickle</strong>：任务函数必须是模块顶层的普通函数，参数和返回值要能序列化；数据大的时候，来回拷贝的代价可能吃掉并行收益。任务特别多而且都很小时，还要设 <code>chunksize</code>（见坑 5）。</li>
+</ol>
+<p><code>max_workers</code> 怎么设：IO 密集线程池按「下游能承受的并发 / 连接池大小」设（第 14 篇的 <code>Semaphore</code> 同理）；CPU 密集进程池设成<strong>核数</strong>（<code>os.cpu_count()</code> 或略少），比核多只会多出切换和内存开销。</p>
+<hr>
+<h2 id="五五个工程里常见的坑">五、五个工程里常见的坑</h2>
+<p>源码在 <code>demo_08_futures_pitfalls.py</code>，每个坑都配了实测输出和正确写法。<br>
+<img src="https://img2024.cnblogs.com/blog/948571/202612/948571-20261222154838533-839942058.png" alt="image" loading="lazy"></p>
+<h3 id="坑-1map-迭代遇异常会中断后续结果全丢">坑 1：<code>map</code> 迭代遇异常会中断，后续结果全丢</h3>
+<pre><code>def _bad_task(x):
+    if x == 2:
+        raise ValueError(f"task {x} failed")
+    return f"ok-{x}"
+
+# BAD：list() 一次性迭代，第 2 条抛异常后直接跳出
+try:
+    results = list(ex.map(_bad_task, [1, 2, 3, 4]))
+except ValueError as e:
+    print(f"list(ex.map(...)) 抛出 ValueError: {e}")
+
+# GOOD：submit + as_completed，逐条 result()，单条失败不影响其他条
+futures = [ex.submit(_bad_task, x) for x in (1, 2, 3, 4)]
+for future in as_completed(futures):
+    try:
+        results.append(future.result())
+    except ValueError as e:
+        results.append(f"failed({e})")
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[1] map 迭代遇到异常会中断：3、4 已经跑完，但结果拿不到了
+  BAD  list(ex.map(...)) 抛出 ValueError: task 2 failed，3、4 的结果丢失
+  GOOD 逐条容错结果 = ['failed(task 2 failed)', 'ok-1', 'ok-3', 'ok-4']
+</code></pre>
+<p><code>map</code> 的结果是惰性迭代的：<code>list()</code> 从第一个开始一个个取，取到第 2 条时 <code>future.result()</code> 抛异常，后面的 3、4 即使已经跑完也没有机会被取出来。批量执行里「一条失败整批没结果」最冤枉——用 <code>submit + as_completed</code> 逐条 <code>try/except</code> 收集，最后拿到的是一份完整的成功 + 失败清单。</p>
+<h3 id="坑-2with-退出默认等所有任务跑完">坑 2：<code>with</code> 退出默认等所有任务跑完</h3>
+<pre><code class="language-python"># BAD：submit 只要 0.00s，但 with 退出会等 3 个 0.3s 任务全部跑完
+base = time.perf_counter()
+with ThreadPoolExecutor(max_workers=3) as ex:
+    for _ in range(3):
+        ex.submit(time.sleep, 0.3)
+    print(f"with 块内提交完只用了 {time.perf_counter() - base:.2f}s")
+print(f"with 退出时总耗时 {time.perf_counter() - base:.2f}s")
+
+# GOOD：不等就显式 shutdown(wait=False)，并取消还在排队的任务
+ex = ThreadPoolExecutor(max_workers=3)
+for _ in range(3):
+    ex.submit(time.sleep, 0.3)
+ex.shutdown(wait=False, cancel_futures=True)
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[2] with 退出默认 shutdown(wait=True)：提交完立刻离开 with，也会被卡住等完
+  BAD  with 块内提交完只用了 0.00s
+  BAD  with 退出时总耗时 0.30s（被 shutdown 拦住了）
+  GOOD shutdown(wait=False, cancel_futures=True) 耗时 0.00s（已在跑的任务仍会跑完）
+</code></pre>
+<p><code>with ThreadPoolExecutor() as ex:</code> 在退出块时调用的是 <code>ex.shutdown(wait=True)</code>：<strong>等队列里所有任务执行完才返回</strong>。这和第 13 篇 <code>asyncio.create_task</code> 不 <code>await</code> 会被收尾取消刚好相反——线程池的 <code>with</code> 是「一定会等到做完」。</p>
+<p>两种语义都没有错，但要知道自己在用哪种：</p>
+<ul>
+<li>希望<strong>等全部跑完再往下走</strong>（比如退出前要确保结果落盘）→ 用 <code>with</code> 或 <code>wait(ALL_COMPLETED)</code>；</li>
+<li>希望<strong>主流程不等</strong>（提交后台任务后继续）→ 用 <code>ex.shutdown(wait=False, cancel_futures=True)</code>（<code>cancel_futures</code> 3.9+，取消还在排队的任务；<strong>已经在跑的任务取消不了</strong>，仍然会跑完）。</li>
+</ul>
+<h3 id="坑-3线程池里再等同一个池的任务会死锁">坑 3：线程池里再等同一个池的任务，会死锁</h3>
+<pre><code class="language-python">pool = ThreadPoolExecutor(max_workers=1)
+
+def outer_bad():
+    inner = pool.submit(lambda: "inner-ok")
+    return inner.result(timeout=0.3)   # 唯一的 worker 正在这里等，inner 没人执行
+
+future = pool.submit(outer_bad)
+future.result()   # BAD：TimeoutError；不带 timeout 会永久挂起
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[3] 线程池里再 submit 到同一个池并等结果：名额被自己占满就死锁
+  BAD  -&gt; TimeoutError：唯一 worker 被外层占住；不带 timeout 会永久挂起
+  GOOD 直接调用 -&gt; inner-ok
+</code></pre>
+<p>线程池只有 1 个 worker 时，外层任务占着它去 <code>submit</code> 内层任务，再 <code>result()</code> 等内层完成——内层在队列里，没有 worker 能取它，于是<strong>外层等内层、内层等外层，永久挂起</strong>。<code>max_workers=2</code> 时只要两个外层任务都把 worker 占满，同样会死锁，只是概率问题。</p>
+<p>如果外层任务需要拆分子任务：</p>
+<ul>
+<li>直接调用函数（同一个 worker 里顺序执行，别绕池子）；</li>
+<li>把内层任务交给<strong>另一个独立的池</strong>（并控制好总并发，否则容易线程爆炸）；</li>
+<li>或者在设计上分两阶段：外层只做 IO，拿到结果后主线程统一提交第二批。</li>
+</ul>
+<p><code>asyncio</code> 里对应的是「在协程里 <code>await</code> 一个子任务」——协程是单线程协作式，不会出现这种「占着名额等名额」的死锁，但会有「在协程里同步阻塞把整个 loop 卡住」的另一种问题（第 13 篇坑 2）。</p>
+<h3 id="坑-4不设-max_workers并发数失控">坑 4：不设 <code>max_workers</code>，并发数失控</h3>
+<p><code>ThreadPoolExecutor()</code> 不传 <code>max_workers</code> 时，默认线程数是 <strong><code>min(32, os.cpu_count() + 4)</code></strong>（这台 22 核机器上就是 26）。看 <code>demo_default_max_workers()</code> 的实测——10 个各 0.1s 的任务：</p>
+<pre><code class="language-python"># BAD：默认线程池
+with ThreadPoolExecutor() as ex:
+    list(ex.map(task, range(10)))
+
+# GOOD：显式限制并发数
+with ThreadPoolExecutor(max_workers=2) as ex:
+    list(ex.map(task, range(10)))
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[4] 不设 max_workers：默认最多 min(32, CPU 数 + 4) 个线程，10 个任务全部同时发
+  BAD  默认线程池     -&gt; 峰值并发=10，耗时=0.10s（下游连接池可能只有几个连接）
+  GOOD max_workers=2  -&gt; 峰值并发=2，耗时=0.51s（和信号量一样是限流）
+</code></pre>
+<p>默认线程池把 10 个任务全部同时发出，峰值并发 10。如果下游数据库连接池只有 5 个连接、第三方接口限制 5 QPS，多出来的线程只会排队等连接、甚至超时；如果是 CPU 密集任务，在 CPython 里再多线程也是抢一把 GIL，纯属浪费。</p>
+<p><code>max_workers</code> 的本质和第 14 篇的 <code>Semaphore</code> 一样，是<strong>限流</strong>：<code>n</code> 取 <code>min(连接池大小, 下游限流阈值, 本机资源)</code>，CPU 密集取核数。显式写出来，耗时从 0.10s 变成 0.51s，换来的是下游不被瞬时打满。</p>
+<h3 id="坑-5进程池的-map-默认-chunksize1">坑 5：进程池的 <code>map</code> 默认 <code>chunksize=1</code></h3>
+<pre><code class="language-python">with ProcessPoolExecutor(max_workers=4) as ex:
+    list(ex.map(_square, range(4)))              # 预热，先排除启动成本
+
+    # BAD：默认 chunksize=1，1000 个任务逐个跨进程派发、逐个 pickle 收回
+    list(ex.map(_square, range(1000)))
+
+    # GOOD：每 50 个任务打包成一块，只派发 20 次
+    list(ex.map(_square, range(1000), chunksize=50))
+</code></pre>
+<p>实际输出：</p>
+<pre><code class="language-text">[5] 进程池 map 默认 chunksize=1：1000 个微任务被逐个跨进程派发
+  BAD  默认 chunksize=1  -&gt; 0.30s
+  GOOD chunksize=50      -&gt; 0.01s（结果一样，差的是跨进程派发次数）
+</code></pre>
+<p>1000 个「平方」这种微任务，逐个算只需要不到 1ms，但每个任务都要单独经过：主进程 <code>pickle</code> → 管道 → 子进程 <code>unpickle</code> → 执行 → 子进程 <code>pickle</code> 结果 → 管道 → 主进程 <code>unpickle</code>，1000 次往返把 0.3s 全花在通信上。<code>chunksize=50</code> 把 50 个任务打成一个包派发，只往返 20 次，耗时 0.01s。</p>
+<p>经验规则：<strong>进程池任务越小、数量越多，越要设 <code>chunksize</code></strong>（通常 10 到 100；也可以用 <code>max(1, len(items) // (max_workers * 4))</code> 估算）。反过来，如果任务是「长任务且单个任务耗时方差很大」，<code>chunksize</code> 不要设太大，否则一个慢块会拖住整批。线程池的 <code>map</code> 也接受 <code>chunksize</code>，但它对线程池没有作用（线程池不走 pickle 通信）。</p>
+<hr>
+<h2 id="六在线程池和-asyncio-之间怎么选">六、在线程池和 asyncio 之间怎么选</h2>
+<p>同样做 IO 并发，第 14 篇的协程和这一篇的线程池怎么分工？把对应关系列出来：</p>
+<table>
+<thead>
+<tr>
+<th>需求</th>
+<th><code>concurrent.futures</code> 线程池</th>
+<th><code>asyncio</code>（第 13、14 篇）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>限制并发数</td>
+<td><code>ThreadPoolExecutor(max_workers=n)</code></td>
+<td><code>asyncio.Semaphore(n)</code></td>
+</tr>
+<tr>
+<td>收集部分成功</td>
+<td><code>submit + as_completed</code> 逐条 <code>result()</code></td>
+<td><code>gather(..., return_exceptions=True)</code></td>
+</tr>
+<tr>
+<td>单个任务超时</td>
+<td><code>future.result(timeout=)</code> 只抛超时、不取消任务</td>
+<td><code>wait_for(coro, timeout)</code> 取消任务并抛 <code>TimeoutError</code></td>
+</tr>
+<tr>
+<td>任务失败快停</td>
+<td>自己判断</td>
+<td><code>TaskGroup</code></td>
+</tr>
+<tr>
+<td>同时挂起的量级</td>
+<td>几百个线程（受内存、线程切换限制）</td>
+<td>几千个协程，单线程</td>
+</tr>
+<tr>
+<td>依赖的库</td>
+<td>同步库（requests、pymysql、boto3）</td>
+<td>异步库（httpx、asyncpg）</td>
+</tr>
+<tr>
+<td>CPU 密集</td>
+<td>不行（GIL）</td>
+<td>不行（GIL）→ 都换 <code>ProcessPoolExecutor</code></td>
+</tr>
+</tbody>
+</table>
+<p>选型建议：</p>
+<ul>
+<li><strong>已经全栈 async</strong>（FastAPI、httpx）→ 继续用协程，不要在协程里混线程池；</li>
+<li><strong>同步库 + 规模几十到几百并发</strong> → <code>ThreadPoolExecutor</code> 改造成本最低；</li>
+<li><strong>CPU 密集</strong> → <code>ProcessPoolExecutor</code>，注意池复用、函数可 pickle、<code>chunksize</code>；</li>
+<li>千万<strong>不要在线程池的任务里调用 <code>asyncio.run</code></strong>，也不要在协程里调用 <code>future.result()</code> 阻塞等待——两套模型不要互相嵌套。</li>
+</ul>
+<hr>
+<h2 id="七面试速答">七、面试速答</h2>
+<p><strong>Q1：<code>Future</code> 是什么？<code>submit</code> 和 <code>map</code> 有什么区别？</strong><br>
+<code>Future</code> 是「未来结果」的句柄：<code>submit</code> 返回 <code>Future</code>，用 <code>done()</code> / <code>result()</code> / <code>exception()</code> / <code>cancel()</code> 看状态、取结果。<code>submit</code> 一次提交一个任务、返回 Future；<code>map</code> 批量提交并按输入顺序返回结果迭代器，本质上就是批量 <code>submit</code> + 按顺序 <code>result()</code>，但没有单独的 Future 句柄，异常在迭代到那一条时抛出。</p>
+<p><strong>Q2：<code>Future.cancel()</code> 为什么返回 False？</strong><br>
+任务已经在 <code>RUNNING</code> 状态。线程池和进程池没有杀线程 / 杀进程的能力，<code>cancel()</code> 只在任务还是 <code>PENDING</code>（排队中）时能成功取消。要中断执行中的任务，需要在任务内部配合取消检查，或改用 <code>asyncio.wait_for</code>（它靠取消协程实现）。</p>
+<p><strong>Q3：<code>with ThreadPoolExecutor()</code> 退出时会发生什么？</strong><br>
+调用 <code>shutdown(wait=True)</code>：不再接受新任务，等队列里所有任务执行完才返回。想不等待就显式 <code>ex.shutdown(wait=False, cancel_futures=True)</code>（3.9+），已经运行的任务仍会跑完。</p>
+<p><strong>Q4：线程池里再向同一个池 <code>submit</code> 并等结果会怎样？</strong><br>
+<code>max_workers</code> 被外层任务占满时，内层任务只能在队列里排队，外层又在等内层结果——死锁。解决：直接调用、提交到独立线程池，或者分两阶段处理。</p>
+<p><strong>Q5：进程池的 <code>chunksize</code> 有什么用？</strong><br>
+进程池里每个任务、每个结果都要 pickle 后经管道跨进程传递。任务多而小时，通信开销远大于计算本身；<code>chunksize</code> 把一批任务打包成块派发，减少往返次数。默认 <code>chunksize=1</code> 适合大任务，大批量微任务要手动调大（10~100）。</p>
+<p><strong>Q6：线程池和进程池怎么选？</strong><br>
+IO 密集（网络、文件、数据库等待）用 <code>ThreadPoolExecutor</code>，<code>max_workers</code> 对齐连接池 / 下游限流；CPU 密集（循环计算、图像、压缩、加解密）用 <code>ProcessPoolExecutor</code>，<code>max_workers</code> 取核数，注意启动成本和 pickle。两者 API 一致，选型判断回到上一篇的 GIL 结论。</p>
+<p>一句话总结：<strong><code>submit</code> 拿 Future，<code>as_completed</code> 按完成顺序收结果并逐条容错，<code>map</code> 保序但要防异常中断；<code>with</code> 会等任务跑完，<code>max_workers</code> 是限流，<code>cancel()</code> 只对排队任务有效，进程池小任务记得设 <code>chunksize</code>。</strong></p>
+<hr>
+<h2 id="写在最后">写在最后</h2>
+<p><code>concurrent.futures</code> 的好用在于它把「并发」抽象成了「提交任务、拿取货单、按需取货」三件事，线程和进程只差一个类名。但并发程序出问题的地方，从来不在 API 名字上，而在这些边界：</p>
+<ul>
+<li>异常是「整批中断」还是「逐条收集」；</li>
+<li>退出是「等全部完」还是「尽快走」；</li>
+<li>并发数是「默认放满」还是「按下游容量限流」；</li>
+<li>进程池的「启动、pickle、chunksize」有没有算进成本。</li>
+</ul>
+<p>把这四条想清楚，线程池和进程池就不会在线上给你惊喜。下一篇继续往底层走：既然多线程共享状态要加锁，那把锁到底怎么实现的？从 <code>Lock</code> / <code>RLock</code> / <code>Condition</code> 到基于原子操作手写一把自旋锁。</p>
+<hr>
+<h2 id="下一篇">下一篇</h2>
+<p><strong>第 17 篇 · 线程安全与竞态条件：手写一把线程安全的自旋锁</strong></p>
+<p>上一篇说了「共享状态用 <code>Lock</code>」，但 <code>Lock</code> 本身怎么保证只让一个线程进入？下一篇从 GIL、原子操作和内存可见性讲起：<code>threading.Lock</code> / <code>RLock</code> / <code>Condition</code> / <code>Semaphore</code> 分别解决什么问题，为什么自旋锁在 Python 里通常不划算，以及用 <code>threading.Event</code> 或 <code>multiprocessing.Value</code> 手写一个可用的自旋锁来理解「锁的本质是原子地改一个状态」。</p>
+<blockquote>
+<p>系列共 40 篇，本篇是模块三「并发与异步编程」第 4 篇。</p>
+</blockquote>
+<hr>
+<h2 id="项目实战延伸">项目实战延伸</h2>
+<ul>
+<li>在自研的AITest接口测试平台后端里，线程池和进程池的分工基本按这一篇的结论来：
+<ul>
+<li><strong>批量执行与实时推送</strong>：接口用例执行时每个请求都在等响应，属于 IO 密集场景，用协程 + 信号量控制并发；每完成一条就写结果、推进度，对应 <code>as_completed</code> 的「完成即处理」思路。</li>
+<li><strong>线程池的并发上限</strong>：调用对象存储、第三方接口这类同步 SDK 时，用有上限的线程池，线程数对齐下游能承受的并发；不会用默认线程数把连接池瞬时打满。</li>
+<li><strong>报告导出和文件处理</strong>：生成大报告、批量导出这类有实际计算和序列化成本的活，单独交给进程池或独立进程执行，并复用进程池、给大批量小任务设 <code>chunksize</code>，避免每个请求新建进程池。</li>
+<li><strong>后台任务的进程池</strong>：异步任务队列的 worker 是进程级并发，每个 worker 独立进程、各自有独立事件循环；worker 数量按 CPU 核数配置，不依赖线程池来吃多核。</li>
+<li><strong>超时不取消的取舍</strong>：线程池里 <code>result(timeout=)</code> 只是「不等了」，任务还会继续跑；平台对必须真正中止的操作走异步超时取消，对「记录下来、等它跑完」的操作才用线程池超时。</li>
+</ul>
+</li>
+</ul>
+<hr>
+<h2 id="写在系列之后">写在系列之后</h2>
+<p>本篇的2个 Demo 均可直接运行，完整源码获取方式：</p>
+<p>Gitee仓库源码 → <a href="https://gitee.com/jasoncode-aitest/python-advanced" target="_blank" rel="noopener nofollow">https://gitee.com/jasoncode-aitest/python-advanced</a></p>
+<p>示例仓库地址，本篇对应 <code>03_async_await/demo_07_futures_basic.py</code>、<code>03_async_await/demo_08_futures_pitfalls.py</code></p>
+
+
+</div>
+<div id="MySignature" role="contentinfo">
+    <div>作者：<a href="http://www.cnblogs.com/yinjia/" target="_blank">Jason</a></div>
+<div>出处：<a href="http://www.cnblogs.com/yinjia/" target="_blank">http://www.cnblogs.com/yinjia/</a></div>
+<div>本文版权归作者和博客园共有，欢迎转载，但未经作者同意必须保留此段声明，且在文章页面明显位置给出原文连接，否则保留追究法律责任的权利。 </div>
+</div>
+<div class="clear"></div>
+
+	<div class="postDesc">posted on 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-28 13:15">2026-12-28 13:15</span>&nbsp;
+<a href="https://www.cnblogs.com/yinjia">JasonCode编程</a>&nbsp;
+阅读(<span id="post_view_count">56</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24046717);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fyinjia%2Fp%2F24046717&amp;targetId=24046717&amp;targetType=0" target="_blank">举报</a>
+</div>
