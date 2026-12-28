@@ -1,0 +1,610 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/netcasewqs/p/24095642" title="发布于 2026-12-28 08:53">
+    
+
+    <span role="heading" aria-level="2">重试正在放大故障：Vane.Rpc 客户端治理的 4 个开关、6 本账与 6 个反模式</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                    <div id="cnblogs_post_description" style="display: none">
+        
+        重试不是免费的高可用：一次 429 可能被重试打成风暴，一次非幂等写可能被 backup 执行两遍。本文拆开 Vane.Rpc 客户端治理的 4 个开关（Retry、Backup、CircuitBreaker、AdaptiveLimit）与 6 本账（失败分类、退避、熔断、限流、deadline、幂等边界），给出可编译配置、故障测试矩阵和 6 个上线反模式；默认全关，按业务语义逐项开。
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<h1 id="重试正在放大故障vanerpc-客户端治理的-4-个开关6-本账与-6-个反模式">重试正在放大故障：Vane.Rpc 客户端治理的 4 个开关、6 本账与 6 个反模式</h1>
+<p><strong>4 个开关、6 本账、6 个反模式：客户端治理不是把重试打开，而是先算清代价</strong></p>
+<blockquote>
+<p><strong>摘要</strong>：重试不是免费的高可用。一次 429 可能被重试打成风暴，一次非幂等写可能被 backup 执行两遍。本文把 Vane.Rpc 客户端治理拆成 4 个开关、6 本账与 6 个反模式：失败分类、重试、backup、熔断、自适应限流、deadline，给出可编译配置、按业务选型的起点和故障测试矩阵。</p>
+<ul>
+<li><strong>先分类再治理</strong>：连接失败、429/503、5xx、4xx、业务异常、取消，重试策略完全不同。</li>
+<li><strong>非幂等写默认不重试</strong>：backup 也一样；没有幂等键的创建/扣款/发消息，重试就是重复副作用。</li>
+<li><strong>熔断按依赖设</strong>：不要把推荐服务的故障，熔断到订单服务。</li>
+<li><strong>限流要有硬上限</strong>：<code>HardMaxConcurrency</code> 是安全绳；deadline 与 <code>CallTimeout</code> 取小，不要互相打架。</li>
+</ul>
+</blockquote>
+<p><img src="https://img2024.cnblogs.com/blog/10072/202612/10072-20261227161029061-213825719.png" alt="重试不是万能药" loading="lazy"></p>
+<p>关键词：.NET、Vane.Rpc、重试、熔断、自适应限流、deadline、幂等</p>
+<blockquote>
+<p><strong>系列导航</strong>：前传 <a href="https://www.cnblogs.com/netcasewqs/p/24006591" target="_blank">Remoting 死了，WCF 封印了</a> · 01 <a href="https://www.cnblogs.com/netcasewqs/p/24078786" target="_blank">不是三套网关，是一个引擎</a> · 02 <a href="https://www.cnblogs.com/netcasewqs/p/24083385" target="_blank">一次调用的账单</a> · 03 <a href="https://www.cnblogs.com/netcasewqs/p/24087167" target="_blank">一个端口，把 Web API 做完</a> · 04 <a href="https://www.cnblogs.com/netcasewqs/p/24090639" target="_blank">别把 RPC 只挂在 TCP 上</a> · <strong>05 本篇：客户端治理的四本账</strong> · 06 一条连接，一万个调用 · 07 20 字节之后 · 08 错误不是异常 · 09 服务端先学会拒绝 · 10 别把字节变成对象</p>
+</blockquote>
+<blockquote>
+<p><strong>前情与路线</strong>：第 3 篇讲一个 HTTP 端口怎么把 REST/JSON-RPC/OpenAPI 做完；第 4 篇讲九种介质怎么选；本篇把镜头转到调用方，回答“治理怎么开才不闯祸”。版本按 <code>Vane.Rpc 1.1.0</code> 校准，示例来自 <code>docs/book-webapi</code> 第 13 章的可编译工程。</p>
+</blockquote>
+<h2 id="零为什么治理在客户端">零、为什么治理在客户端</h2>
+<p>Vane.Rpc 的一个明确取舍：超时、取消、deadline、重试、熔断、自适应限流都在客户端收敛；服务端只做准入与执行。</p>
+<p>这不是“服务端偷懒”，而是因为同一服务端会被不同调用方使用：</p>
+<ul>
+<li>移动端容忍 3 秒，内部批处理能等 30 秒；</li>
+<li>读接口可以重试，支付接口不能；</li>
+<li>有的调用方要 backup，有的只要快速失败。</li>
+</ul>
+<p>把这些策略放到服务端，服务端就要为每个调用方维护一套配置；放到客户端，每个调用方按自己的业务语义配，互不干扰。</p>
+<p><img src="https://img2024.cnblogs.com/blog/10072/202612/10072-20261227161050865-453763051.png" alt="治理管线：每个开关都在调用链上" loading="lazy"></p>
+<p>这张图先给出位置感：治理层夹在调用面和传输之间，<code>Retry</code>、<code>Backup</code>、<code>CircuitBreaker</code>、<code>AdaptiveLimit</code> 都在同一段链路里；<code>deadline</code> 与 <code>CallTimeout</code> 管时限，帧通道/HTTP 通道只管搬字节。<strong>默认全关</strong>，开哪个、在哪一步开，决定了代价落在谁身上。</p>
+<h2 id="一先分类失败不是一种东西">一、先分类：失败不是一种东西</h2>
+<p>重试的第一原则不是“多试几次”，而是<strong>只重试可能成功的失败</strong>。</p>
+<table>
+<thead>
+<tr>
+<th>失败类型</th>
+<th>例子</th>
+<th>默认是否重试</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>连接失败 / 连接超时</td>
+<td>端口未监听、握手失败</td>
+<td>是（有备用/容量时）</td>
+<td>请求大概率没到服务端</td>
+</tr>
+<tr>
+<td>过载</td>
+<td>429、503</td>
+<td>是，尊重 <code>Retry-After</code> / 退避</td>
+<td>服务端明确说“现在不行”</td>
+</tr>
+<tr>
+<td>网关/上游超时</td>
+<td>502、504</td>
+<td>仅幂等调用</td>
+<td>服务端可能已经执行</td>
+</tr>
+<tr>
+<td>服务端 5xx</td>
+<td>500</td>
+<td>仅幂等调用，且有限次</td>
+<td>可能是 bug，重试会放大</td>
+</tr>
+<tr>
+<td>请求错误</td>
+<td>400、404、405、415、422</td>
+<td>否</td>
+<td>请求本身不对，重试不会变对</td>
+</tr>
+<tr>
+<td>认证/授权</td>
+<td>401、403</td>
+<td>否</td>
+<td>先刷新凭证/修权限</td>
+</tr>
+<tr>
+<td>冲突</td>
+<td>409</td>
+<td>通常否</td>
+<td>业务状态冲突，交由业务处理</td>
+</tr>
+<tr>
+<td>业务异常</td>
+<td><code>DispatchException</code> 业务码</td>
+<td>否（默认）</td>
+<td>重试可能重复副作用</td>
+</tr>
+<tr>
+<td>取消</td>
+<td><code>OperationCanceledException</code></td>
+<td>否</td>
+<td>调用方主动取消，不是故障</td>
+</tr>
+</tbody>
+</table>
+<p>这张表要结合“调用是否幂等”一起看。<strong>GET/HEAD 天然只读；PUT/DELETE 在 HTTP 语义上幂等，但你的业务实现未必；POST 创建默认不幂等。</strong> 不要因为方法名是 PUT 就假设重复执行没副作用。</p>
+<h2 id="二四项治理每个都有代价">二、四项治理：每个都有代价</h2>
+<p>Vane.Rpc 的 <code>ClientGovernance</code> 有四组开关，默认全关（opt-in）：</p>
+<pre><code class="language-csharp">await using RpcClient client = await Rpc.Setup()
+    .Endpoint("main", main)
+    .Endpoint("backup", backup)
+    .Configure(options =&gt;
+    {
+        options.CallTimeout = TimeSpan.FromSeconds(5);
+
+        options.ClientGovernance.Retry.Enabled = true;
+        options.ClientGovernance.Retry.MaxAttempts = 3;
+
+        options.ClientGovernance.Backup.Enabled = true;
+        options.ClientGovernance.Backup.Threshold = TimeSpan.FromMilliseconds(500);
+
+        options.ClientGovernance.CircuitBreaker.Enabled = true;
+        options.ClientGovernance.CircuitBreaker.FailureThreshold = 5;
+
+        options.ClientGovernance.AdaptiveLimit.Enabled = true;
+        options.ClientGovernance.AdaptiveLimit.HardMaxConcurrency = 32;
+    })
+    .OpenAsync();
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>能力</th>
+<th>配置位</th>
+<th>行为</th>
+<th>主要代价</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>重试</td>
+<td><code>Retry</code></td>
+<td>按错误类别与退避曲线重试</td>
+<td>重复副作用、放大过载</td>
+</tr>
+<tr>
+<td>backup</td>
+<td><code>Backup</code></td>
+<td>主调用超过阈值时向备用端点发包，取先到者</td>
+<td>双写、双倍容量、数据一致性</td>
+</tr>
+<tr>
+<td>熔断</td>
+<td><code>CircuitBreaker</code></td>
+<td>连续失败打开，半开探测恢复</td>
+<td>误熔断、恢复慢</td>
+</tr>
+<tr>
+<td>自适应限流</td>
+<td><code>AdaptiveLimit</code></td>
+<td>按 RTT/队列动态收紧并发，过载时快速失败</td>
+<td>延迟升高、吞吐下降</td>
+</tr>
+<tr>
+<td>调用超时</td>
+<td><code>CallTimeout</code></td>
+<td>单次调用上界，与 deadline 叠加取小</td>
+<td>设太短会误杀慢请求</td>
+</tr>
+</tbody>
+</table>
+<p><img src="https://img2024.cnblogs.com/blog/10072/202612/10072-20261227161112483-623875927.png" alt="客户端治理的四本账" loading="lazy"></p>
+<p>四本账各回答一个问题：Retry 解决“这次没成功、下次可能成功”，Backup 解决“单副本尾延迟”，CircuitBreaker 解决“依赖整体不可用”，AdaptiveLimit 解决“固定并发上限不跟负载走”。它们都默认关闭，且都不是免费的——下文逐项拆代价。</p>
+<h3 id="21-retry先问重复执行会怎样">2.1 Retry：先问“重复执行会怎样”</h3>
+<p>重试只解决“这次没成功，下次可能成功”；它不解决“请求已经执行，只是响应丢了”。</p>
+<pre><code class="language-csharp">options.ClientGovernance.Retry.Enabled = true;
+options.ClientGovernance.Retry.MaxAttempts = 3;
+</code></pre>
+<p>开启前必须回答三个问题：</p>
+<ol>
+<li><strong>这个调用幂等吗？</strong> 读接口、按业务键覆盖写、可去重的消息，通常可以；创建订单、扣款、发短信，默认不可以。</li>
+<li><strong>失败分类对吗？</strong> 400/401/404 重试没有意义；429/503 才值得退避重试。</li>
+<li><strong>重试会不会叠加成风暴？</strong> 每个客户端 3 次，一万个客户端就是三万次；服务端过载时，重试是放大器。</li>
+</ol>
+<p>对非幂等写，正确做法不是“关掉重试就完了”，而是：</p>
+<ul>
+<li>客户端生成幂等键，服务端按幂等键去重；</li>
+<li>或先查询“这笔操作是否已成功”，再决定是否重发；</li>
+<li>或把重试交给业务补偿/对账，不交给传输层。</li>
+</ul>
+<h3 id="22-backup取先到者也取了两份副作用">2.2 Backup：取先到者，也取了两份副作用</h3>
+<p>backup 的语义是：主调用超过阈值时，向备用端点再发一份，谁先回用谁。</p>
+<pre><code class="language-csharp">options.ClientGovernance.Backup.Enabled = true;
+options.ClientGovernance.Backup.Threshold = TimeSpan.FromMilliseconds(500);
+</code></pre>
+<p>它适合：</p>
+<ul>
+<li>只读查询；</li>
+<li>可去重的写（服务端按幂等键只执行一次）；</li>
+<li>主备端点共享同一份数据，读一致性可接受。</li>
+</ul>
+<p>它不适合：</p>
+<ul>
+<li>创建订单、支付、扣库存；</li>
+<li>主备数据不一致、又没去重；</li>
+<li>备用端点容量只有主端一半，却在主端慢时把流量全压过去。</li>
+</ul>
+<p>backup 不是“高可用免费午餐”。它用双倍请求换低尾延迟，前提是业务能承受两份请求。</p>
+<h3 id="23-circuitbreaker按依赖设不要按整个客户端设">2.3 CircuitBreaker：按依赖设，不要按整个客户端设</h3>
+<p>熔断解决“依赖已经坏了，别再打它”。连续失败到阈值后打开，半开探测恢复。</p>
+<pre><code class="language-csharp">options.ClientGovernance.CircuitBreaker.Enabled = true;
+options.ClientGovernance.CircuitBreaker.FailureThreshold = 5;
+</code></pre>
+<p>三个边界：</p>
+<ul>
+<li><strong>按依赖/端点设</strong>：订单服务和推荐服务故障率不同，不要一个阈值管所有。</li>
+<li><strong>阈值别太敏感</strong>：5 次失败可能是网络抖动；先看错误类型，不要把 400 也算失败。</li>
+<li><strong>半开要有限流</strong>：恢复时只放少量探测，不要一开就全量打回去。</li>
+</ul>
+<p>熔断打开时，调用应该快速失败并带明确错误，不要假装“正在重试”。</p>
+<h3 id="24-adaptivelimit动态收紧但要有硬上限">2.4 AdaptiveLimit：动态收紧，但要有硬上限</h3>
+<p>自适应限流按 RTT/队列动态调整并发：延迟升高就收紧，恢复后放宽；过载时快速失败，而不是把所有请求排到超时。</p>
+<pre><code class="language-csharp">options.ClientGovernance.AdaptiveLimit.Enabled = true;
+options.ClientGovernance.AdaptiveLimit.HardMaxConcurrency = 32;
+</code></pre>
+<p>边界：</p>
+<ul>
+<li><strong>硬上限是安全绳</strong>：不管动态算法怎么算，都不能超过 <code>HardMaxConcurrency</code>。</li>
+<li><strong>不要设太小</strong>：太小会把正常吞吐压死；先按服务端容量和客户端实例数估算。</li>
+<li><strong>不要和重试一起放大</strong>：限流 + 重试可能让请求在队列里反复排队；过载时优先快速失败。</li>
+<li><strong>看队列，不只看 RTT</strong>：RTT 升高可能是网络，也可能是服务端排队；两者要结合。</li>
+</ul>
+<h2 id="三deadline-与-calltimeout取小不要互相打架">三、Deadline 与 CallTimeout：取小，不要互相打架</h2>
+<p><code>CallTimeout</code> 是单次调用的上界；deadline 通过 <code>CancellationToken</code> 透传。两者叠加时取小。</p>
+<pre><code class="language-csharp">options.CallTimeout = TimeSpan.FromSeconds(5);
+
+using CancellationTokenSource cts = new(TimeSpan.FromSeconds(2));
+string result = await client.CallAsync&lt;string&gt;(
+    "govern/Echo",
+    new { text = "deadline" },
+    cancellationToken: cts.Token);
+</code></pre>
+<p>上例实际上限是 2 秒，不是 5 秒。几个容易误解的点：</p>
+<ul>
+<li><strong>取消是协作式的</strong>：客户端取消后，服务端不保证立刻停；长任务要自己检查取消令牌。</li>
+<li><strong>超时不等于回滚</strong>：调用超时了，服务端可能已经执行成功；写操作要靠幂等/对账确认。</li>
+<li><strong>deadline 要一层层传</strong>：HTTP 头、帧元数据、业务方法都要能看到剩余时间；只配客户端超时，服务端仍可能跑很久。</li>
+<li><strong>不要用极短超时“优化”尾延迟</strong>：你会把正常慢请求变成失败，再把失败变成重试。</li>
+</ul>
+<h2 id="四一套可运行的完整配置">四、一套可运行的完整配置</h2>
+<p>下面这段来自第 13 章示例，起两个 TCP 端点（主 + 备用），把四项治理和 deadline 都跑一遍：</p>
+<pre><code class="language-csharp">using System.Net;
+using Vane.Container;
+using Vane.Container.Annotations;
+using Vane.Dispatch;
+using Vane.Net.Hosting;
+using Vane.Rpc;
+
+public interface IGovernService
+{
+    string Echo(string text);
+}
+
+[Route("govern")]
+[NoAutoBind]
+[Component(Lifestyle = LifestyleType.Transient)]
+public sealed class GovernController
+{
+    public string Echo(string text) =&gt; text;
+}
+
+IServiceProvider provider = new ContainerBuilder()
+    .AddComponentAssembly(typeof(GovernController).Assembly)
+    .BuildMiniContainer();
+
+IDispatchEngine engine = provider.BuildDispatchEngine()
+    .MapDispatchable&lt;GovernController&gt;()
+    .Build();
+
+HostBuilder builder = HostBuilder.CreateDefault();
+builder.UseRpc(engine);
+builder.MapRpc(new IPEndPoint(IPAddress.Loopback, 0)); // main
+builder.MapRpc(new IPEndPoint(IPAddress.Loopback, 0)); // backup
+await using Host host = builder.Build();
+await host.StartAsync();
+
+EndPoint main = host.Rpc().EndPoints[0];
+EndPoint backup = host.Rpc().EndPoints[1];
+
+await using RpcClient client = await Rpc.Setup()
+    .Endpoint("main", main)
+    .Endpoint("backup", backup)
+    .Configure(options =&gt;
+    {
+        options.CallTimeout = TimeSpan.FromSeconds(5);
+
+        options.ClientGovernance.Retry.Enabled = true;
+        options.ClientGovernance.Retry.MaxAttempts = 3;
+
+        options.ClientGovernance.Backup.Enabled = true;
+        options.ClientGovernance.Backup.Threshold = TimeSpan.FromMilliseconds(500);
+
+        options.ClientGovernance.CircuitBreaker.Enabled = true;
+        options.ClientGovernance.CircuitBreaker.FailureThreshold = 5;
+
+        options.ClientGovernance.AdaptiveLimit.Enabled = true;
+        options.ClientGovernance.AdaptiveLimit.HardMaxConcurrency = 32;
+    })
+    .OpenAsync();
+
+IGovernService svc = client.CreateProxy&lt;IGovernService&gt;();
+string echo = svc.Echo("governed");
+
+string raw = await client.CallAsync&lt;string&gt;("govern/Echo", new { text = "raw" });
+
+using CancellationTokenSource cts = new(TimeSpan.FromSeconds(2));
+string withDeadline = await client.CallAsync&lt;string&gt;(
+    "govern/Echo", new { text = "deadline" }, cancellationToken: cts.Token);
+</code></pre>
+<p>这段代码证明“装配能跑通”，不证明“策略适合你的业务”。真正的验收要看下一节的测试矩阵。</p>
+<h2 id="五按业务选配置四套起点">五、按业务选配置：四套起点</h2>
+<p>下面的数字是起点，不是标准答案；上线前用压测和故障演练校准。</p>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th>Retry</th>
+<th>Backup</th>
+<th>CircuitBreaker</th>
+<th>AdaptiveLimit</th>
+<th>CallTimeout</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>公开只读 API</td>
+<td>2–3 次，退避</td>
+<td>可选，只读</td>
+<td>5 次失败</td>
+<td>开，硬上限按容量</td>
+<td>2–3 s</td>
+</tr>
+<tr>
+<td>内部写接口</td>
+<td>默认关；幂等键后可开</td>
+<td>默认关</td>
+<td>开</td>
+<td>开</td>
+<td>5–10 s</td>
+</tr>
+<tr>
+<td>批量任务</td>
+<td>只重试 429/503</td>
+<td>不建议</td>
+<td>开</td>
+<td>开，硬上限高</td>
+<td>单条 5 s，整体另算</td>
+</tr>
+<tr>
+<td>移动端/弱网</td>
+<td>2 次</td>
+<td>可选</td>
+<td>开</td>
+<td>开</td>
+<td>3–5 s</td>
+</tr>
+</tbody>
+</table>
+<p>四条经验：</p>
+<ol>
+<li><strong>先关掉所有治理跑基线</strong>，再逐项打开；否则你不知道收益来自哪一项。</li>
+<li><strong>一次只改一个策略</strong>，保留对照组；不要“重试+backup+熔断”一起上。</li>
+<li><strong>写操作先做幂等</strong>，再谈重试；没有幂等键的写，默认不重试。</li>
+<li><strong>超时按业务 SLA 设</strong>，不要按“我想让它快”设。</li>
+</ol>
+<h2 id="六服务端配合429-和-retry-after-不能造假">六、服务端配合：429 和 Retry-After 不能造假</h2>
+<p>客户端重试要尊重服务端的过载信号。Vane.Rpc 的服务端准入拒绝（429）只在有依据时写 <code>Retry-After</code>：</p>
+<table>
+<thead>
+<tr>
+<th>事实</th>
+<th>行为</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>有过归还样本</td>
+<td>写 <code>Retry-After</code>，值 = 平均持有时间的指数滑动估计，向上取整并夹紧 [1,300]</td>
+</tr>
+<tr>
+<td>从未有过归还样本</td>
+<td>不写头；此时“多久后有空位”没有依据</td>
+</tr>
+</tbody>
+</table>
+<p>写一个常量等于让客户端照假信息白等。客户端侧则要：</p>
+<ul>
+<li>优先尊重 <code>Retry-After</code>，再叠加自己的退避；</li>
+<li>没有 <code>Retry-After</code> 时用指数退避 + 抖动，避免同步重试；</li>
+<li>429 期间不要继续放大并发；自适应限流应该同步收紧。</li>
+</ul>
+<h2 id="七观测没有这四类记录治理就是黑盒">七、观测：没有这四类记录，治理就是黑盒</h2>
+<p>至少记录：</p>
+<table>
+<thead>
+<tr>
+<th>维度</th>
+<th>记录什么</th>
+<th>用来回答</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>调用</td>
+<td>路由、端点名、attempt 序号、总耗时</td>
+<td>重试有没有发生、哪次成功</td>
+</tr>
+<tr>
+<td>失败</td>
+<td>错误类别、HTTP 状态/协议码、是否可重试</td>
+<td>为什么重试/不重试</td>
+</tr>
+<tr>
+<td>治理</td>
+<td>circuit 状态、backup 是否命中、当前并发/队列</td>
+<td>是熔断还是限流在起作用</td>
+</tr>
+<tr>
+<td>时限</td>
+<td>deadline 剩余、CallTimeout、是否取消</td>
+<td>超时是客户端还是服务端造成</td>
+</tr>
+</tbody>
+</table>
+<p>不要只记“成功/失败”两个值。一次调用可能：第一次 503、第二次 backup 命中、第三次熔断打开；只记最终失败，就看不到治理链在做什么。</p>
+<h2 id="八测试矩阵治理必须被故障验证">八、测试矩阵：治理必须被故障验证</h2>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th>怎么造</th>
+<th>预期</th>
+<th>断言</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>瞬时连接失败</td>
+<td>先关服务端，再启动</td>
+<td>有限次重试后成功</td>
+<td>attempt 次数 ≤ MaxAttempts</td>
+</tr>
+<tr>
+<td>持续 503</td>
+<td>服务端固定回 503</td>
+<td>重试耗尽/熔断打开</td>
+<td>不无限重试；错误明确</td>
+</tr>
+<tr>
+<td>400/404</td>
+<td>错误路由/参数</td>
+<td>不重试</td>
+<td>attempt = 1</td>
+</tr>
+<tr>
+<td>非幂等 POST + 超时</td>
+<td>服务端延迟超过 CallTimeout</td>
+<td>默认不重试</td>
+<td>不产生第二次写</td>
+</tr>
+<tr>
+<td>backup 命中</td>
+<td>主端点延迟 &gt; Threshold</td>
+<td>备用先回</td>
+<td>结果正确；记录 backup 命中</td>
+</tr>
+<tr>
+<td>主备都失败</td>
+<td>两端都关</td>
+<td>快速失败</td>
+<td>不挂死；错误可诊断</td>
+</tr>
+<tr>
+<td>熔断半开</td>
+<td>连续失败后恢复</td>
+<td>少量探测后恢复</td>
+<td>不瞬间全量打回</td>
+</tr>
+<tr>
+<td>自适应限流</td>
+<td>并发逐步拉高</td>
+<td>并发被硬上限约束</td>
+<td>不超过 HardMaxConcurrency</td>
+</tr>
+<tr>
+<td>deadline 透传</td>
+<td>2 s deadline + 5 s CallTimeout</td>
+<td>2 s 取消</td>
+<td>取消可观测；服务端能收到</td>
+</tr>
+<tr>
+<td>429 + Retry-After</td>
+<td>服务端准入拒绝</td>
+<td>按 Retry-After 退避</td>
+<td>不立即风暴重试</td>
+</tr>
+</tbody>
+</table>
+<h2 id="九六个反模式">九、六个反模式</h2>
+<ol>
+<li><strong>所有调用都开重试</strong>：把 400/401/业务异常也重试，除了放大日志，没有收益。</li>
+<li><strong>backup 用在写操作</strong>：主备各写一次，数据重复；没有幂等键就是事故。</li>
+<li><strong>熔断阈值按全局设</strong>：推荐服务挂了，把订单服务也熔断。</li>
+<li><strong>自适应限流硬上限拍脑袋</strong>：设成 1，吞吐归零；设成 10000，保护不了服务端。</li>
+<li><strong>CallTimeout 设得比业务 SLA 还短</strong>：正常慢请求变失败，失败再触发重试。</li>
+<li><strong>只看最终成功率</strong>：治理把错误吞掉，成功率好看，但重复写/延迟已经发生。</li>
+</ol>
+<h2 id="十上线检查清单">十、上线检查清单</h2>
+<ul class="contains-task-list">
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="" type="checkbox"><label> 每个调用是否标注了幂等性？非幂等写是否默认不重试？</label></li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="" type="checkbox"><label> 失败分类是否覆盖连接、429/503、5xx、4xx、业务异常、取消？</label></li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="" type="checkbox"><label> Retry 的 MaxAttempts 是否有上限？是否有退避和抖动？</label></li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="" type="checkbox"><label> Backup 是否只用于只读/可去重调用？主备数据是否一致？</label></li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="" type="checkbox"><label> CircuitBreaker 是否按依赖/端点配置？半开是否限流？</label></li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="" type="checkbox"><label> AdaptiveLimit 的 HardMaxConcurrency 是否按服务端容量估算？</label></li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="" type="checkbox"><label> CallTimeout 与 deadline 是否取小？取消是否能传到服务端？</label></li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="" type="checkbox"><label> 429 是否尊重 <code>Retry-After</code>；没有样本时是否不写假值？</label></li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="" type="checkbox"><label> 日志/指标是否能看出 attempt、backup 命中、熔断状态、队列/并发？</label></li>
+<li class="task-list-item"><input class="task-list-item-checkbox" disabled="" type="checkbox"><label> 是否做过故障演练，而不是只在正常路径压测？</label></li>
+</ul>
+<h2 id="系列导航">系列导航</h2>
+<table>
+<thead>
+<tr>
+<th>位置</th>
+<th>文章</th>
+<th>回答的问题</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>前传</td>
+<td><a href="https://www.cnblogs.com/netcasewqs/p/24006591" target="_blank">Remoting 死了，WCF 封印了</a></td>
+<td>为什么做 Vane.Rpc</td>
+</tr>
+<tr>
+<td>第 1 篇</td>
+<td><a href="https://www.cnblogs.com/netcasewqs/p/24078786" target="_blank">不是三套网关，是一个引擎</a></td>
+<td>链路怎么走、边界怎么收</td>
+</tr>
+<tr>
+<td>第 2 篇</td>
+<td><a href="https://www.cnblogs.com/netcasewqs/p/24083385" target="_blank">一次调用的账单</a></td>
+<td>一次调用花多少、花在哪</td>
+</tr>
+<tr>
+<td>第 3 篇</td>
+<td><a href="https://www.cnblogs.com/netcasewqs/p/24087167" target="_blank">一个端口，把 Web API 做完</a></td>
+<td>REST/JSON-RPC/OpenAPI 怎么同栈</td>
+</tr>
+<tr>
+<td>第 4 篇</td>
+<td><a href="https://www.cnblogs.com/netcasewqs/p/24090639" target="_blank">九种介质的部署选型</a></td>
+<td>HTTP、TCP、QUIC、进程内怎么选</td>
+</tr>
+<tr>
+<td>第 5 篇</td>
+<td>本篇</td>
+<td>重试、backup、熔断、自适应限流怎么配</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p>代码与教程：<code>docs/book-webapi</code> 第 13 章、<code>examples/Ch12_Client.cs</code>；Vane.Rpc 1.1.0，<code>net10.0</code> / <code>net11.0</code>，MIT。<br>
+仓库：<a href="https://gitee.com/netcasewqs/vane.rpc" target="_blank" rel="noopener nofollow">gitee.com/netcasewqs/vane.rpc</a> · <a href="https://www.nuget.org/packages/Vane.Rpc" target="_blank" rel="noopener nofollow">NuGet</a></p>
+</blockquote>
+<h2 id="参考资料">参考资料</h2>
+<ul>
+<li>RFC 9110：HTTP Semantics — <a href="https://www.rfc-editor.org/rfc/rfc9110" target="_blank" rel="noopener nofollow">https://www.rfc-editor.org/rfc/rfc9110</a></li>
+<li>Microsoft：HTTP retry and circuit breaker with Polly — <a href="https://learn.microsoft.com/dotnet/core/resilience/http-resilience" target="_blank" rel="noopener nofollow">https://learn.microsoft.com/dotnet/core/resilience/http-resilience</a></li>
+<li>Microsoft：gRPC retries — <a href="https://learn.microsoft.com/aspnet/core/grpc/retries" target="_blank" rel="noopener nofollow">https://learn.microsoft.com/aspnet/core/grpc/retries</a></li>
+<li>Vane.Rpc 源码 — <a href="https://gitee.com/netcasewqs/vane.rpc" target="_blank" rel="noopener nofollow">https://gitee.com/netcasewqs/vane.rpc</a></li>
+</ul>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0.001388888888888889" data-date-updated="2026-12-28 08:55">2026-12-28 08:53</span>&nbsp;
+<a href="https://www.cnblogs.com/netcasewqs">风云</a>&nbsp;
+阅读(<span id="post_view_count">0</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24095642);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fnetcasewqs%2Fp%2F24095642&amp;targetId=24095642&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
