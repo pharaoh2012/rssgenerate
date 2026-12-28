@@ -1,0 +1,508 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/netcasewqs/p/24102913" title="发布于 2026-12-28 20:58">
+    
+
+    <span role="heading" aria-level="2">一条连接，一万个调用：Vane.Rpc 的多路复用、超时与资源收敛</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                    <div id="cnblogs_post_description" style="display: none">
+        
+        - 一条连接并发：单调 RequestId + pending 表按 id 配对，响应可乱序回来，不要求 FIFO。
+- 读写分离：写侧单写者保帧边界，读侧单泵只拆帧与唤醒，业务 handler 仍可并发。
+- 超时隔离：CallTimeout 只移除本请求槽位并抛 499，不重连、不污染同连接其它调用。
+- 资源收敛：成功/超时/取消后 PendingCount 必须归零；先区分 null 与 0，再用 Little's law 定在途。
+- 工程落地：附 100 路并发、300ms 超时示例与五类生产排障表。
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<h1 id="一条连接一万个调用vanerpc-的多路复用超时与资源收敛">一条连接，一万个调用：Vane.Rpc 的多路复用、超时与资源收敛</h1>
+<p><strong>RequestId + pending 表：一条 TCP 连接如何同时承载大量在途调用</strong></p>
+<blockquote>
+<p><strong>摘要</strong>：RPC 的性能上限，往往不是“序列化快多少”，而是一条连接能不能同时跑多个调用。本文拆开 Vane.Rpc 的多路复用：单调 <code>RequestId</code>、pending 表、写侧串行化、读侧单泵分发；再用一份可编译代码证明 100 路并发后 <code>PendingCount == 0</code>，300ms <code>CallTimeout</code> 只砍掉慢请求、不污染同连接其它调用。</p>
+<ul>
+<li><strong>并发</strong>：每个请求一个唯一 <code>RequestId</code>，响应按 id 配对，不要求按发送顺序回来。</li>
+<li><strong>隔离</strong>：<code>CallTimeout</code> 到期只从 pending 表移除本请求，同连接其它请求继续跑，不需要重连。</li>
+<li><strong>收敛</strong>：并发结束、超时、取消之后，<code>PendingCount</code> 都必须回到 0；这是资源不漏的硬断言。</li>
+<li><strong>口径</strong>：<code>PendingCount</code> 对单连接 <code>DuplexRpcChannel</code> 有值，对多通道路由或一次性介质返回 <code>null</code>，不要拿 <code>null</code> 当 0。</li>
+<li><strong>工程化</strong>：用 Little's law 先算在途，再定 <code>MaxPendingCalls / MaxInflightPerConnection</code>，并附生产排障表。</li>
+</ul>
+</blockquote>
+<p><img src="https://img2024.cnblogs.com/blog/10072/202612/10072-20261228203701635-2096215043.png" alt="一条连接，一万个调用" loading="lazy"></p>
+<p>关键词：.NET、Vane.Rpc、多路复用、RequestId、CallTimeout、PendingCount、资源收敛</p>
+<blockquote>
+<p><strong>系列导航</strong>：前传 <a href="https://www.cnblogs.com/netcasewqs/p/24006591" target="_blank">Remoting 死了，WCF 封印了</a> · 01 <a href="https://www.cnblogs.com/netcasewqs/p/24078786" target="_blank">不是三套网关，是一个引擎</a> · 02 <a href="https://www.cnblogs.com/netcasewqs/p/24083385" target="_blank">一次调用的账单</a> · 03 <a href="https://www.cnblogs.com/netcasewqs/p/24087167" target="_blank">一个端口，把 Web API 做完</a> · 04 <a href="https://www.cnblogs.com/netcasewqs/p/24090639" target="_blank">别把 RPC 只挂在 TCP 上</a> · <a href="https://www.cnblogs.com/netcasewqs/p/24095642" target="_blank">05 客户端治理的四本账</a> · <strong>06 本篇：多路复用与超时收敛</strong> · 07 Redis 线程模型对比 · 08 20 字节之后 · 09 错误不是异常 · 10 服务端先学会拒绝 · 11 别把字节变成对象</p>
+</blockquote>
+<blockquote>
+<p><strong>前情与路线</strong>：第 4 篇讲九种介质怎么选，第 5 篇讲客户端治理怎么开；这一篇进入连接内部，回答“一条连接为什么能同时跑很多调用”。读完这一篇，再读第 8 篇的帧格式，就能把“并发”和“字节边界”接起来；第 7 篇则用 Redis 做横向对照，解释“像 pipeline，但不是单线程执行”。</p>
+</blockquote>
+<h2 id="一先别急着谈一万">一、先别急着谈“一万”</h2>
+<p>“一条连接一万个调用”听起来像压测口号，先把口径说清：</p>
+<ul>
+<li>它不等于“一万个请求同时压在服务端内存里”。真正的在途上限由 <code>MaxPendingCalls</code>、单连接在途护栏和服务端准入共同约束。</li>
+<li>它说的是<strong>一条连接可以同时挂多个在途调用</strong>，而不是“发一个、等一个、再发下一个”。</li>
+<li>示例用 100 路并发，是因为它足够证明三件事：id 不撞、响应能配对、结束后资源归零。容量是配置与内存的函数，不是本文的承诺数字。</li>
+</ul>
+<p>传统“请求-响应”式 RPC 常把一条连接当成一条串行队列：第二个请求必须等第一个响应回来。延迟一高，连接数就被迫堆上去；连接一多，TLS 握手、内核缓冲、文件描述符和 GC 又一起变贵。</p>
+<p>多路复用的做法相反：<strong>连接还是那一条，调用各自有 id，响应谁先回来谁先配对。</strong></p>
+<p><img src="https://img2024.cnblogs.com/blog/10072/202612/10072-20261228203753616-1213733958.png" alt="连接不是免费的：一条连接与 N 条连接" loading="lazy"></p>
+<p>这张图先把“省了什么”说清楚。多路复用不是把 socket 变成免费的：它仍然要读写、要缓冲、要调度；它省掉的是“每个并发都占一条连接”带来的握手、文件描述符、连接池和 GC 成本。反过来说，连接也不是越少越好：租户隔离、不同 SLA、不同网络路径、单连接搬运到顶，都会让你必须多开连接。<strong>连接数是资源，不是并发上限。</strong></p>
+<h2 id="二心智模型一条连接一张-pending-表">二、心智模型：一条连接，一张 pending 表</h2>
+<p>Vane.Rpc 的多路复用可以压成四个动作：</p>
+<ol>
+<li>调用方为每个请求分配一个单调递增的 <code>RequestId</code>；</li>
+<li>请求帧写进同一条连接，<code>RequestId</code> 同时进入 pending 表；</li>
+<li>服务端并发执行 handler，谁先完成谁先写回；</li>
+<li>读侧单泵收到响应，按 <code>RequestId</code> 找到对应的 <code>TaskCompletionSource</code>，唤醒那个调用。</li>
+</ol>
+<p><img src="https://img2024.cnblogs.com/blog/10072/202612/10072-20261228203721707-900435157.png" alt="一条连接，三个在途调用" loading="lazy"></p>
+<p>这张图里，响应顺序是 <code>id=2 → id=1 → id=3</code>，和发送顺序无关。多路复用不要求“按序回来”，只要求“按 id 配对”。这也是它和 Redis 式 FIFO 有序模式的根本区别：有序模式省 8 字节 <code>requestId</code>，但一条连接严格串行；多路复用多 8 字节，换的是并发在途能力。</p>
+<h3 id="21-写侧为什么只能有一个写者">2.1 写侧：为什么只能有一个写者</h3>
+<p>多个调用可以同时产生请求，但同一时刻只能有一个写者往连接里写帧。原因不是“线程安全洁癖”，而是帧有边界：两个任务各写半截头、再交叉写 body，接收方读到的就是一张拼错的帧。</p>
+<p>所以写侧只需要保证一条：<strong>每个完整的帧按顺序进入同一个出站队列，由一个写者串行刷出。</strong> 帧内部的 header、meta、body 不能被另一个调用插进来。写者可以批量合并小帧、一次 <code>Flush</code>，但“谁先入队谁先出”这条不能破。</p>
+<p>这条设计带来两个直接后果：</p>
+<ul>
+<li>大帧会占住写者，后面的小帧要等它搬完；<code>MaxFrameBytes</code> 不是“随便设大一点”的装饰。</li>
+<li>写队列本身要有水位；如果调用方无限入队，内存会先于网络爆掉。</li>
+</ul>
+<h3 id="22-读侧为什么只能有一个泵">2.2 读侧：为什么只能有一个泵</h3>
+<p>读侧同理：一条连接只有一个读泵，负责读头、校验长度、取 body、按 <code>RequestId</code> 查 pending 表。不能“每个调用起一个读任务”，因为 <code>PipeReader</code> 的 <code>AdvanceTo</code> 只能有一个消费者；两个读者同时推进游标，会出现重复消费或跳过帧。</p>
+<p>一个读泵不等于一个执行线程。读泵只做“拆帧 + 唤醒”，真正的业务执行在服务端 handler 里并发完成。这样连接层只承担搬运和配对，不承担业务阻塞；否则一个慢 handler 就会把整条连接的读循环卡死。</p>
+<p>把这两条放在一起看，多路复用的真正难点不是“发很多请求”，而是：</p>
+<table>
+<thead>
+<tr>
+<th>并发来源</th>
+<th>由谁保证</th>
+<th>破坏后的表现</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>多个调用同时发起</td>
+<td><code>RequestId</code> 单调唯一</td>
+<td>响应配错、结果串线</td>
+</tr>
+<tr>
+<td>多帧写进同一连接</td>
+<td>写侧单写者 + 出站队列</td>
+<td>帧交叉、解析失败、连接断开</td>
+</tr>
+<tr>
+<td>多响应乱序返回</td>
+<td>pending 表按 id 配对</td>
+<td>调用等不到结果、pending 泄漏</td>
+</tr>
+<tr>
+<td>单连接很多在途</td>
+<td>服务端在途闸门 + 读侧反压</td>
+<td>内存上涨、超时率上升</td>
+</tr>
+</tbody>
+</table>
+<h2 id="三完整代码100-路并发--300ms-超时">三、完整代码：100 路并发 + 300ms 超时</h2>
+<p>下面这份代码可以直接放进一个控制台工程。它把服务端、客户端、100 路并发、超时隔离和资源收敛断言放在同一个 <code>Program.cs</code> 里。</p>
+<pre><code class="language-csharp">using System.Net;
+using Vane.Container;
+using Vane.Container.Annotations;
+using Vane.Dispatch;
+using Vane.Net.Hosting;
+using Vane.Rpc;
+
+public interface ITodoService
+{
+    long Create(string title);
+    IReadOnlyList&lt;TodoItem&gt; List();
+}
+
+public sealed record TodoItem(long Id, string Title);
+
+public sealed class TodoStore
+{
+    private readonly List&lt;TodoItem&gt; _items = new();
+    private long _next;
+
+    public TodoItem Create(string title)
+    {
+        long id = Interlocked.Increment(ref _next);
+        var item = new TodoItem(id, title);
+        lock (_items) _items.Add(item);
+        return item;
+    }
+
+    public IReadOnlyList&lt;TodoItem&gt; List()
+    {
+        lock (_items) return _items.ToArray();
+    }
+}
+
+[Route("todo")]
+[NoAutoBind]
+[Component(Lifestyle = LifestyleType.Transient)]
+public sealed class RpcTodoController
+{
+    private readonly TodoStore _store;
+    public RpcTodoController(TodoStore store) =&gt; _store = store;
+
+    public long Create(string title) =&gt; _store.Create(title).Id;
+    public IReadOnlyList&lt;TodoItem&gt; List() =&gt; _store.List();
+}
+
+public interface IProbe
+{
+    Task&lt;string&gt; SlowAsync(int milliseconds);
+}
+
+[Route("probe")]
+[NoAutoBind]
+[Component(Lifestyle = LifestyleType.Transient)]
+public sealed class ProbeController
+{
+    public async ValueTask&lt;string&gt; SlowAsync(int milliseconds)
+    {
+        await Task.Delay(milliseconds).ConfigureAwait(false);
+        return "slow-done";
+    }
+}
+
+public static class Program
+{
+    public static async Task Main()
+    {
+        TodoStore store = new();
+        IDispatchEngine engine = BuildEngine(store);
+
+        HostBuilder builder = HostBuilder.CreateDefault();
+        builder.UseRpc(engine);
+        builder.MapRpc(new IPEndPoint(IPAddress.Loopback, 0));
+        await using Host host = builder.Build();
+        await host.StartAsync();
+
+        IPEndPoint bound = (IPEndPoint)host.Rpc().EndPoints[0];
+        Console.WriteLine($"server: tcp://{bound}");
+
+        // 主客户端：默认 30s 超时，先跑 100 路并发。
+        await using RpcClient client = await Rpc.Setup()
+            .Endpoint("main", bound)
+            .OpenAsync();
+
+        ITodoService todo = client.CreateProxy&lt;ITodoService&gt;();
+        Task&lt;long&gt;[] tasks = Enumerable.Range(0, 100)
+            .Select(i =&gt; Task.Run(() =&gt; todo.Create($"并发-{i}")))
+            .ToArray();
+
+        long[] ids = await Task.WhenAll(tasks);
+        Console.WriteLine($"distinct={ids.Distinct().Count()}, allPositive={ids.All(x =&gt; x &gt; 0)}");
+        Console.WriteLine($"pending after burst={client.PendingCount}");
+
+        // 短超时客户端：300ms 等 2000ms 的慢方法。
+        await using RpcClient shortClient = await Rpc.Setup()
+            .Endpoint("main", bound)
+            .Configure(o =&gt; o.CallTimeout = TimeSpan.FromMilliseconds(300))
+            .OpenAsync();
+
+        IProbe probe = shortClient.CreateProxy&lt;IProbe&gt;();
+        try
+        {
+            await probe.SlowAsync(2000);
+            Console.WriteLine("unexpected: slow call succeeded");
+        }
+        catch (DispatchException ex)
+        {
+            Console.WriteLine($"timeout status={ex.StatusCode}");
+        }
+
+        Console.WriteLine($"pending after timeout={shortClient.PendingCount}");
+    }
+
+    private static IDispatchEngine BuildEngine(TodoStore store)
+    {
+        IServiceProvider provider = new ContainerBuilder()
+            .AddSingleton(store)
+            .AddComponentAssembly(typeof(RpcTodoController).Assembly)
+            .BuildMiniContainer();
+
+        return provider.BuildDispatchEngine()
+            .MapDispatchable&lt;RpcTodoController&gt;()
+            .MapDispatchable&lt;ProbeController&gt;()
+            .Build();
+    }
+}
+</code></pre>
+<p>这份代码故意没有用 <code>Task.Delay</code> 去模拟“并发”，而是真的让 100 个代理调用同时压到一条连接上。控制台关键输出应当是这样：</p>
+<pre><code class="language-text">server: tcp://127.0.0.1:xxxxx
+distinct=100, allPositive=True
+pending after burst=0
+timeout status=499
+pending after timeout=0
+</code></pre>
+<p>四个数字分别对应四个事实：id 唯一、全部成功、并发后归零、超时后归零。</p>
+<h2 id="四超时只砍自己那一刀">四、超时：只砍自己那一刀</h2>
+<p><code>CallTimeout</code> 是“每次往返等答复的上限”，不是“服务端执行上限”。它到期时，客户端做三件事：</p>
+<ol>
+<li>从 pending 表按 <code>RequestId</code> 移除本请求；</li>
+<li>取消这个请求的等待；</li>
+<li>抛出 <code>DispatchException</code>，状态码 <code>499</code>。</li>
+</ol>
+<p>关键是第 1 步：移除的是<strong>这个 id 的槽位</strong>，不是整张表，也不是整条连接。同连接上其它请求的 <code>TaskCompletionSource</code> 不受影响，连接也不需要重建。</p>
+<p><img src="https://img2024.cnblogs.com/blog/10072/202612/10072-20261228203731647-1035531129.png" alt="超时只取消自己：300ms 的那一刀" loading="lazy"></p>
+<p>示例里慢方法要跑 2000ms，客户端只等 300ms。300ms 一到：</p>
+<ul>
+<li><code>SlowAsync</code> 这一路收到 <code>499</code>；</li>
+<li>其它已经在跑的调用继续；</li>
+<li><code>PendingCount</code> 从 2 回到 1，再回到 0；</li>
+<li>没有“幽灵请求”留在表里等一个永远不会被消费的响应。</li>
+</ul>
+<p>这也是为什么“超时”不能简单实现成“给整条连接设一个定时器”。连接级定时器一响，所有在途调用一起失败，多路复用就退化成了“一条连接一次只能有一个调用”。</p>
+<h2 id="五pendingcount资源收敛的唯一读数">五、<code>PendingCount</code>：资源收敛的唯一读数</h2>
+<p><code>PendingCount</code> 的定义很窄，但很有用：</p>
+<pre><code class="language-csharp">/// &lt;summary&gt;当前活动通道在途请求数（资源收敛诊断）；路由通道（多通道默认）无单一通道，返回 null。&lt;/summary&gt;
+public int? PendingCount
+{
+    get
+    {
+        IRpcChannel channel = _primary is null
+            ? (_defaultEngine.Channel ?? _group.Entries[0].Channel)
+            : _pinned[_primary].Channel;
+        return channel is DuplexRpcChannel duplex ? duplex.PendingCount : null;
+    }
+}
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th>返回</th>
+<th>怎么用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>单连接双向通道 <code>DuplexRpcChannel</code></td>
+<td>当前在途请求数</td>
+<td>并发/超时/取消后的收敛断言</td>
+</tr>
+<tr>
+<td>多通道路由（默认）</td>
+<td><code>null</code></td>
+<td>没有单一通道，不能拿 <code>null</code> 当 0</td>
+</tr>
+<tr>
+<td>一次性介质（HTTP 等）</td>
+<td><code>null</code></td>
+<td>没有可配对的在途表</td>
+</tr>
+</tbody>
+</table>
+<p>所以生产里不要写 <code>Assert(client.PendingCount == 0)</code> 而不看通道形态；先确认你拿到的不是 <code>null</code>。在单连接测试里，它是很硬的“资源不漏”证据；在多通道生产里，它更多是“这条客户端没有唯一在途表”的提示。</p>
+<p><img src="https://img2024.cnblogs.com/blog/10072/202612/10072-20261228203805825-775609579.png" alt="一次调用的生命周期：从槽位到归零" loading="lazy"></p>
+<h3 id="51-为什么只归零还不够">5.1 为什么“只归零”还不够</h3>
+<p><code>PendingCount</code> 回到 0 只能证明表里没有残留，不能证明每条路径都对。真正要验收的是五个动作：</p>
+<ol>
+<li>成功响应按 id 命中，槽位只移除一次；</li>
+<li>本地超时按 id 移除，抛 <code>499</code>，不重连；</li>
+<li>调用方取消按 id 移除，分类是 <code>Canceled</code>，不进入熔断；</li>
+<li>连接关闭时，本连接所有槽位统一失败，不留下悬挂等待；</li>
+<li>未知 id 的响应要被识别为孤儿帧，不能悄悄唤醒别的调用。</li>
+</ol>
+<p>第 5 条最容易被漏：响应回来时，对应的槽位可能已经因超时被移除。此时不是“再创建一次”，也不是“丢掉当没发生”，而是要计入协议/诊断计数。否则线上看到的是 pending 归零，实际却在反复处理孤儿响应。</p>
+<h2 id="六三种结束不要混">六、三种“结束”不要混</h2>
+<p>多路复用最容易出错的地方，不是并发本身，而是把三种结束混成一个：</p>
+<table>
+<thead>
+<tr>
+<th>结束方式</th>
+<th>谁产生</th>
+<th>状态码</th>
+<th>分类</th>
+<th>处置</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>本地 <code>CallTimeout</code> 到期</td>
+<td>通道看门狗</td>
+<td><code>499</code></td>
+<td><code>Timeout</code> / 取消</td>
+<td>只影响本请求；可换通道再试</td>
+</tr>
+<tr>
+<td>调用方 <code>CancellationToken</code> 取消</td>
+<td>业务/宿主</td>
+<td><code>499</code></td>
+<td><code>Canceled</code></td>
+<td>本地主动取消；不计下游健康度</td>
+</tr>
+<tr>
+<td>端到端 deadline 过期</td>
+<td>服务端进业务前</td>
+<td><code>504</code></td>
+<td><code>Timeout</code></td>
+<td>对端期限；按 deadline 语义处理</td>
+</tr>
+</tbody>
+</table>
+<p>三者都表现为“没等到结果”，但处置结论不同：</p>
+<ul>
+<li>本地超时可能是这条通道堵了，换条通道可能成功；</li>
+<li>调用方取消是“我不要了”，不应该去熔断下游；</li>
+<li>服务端 504 是“你给的时间到了”，它代表对端期限，不是本地看门狗。</li>
+</ul>
+<p>把这三类混成一个 <code>500</code>，监控上就只剩“失败很多”，既不知道该扩容、该重试，还是该改业务。</p>
+<h2 id="七生产参数并发上限与超时预算">七、生产参数：并发上限与超时预算</h2>
+<table>
+<thead>
+<tr>
+<th>参数</th>
+<th>位置</th>
+<th>作用</th>
+<th>建议</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>MaxPendingCalls</code></td>
+<td>客户端</td>
+<td>单客户端在途调用上限</td>
+<td>按内存与下游承载定，不要只看压测峰值</td>
+</tr>
+<tr>
+<td><code>CallTimeout</code></td>
+<td>客户端</td>
+<td>每次往返等答复上限</td>
+<td>大于 P99 往返，小于业务可接受等待</td>
+</tr>
+<tr>
+<td><code>MaxInflightPerConnection</code></td>
+<td>服务端</td>
+<td>单连接在途软上限</td>
+<td>默认 128；大正文场景要更保守</td>
+</tr>
+<tr>
+<td><code>MaxOutstandingFrames</code></td>
+<td>服务端</td>
+<td>宿主级在途帧上限</td>
+<td>默认 4096；饱和时停止读，靠 TCP 反压</td>
+</tr>
+<tr>
+<td><code>Admission</code></td>
+<td>服务端</td>
+<td>准入配额，超限 429</td>
+<td>按租户/路由配，默认关闭</td>
+</tr>
+</tbody>
+</table>
+<p>一个常见的错误是只调大 <code>MaxPendingCalls</code>，不调服务端的在途护栏。客户端把一万个请求塞进一条连接，服务端却只有 128 个在途槽位，结果就是客户端 pending 表越来越长、超时越来越多。多路复用的容量是两端共同决定的，不是客户端单方面“开大”。</p>
+<h3 id="71-容量怎么估先用-littles-law再谈上限">7.1 容量怎么估：先用 Little's law，再谈上限</h3>
+<p>在途调用不是“端口数”，也不是“线程数”。它由吞吐和延迟共同决定：</p>
+<p>[<br>
+L = \lambda \times W<br>
+]</p>
+<p>其中 (L) 是平均在途调用数，(\lambda) 是每秒完成的调用数，(W) 是平均往返时间。举例说明，不是本文实测：如果一条链路稳定跑 2,000 req/s，P99 往返 30ms，那么平均在途大约是 (2000 \times 0.03 = 60)。突发流量和长尾会让峰值高于平均值，所以 <code>MaxPendingCalls</code> 要按峰值留余量，而不是刚好等于 60。</p>
+<p>估算顺序建议是：</p>
+<ol>
+<li>先测业务真实 QPS 与 P99 往返，算出平均在途；</li>
+<li>按突发系数放大，得到峰值在途；</li>
+<li>再看单连接能承载多少在途，决定连接数；</li>
+<li>最后才设 <code>MaxPendingCalls / MaxInflightPerConnection / MaxOutstandingFrames</code>。</li>
+</ol>
+<p>反过来先拍一个“一万”，再去找业务填满它，通常会得到两个结果：客户端排队、服务端超时，而吞吐没有变。</p>
+<h2 id="八生产排障先看-pending再看超时来源">八、生产排障：先看 pending，再看超时来源</h2>
+<p>多路复用出问题时，现象往往都长成“超时”，但根因不在同一层。先按下面这张表分层，不要一上来就调大超时：</p>
+<table>
+<thead>
+<tr>
+<th>现象</th>
+<th>更像哪一层</th>
+<th>先看什么</th>
+<th>处置</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>PendingCount</code> 单调上涨，吞吐不涨</td>
+<td>pending 泄漏 / 响应没配对</td>
+<td>孤儿响应、通道形态、异常路径是否漏移除</td>
+<td>修配对与归还，不要先调大上限</td>
+</tr>
+<tr>
+<td>同一时刻大批调用一起 <code>499</code></td>
+<td>连接/客户端的统一超时</td>
+<td>是否有连接级看门狗、连接是否被重置</td>
+<td>检查实现，不应让连接级定时器误伤所有调用</td>
+</tr>
+<tr>
+<td>一条慢路由拖慢同连接其它路由</td>
+<td>服务端 handler 阻塞或单连接 HOL</td>
+<td><code>MaxInflightPerConnection</code>、<code>TrustHandlerNonBlocking</code></td>
+<td>修同步阻塞；不要用调大超时掩盖</td>
+</tr>
+<tr>
+<td>客户端 <code>504</code>，本地超时没到</td>
+<td>服务端 deadline 到期</td>
+<td>deadline 透传、时钟偏差</td>
+<td>按对端期限处理，不要当本地看门狗</td>
+</tr>
+<tr>
+<td>吞吐稳定但内存持续涨</td>
+<td>大帧 + 在途槽位</td>
+<td><code>MaxFrameBytes</code>、在途峰值、出站水位</td>
+<td>限制帧大小与在途，不要只扩堆</td>
+</tr>
+</tbody>
+</table>
+<p>排查顺序是：<strong>先确认 pending 是否收敛，再确认失败码是 <code>499</code> 还是 <code>504</code>，最后才看单条异常栈。</strong> 这三步能把“客户端等不到”“服务端没做完”“传输断了”分开。</p>
+<h2 id="九可运行验证">九、可运行验证</h2>
+<pre><code class="language-powershell">dotnet run --project samples/Vane.Rpc.Samples -- R06
+</code></pre>
+<p>控制台预期（节选）：</p>
+<pre><code class="language-text">  [server] tcp://127.0.0.1:&lt;port&gt;
+  [client] Dispatch&lt;long&gt;          -&gt; id=1
+  [client] 100 并发唯一 Id         -&gt; distinct=100
+  [client] 100 并发全部成功        -&gt; ok
+  [client] PendingCount 收敛       -&gt; 0
+  [client] 超时 -&gt; 499             -&gt; status=499
+  [client] 超时后 PendingCount 收敛 -&gt; 0
+</code></pre>
+<p>对应测试定位：</p>
+<ul>
+<li>并发配对 / 在途收敛：<code>tests/Vane.Rpc.Tests/StabilityTests.cs</code>、<code>InflightPeakTests.cs</code></li>
+<li>超时 / 取消隔离：<code>CancellationBackpressureTests.cs</code>、<code>CancellationGhostCountTests.cs</code>、<code>CancellationReuseTests.cs</code></li>
+</ul>
+<h2 id="十要点">十、要点</h2>
+<ul>
+<li>多路复用的核心不是“线程多”，而是 <code>RequestId</code> + pending 表把响应配对回各自调用。</li>
+<li><code>CallTimeout</code> 只取消本请求，按 id 移除槽位，不污染同连接其它调用。</li>
+<li>资源收敛看 <code>PendingCount</code>，但要先确认通道形态；<code>null</code> 不是 0。</li>
+<li>本地超时、调用方取消、服务端 deadline 是三种结束，状态码和处置都不同。</li>
+</ul>
+<blockquote>
+<p>代码与教程：<code>docs/book</code> 16 章、<code>samples/Vane.Rpc.Samples</code> 可运行示例；Vane.Rpc 1.1.0，<code>net10.0</code> / <code>net11.0</code>，MIT。<br>
+仓库：<a href="https://gitee.com/netcasewqs/vane.rpc" target="_blank" rel="noopener nofollow">gitee.com/netcasewqs/vane.rpc</a> · <a href="https://www.nuget.org/packages/Vane.Rpc" target="_blank" rel="noopener nofollow">NuGet</a></p>
+</blockquote>
+<h2 id="参考资料">参考资料</h2>
+<ul>
+<li>Vane.Rpc 源码与书稿：<a href="https://gitee.com/netcasewqs/vane.rpc" target="_blank" rel="noopener nofollow">https://gitee.com/netcasewqs/vane.rpc</a></li>
+<li>第 06 章：并发多路复用、超时与资源收敛（仓内 <code>docs/book/06-并发多路复用超时与收敛.md</code>）</li>
+<li>示例：<code>samples/Vane.Rpc.Samples/Examples/R06_RpcStability.cs</code></li>
+</ul>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-28 20:58">2026-12-28 20:58</span>&nbsp;
+<a href="https://www.cnblogs.com/netcasewqs">风云</a>&nbsp;
+阅读(<span id="post_view_count">32</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24102913);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fnetcasewqs%2Fp%2F24102913&amp;targetId=24102913&amp;targetType=0" target="_blank">举报</a>
+</div>
+        

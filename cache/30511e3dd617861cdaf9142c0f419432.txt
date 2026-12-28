@@ -1,0 +1,423 @@
+
+		<h1 class="postTitle">
+			<a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/bolingcavalry/p/24101976" title="发布于 2026-12-28 18:38">
+    
+
+    <span role="heading" aria-level="2">JDK 28 结构化并发转正：我把 3 个串行接口改成 StructuredTaskScope，耗时从 905ms 降到 300ms</span>
+    
+
+</a>
+
+		</h1>
+		<div class="clear"></div>
+		<div class="postBody">
+			    <div id="cnblogs_post_description" style="display: none">
+        <img src="https://img2024.cnblogs.com/blog/485422/202612/485422-20261228183810958-1047648970.png" alt="JDK 28 结构化并发转正：我把 3 个串行接口改成 StructuredTaskScope，耗时从 905ms 降到 300ms" class="desc_img">
+        JDK 28 的 JEP 543 把 StructuredTaskScope 转正，本文用虚拟线程与结构化并发把 3 个串行下游接口改成并行，实测耗时从 905ms 降到 300ms，并给出失败短路、取消传播、超时控制与常见误区。
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>2026 年 12 月 3 日，JDK 28 进入 Rampdown Phase One，12 项 JEP 全部冻结，其中 JEP 543 把预览了七轮的 Structured Concurrency（结构化并发）提升为正式 API，OpenJDK 页面给出的 GA 日期是 2027 年 3 月 9 日。目前主流生产环境大多还停在 JDK 25 LTS，但虚拟线程转正之后，接口聚合、多副本查询这类 fork 子任务的代码越来越多，问题也跟着出现：一个下游失败，其余子任务还在后台跑；线程转储里只有一堆互不相干的虚拟线程，父子关系全靠猜。本文围绕 JDK 28 正式版的 StructuredTaskScope，先给整体结构与四种 Joiner 分类，再用本机 JDK 28 EA 跑一个订单聚合示例，随后给出泄漏对照实验、超时竞速、线程转储、迁移踩坑与选型清单。</p>
+<p>目录</p>
+<ul>
+<li>一、总览：一次聚合请求里的三个层次</li>
+<li>二、分类：四种内置 Joiner 的差别</li>
+<li>三、实战：订单聚合接口的三种写法</li>
+<li>四、失败传播：慢任务到底有没有被取消</li>
+<li>五、超时与竞速：两个常见变体</li>
+<li>六、可诊断性：线程转储里的作用域层级</li>
+<li>七、踩坑与迁移：预览期的写法不能照抄</li>
+<li>八、选型：什么时候用它，什么时候留用旧工具</li>
+<li>九、常见问题 FAQ</li>
+<li>十、总结与下一步</li>
+</ul>
+<h2 id="一总览一次聚合请求里的三个层次">一、总览：一次聚合请求里的三个层次</h2>
+<p>JDK 28 的结构化并发不是新的线程池，也不是 CompletableFuture 的替代品。它做的是给「一组相关子任务」画出生命周期边界：子任务只能返回给打开它的代码块，不能比父任务活得更久。JEP 543 的目标写得很直接，消除线程泄漏与取消延迟，同时让线程转储能把任务层级显示出来。</p>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://img2024.cnblogs.com/blog/485422/202612/485422-20261228173514533-1151279907.png" class="lazyload"></p>
+<blockquote>
+<p>图 1：一次订单聚合请求的三个层次。Owner 线程打开作用域，作用域管理子任务生命周期，ScopedValue 负责上下文传递，运行时把作用域作为 threadContainer 暴露给线程转储。</p>
+</blockquote>
+<p>Loom 项目的三件套各有分工。虚拟线程（JEP 444，JDK 21 转正）解决线程太贵的问题，让每个子任务都能拥有独立线程；StructuredTaskScope 管任务树、失败传播、取消与超时，不管容量控制；ScopedValue（JEP 506，JDK 25 转正）在作用域内传递有界上下文，子任务继承同一份绑定。对照 JEP 543 里给出的 ExecutorService 反例，旧的 Future 写法有三个缺口：子任务失败后其他任务继续运行，造成线程泄漏；调用线程被中断时中断不传播；慢任务拖住 get()，取消只能靠手工 cancel。根本原因在于任务的父子关系只存在于开发者的脑海里，运行期没有任何结构承载它。</p>
+<h2 id="二分类四种内置-joiner-的差别">二、分类：四种内置 Joiner 的差别</h2>
+<p>四种内置策略的差别集中在两个问题上：join 什么时候返回，失败时如何处置其余子任务。先把它们按「全部成功型」与「任一成功型」分成两类，再对照各自返回值与适用场景，选型就不会乱。</p>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://img2024.cnblogs.com/blog/485422/202612/485422-20261228173514443-622212816.png" class="lazyload"></p>
+<blockquote>
+<p>图 2：四种内置 Joiner 的行为对照。默认 open() 与 awaitAllSuccessfulOrThrow 语义相同，allSuccessfulOrThrow 额外汇总结果，anySuccessfulOrThrow 对应竞速场景。</p>
+</blockquote>
+<table>
+<thead>
+<tr>
+<th>策略</th>
+<th>join 返回值</th>
+<th>失败时的行为</th>
+<th>典型场景</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>open()</code></td>
+<td><code>null</code></td>
+<td>首个失败触发取消其余子任务</td>
+<td>需要逐个读取 Subtask 做差异化处理</td>
+</tr>
+<tr>
+<td><code>awaitAllSuccessfulOrThrow</code></td>
+<td><code>null</code></td>
+<td>任一失败触发取消其余子任务</td>
+<td>配合自定义逻辑，不关心返回值</td>
+</tr>
+<tr>
+<td><code>allSuccessfulOrThrow</code></td>
+<td><code>List&lt;T&gt;</code></td>
+<td>任一失败触发取消其余子任务</td>
+<td>同类型子任务批量调用</td>
+</tr>
+<tr>
+<td><code>anySuccessfulOrThrow</code></td>
+<td>首个成功结果</td>
+<td>成功后取消其余子任务</td>
+<td>多副本竞速、冗余服务兜底</td>
+</tr>
+</tbody>
+</table>
+<p>JEP 543 提到一个容易被忽略的细节：内置工厂方法还有接收 <code>Function&lt;Throwable, R_X&gt;</code> 的重载，用来把子任务异常转换成 <code>join()</code> 声明的受检异常。另一条硬约束是 Joiner 不能复用，每个作用域都要新建一个实例。JDK 28 的 javap 结果也印证了接口形状，<code>Joiner</code> 的抽象方法是 <code>result()</code> 与 <code>timeout()</code>，<code>onFork</code> 与 <code>onComplete</code> 是带默认实现的回调，返回 boolean 表示是否取消作用域。</p>
+<h2 id="三实战订单聚合接口的三种写法">三、实战：订单聚合接口的三种写法</h2>
+<h3 id="31-环境与-maven-依赖">3.1 环境与 Maven 依赖</h3>
+<p>本机环境是 Windows 11、JDK 28 EA build 29，<code>java -version</code> 输出 <code>openjdk version "28-ea" 2027-03-23</code>，构建号 <code>28-ea+29-2360</code>，Maven 3.9.16，maven-compiler-plugin 3.14.0。整个工程没有任何 <code>--enable-preview</code> 配置，这是 JDK 28 与 JDK 27 及以前版本最直接的区别。</p>
+<pre><code>&lt;?xml version="1.0" encoding="UTF-8"?&gt;
+&lt;project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd"&gt;
+    &lt;modelVersion&gt;4.0.0&lt;/modelVersion&gt;
+    &lt;groupId&gt;com.example&lt;/groupId&gt;
+    &lt;artifactId&gt;structured-concurrency-demo&lt;/artifactId&gt;
+    &lt;version&gt;1.0-SNAPSHOT&lt;/version&gt;
+    &lt;packaging&gt;jar&lt;/packaging&gt;
+
+    &lt;properties&gt;
+        &lt;maven.compiler.release&gt;28&lt;/maven.compiler.release&gt;
+        &lt;project.build.sourceEncoding&gt;UTF-8&lt;/project.build.sourceEncoding&gt;
+    &lt;/properties&gt;
+
+    &lt;build&gt;
+        &lt;plugins&gt;
+            &lt;plugin&gt;
+                &lt;groupId&gt;org.apache.maven.plugins&lt;/groupId&gt;
+                &lt;artifactId&gt;maven-compiler-plugin&lt;/artifactId&gt;
+                &lt;version&gt;3.14.0&lt;/version&gt;
+            &lt;/plugin&gt;
+        &lt;/plugins&gt;
+    &lt;/build&gt;
+&lt;/project&gt;
+</code></pre>
+<h3 id="32-核心代码">3.2 核心代码</h3>
+<p>示例模拟订单详情接口：一次请求要调用用户、优惠券、物流三个下游服务，每个下游用 <code>Thread.sleep(300)</code> 模拟 300ms 网络耗时。全部代码放在 <code>com.example.sc</code> 包下，完整工程说明见文末。</p>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://img2024.cnblogs.com/blog/485422/202612/485422-20261228173514590-1724100214.png" class="lazyload"></p>
+<blockquote>
+<p>图 3：StructuredTaskScope 的五个动作与失败分支。open() 打开作用域，fork() 启动子任务，join() 汇合，get() 取结果，close() 兜底取消并等待线程终止。</p>
+</blockquote>
+<pre><code>package com.example.sc;
+
+import java.util.List;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.StructuredTaskScope;
+import java.util.concurrent.StructuredTaskScope.Subtask;
+
+public class OrderDetailApp {
+
+    record User(String id, String name) { }
+    record Coupon(String code, int amount) { }
+    record Route(String carrier, String eta) { }
+    record OrderDetail(User user, List&lt;Coupon&gt; coupons, Route route) { }
+
+    static User findUser(String id) throws InterruptedException {
+        Thread.sleep(300);
+        return new User(id, "欣宸");
+    }
+
+    static List&lt;Coupon&gt; listCoupons(String id) throws InterruptedException {
+        Thread.sleep(300);
+        return List.of(new Coupon("SC-2026", 30));
+    }
+
+    static Route queryRoute(String id) throws InterruptedException {
+        Thread.sleep(300);
+        return new Route("SF", "次日达");
+    }
+
+    // 写法一：串行调用
+    static OrderDetail serial(String id) throws InterruptedException {
+        User user = findUser(id);
+        List&lt;Coupon&gt; coupons = listCoupons(id);
+        Route route = queryRoute(id);
+        return new OrderDetail(user, coupons, route);
+    }
+
+    // 写法二：ExecutorService + Future
+    static OrderDetail withExecutor(ExecutorService pool, String id)
+            throws InterruptedException, ExecutionException {
+        Future&lt;User&gt; user = pool.submit(() -&gt; findUser(id));
+        Future&lt;List&lt;Coupon&gt;&gt; coupons = pool.submit(() -&gt; listCoupons(id));
+        Future&lt;Route&gt; route = pool.submit(() -&gt; queryRoute(id));
+        return new OrderDetail(user.get(), coupons.get(), route.get());
+    }
+
+    // 写法三：StructuredTaskScope 默认完成策略，任一失败即失败
+    static OrderDetail withScope(String id) throws InterruptedException, ExecutionException {
+        try (var scope = StructuredTaskScope.open()) {
+            Subtask&lt;User&gt; user = scope.fork(() -&gt; findUser(id));
+            Subtask&lt;List&lt;Coupon&gt;&gt; coupons = scope.fork(() -&gt; listCoupons(id));
+            Subtask&lt;Route&gt; route = scope.fork(() -&gt; queryRoute(id));
+            scope.join();
+            return new OrderDetail(user.get(), coupons.get(), route.get());
+        }
+    }
+
+    // 计时：先预热一次，再跑 5 轮取平均
+    @FunctionalInterface
+    interface Call {
+        OrderDetail run() throws Exception;
+    }
+
+    static void bench(String name, Call call) throws Exception {
+        call.run();
+        long total = 0;
+        int rounds = 5;
+        for (int i = 0; i &lt; rounds; i++) {
+            long start = System.nanoTime();
+            call.run();
+            total += System.nanoTime() - start;
+        }
+        System.out.printf("%-28s 平均 %d ms%n", name, (total / rounds) / 1_000_000);
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.println("java.version = " + System.getProperty("java.version"));
+        ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
+        try {
+            bench("串行调用", () -&gt; serial("u-1"));
+            bench("ExecutorService + Future", () -&gt; withExecutor(pool, "u-1"));
+            bench("StructuredTaskScope", () -&gt; withScope("u-1"));
+        } finally {
+            pool.shutdown();
+        }
+    }
+}
+</code></pre>
+<p>作用域的参数不落在配置文件里，而是在打开作用域时通过 <code>StructuredTaskScope.Configuration</code> 声明。<code>withName</code> 设置作用域名称，<code>withTimeout</code> 设置截止时间，<code>withThreadFactory</code> 指定子任务线程的创建方式，三个方法都返回新的 Configuration 对象：</p>
+<pre><code>try (var scope = StructuredTaskScope.open(
+        StructuredTaskScope.Joiner.&lt;String&gt;awaitAllSuccessfulOrThrow(),
+        cf -&gt; cf.withName("order-detail").withTimeout(Duration.ofMillis(200)))) {
+    // fork / join
+}
+</code></pre>
+<h3 id="33-实测输出">3.3 实测输出</h3>
+<p>同一台机器、同一份代码，三个版本各跑 5 轮取平均：</p>
+<pre><code>java.version = 28-ea
+串行调用                         平均 905 ms
+ExecutorService + Future     平均 302 ms
+StructuredTaskScope          平均 300 ms
+聚合结果: OrderDetail[user=User[id=u-1, name=欣宸], coupons=[Coupon[code=SC-2026, amount=30]], route=Route[carrier=SF, eta=次日达]]
+</code></pre>
+<p>并发把三次串行叠加压到接近单次下游耗时，这是并行本身的收益；StructuredTaskScope 与 ExecutorService 的耗时几乎一样，它不是性能开关，换来的是失败传播、取消与诊断能力。</p>
+<p>数字来自本机 <code>Thread.sleep</code> 模拟，不代表线上压测，但足以对照行为差异。</p>
+<h2 id="四失败传播慢任务到底有没有被取消">四、失败传播：慢任务到底有没有被取消</h2>
+<p>真实接口里最常见的事故是「一个下游挂了，另一个下游还在慢慢跑」。下面这个对照实验让快任务在 100ms 后抛异常，慢任务需要 2000ms，观察调用方拿到异常之后慢任务的去向。</p>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://img2024.cnblogs.com/blog/485422/202612/485422-20261228173514500-660543111.png" class="lazyload"></p>
+<blockquote>
+<p>图 4：快速失败时的时序对照。ExecutorService 版本在 118ms 把异常返回给调用方，慢任务继续运行到 2000ms；StructuredTaskScope 版本在 105ms 中断慢任务，close() 等它结束后才返回。</p>
+</blockquote>
+<pre><code>static String slowDownstream() throws InterruptedException {
+    Thread.sleep(2000);
+    return "slow-ok";
+}
+
+static String fastFailure() throws InterruptedException {
+    Thread.sleep(100);
+    throw new IllegalStateException("库存服务返回 500");
+}
+
+// ExecutorService：两个 Future 分别 submit，依次 get
+Future&lt;String&gt; slow = pool.submit(LeakDemo::slowDownstream);
+Future&lt;String&gt; fast = pool.submit(LeakDemo::fastFailure);
+fast.get();   // 这里抛出 ExecutionException，slow 不受影响
+slow.get();
+
+// StructuredTaskScope：同一作用域内 fork，join 一次汇合
+try (var scope = StructuredTaskScope.open()) {
+    Subtask&lt;String&gt; slow = scope.fork(LeakDemo::slowDownstream);
+    Subtask&lt;String&gt; fast = scope.fork(LeakDemo::fastFailure);
+    scope.join();          // 抛出 ExecutionException(cause=IllegalStateException)
+    System.out.println(slow.get() + fast.get());
+}
+</code></pre>
+<p>实测输出（JDK 28 EA，原始输出节选）：</p>
+<pre><code>--- ExecutorService ---
+ExecutorService: 调用方 118 ms 就拿到了异常: java.lang.IllegalStateException: 库存服务返回 500
+ExecutorService: slow 任务是否被取消? false
+ExecutorService: 2.5 秒后 slow 任务已跑完? true
+--- StructuredTaskScope ---
+  [slow] 被中断，实际只跑了 105 ms
+StructuredTaskScope: 调用方 108 ms 拿到异常: java.lang.IllegalStateException: 库存服务返回 500
+</code></pre>
+<p>对照结果很清楚。ExecutorService 版本里 <code>slow.isCancelled()</code> 为 false，2.5 秒后慢任务照常跑完，线程、连接、下游配额都被白占；StructuredTaskScope 版本在 105ms 就把中断送到了慢任务，调用方拿到异常的时间基本一致。JEP 543 对 <code>close()</code> 的语义有明确约束：作用域关闭时取消剩余子任务，并且始终等待子任务线程结束，所以异常返回的那一刻不会留下后台线程。</p>
+<h2 id="五超时与竞速两个常见变体">五、超时与竞速：两个常见变体</h2>
+<p>超时用 <code>withTimeout(Duration)</code> 声明，它作用于整个作用域而不是单个子任务。作用域以超时方式打开后，如果在 <code>join()</code> 之前或期间到期，作用域被取消，<code>join()</code> 抛出以 <code>CancelledByTimeoutException</code> 为 cause 的 ExecutionException。多副本竞速用 <code>anySuccessfulOrThrow()</code>，任一子任务成功即返回，其余副本随作用域关闭被取消。</p>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://img2024.cnblogs.com/blog/485422/202612/485422-20261228173514457-1286525082.png" class="lazyload"></p>
+<blockquote>
+<p>图 5：超时取消与多副本竞速的执行路径。超时场景中 user 100ms 返回、logistics 1000ms 未返回，200ms 截止时间触发取消；竞速场景中 replica-b 在 200ms 胜出。</p>
+</blockquote>
+<pre><code>// 超时：200ms 没回来就取消整个作用域
+try (var scope = StructuredTaskScope.open(
+        StructuredTaskScope.Joiner.&lt;String&gt;awaitAllSuccessfulOrThrow(),
+        cf -&gt; cf.withName("order-detail").withTimeout(Duration.ofMillis(200)))) {
+    scope.fork(() -&gt; downstream("user", 100));
+    scope.fork(() -&gt; downstream("logistics", 1000));
+    scope.join();
+} catch (ExecutionException e) {
+    // e.getCause() 是 CancelledByTimeoutException
+}
+
+// 竞速：三个副本同时请求，谁先成功用谁
+try (var scope = StructuredTaskScope.open(
+        StructuredTaskScope.Joiner.&lt;String&gt;anySuccessfulOrThrow())) {
+    scope.fork(() -&gt; downstream("replica-a", 800));
+    scope.fork(() -&gt; downstream("replica-b", 200));
+    scope.fork(() -&gt; downstream("replica-c", 500));
+    String winner = scope.join();
+}
+</code></pre>
+<p>实测输出：</p>
+<pre><code>耗时 215 ms, join 抛出 ExecutionException, cause=CancelledByTimeoutException
+cause 是 CancelledByTimeoutException? true
+竞速胜出 replica-b-ok, 耗时 207 ms
+</code></pre>
+<p>超时场景在 215ms 返回，比 200ms 的配置多出约 15ms，这部分是调度与线程终止的开销。竞速场景在 207ms 拿到 replica-b 的结果，两个慢副本不会拖到 500ms 和 800ms。超时只约束等待时间，不负责下游资源的配额，连接池大小与限流仍然要单独配置。</p>
+<h2 id="六可诊断性线程转储里的作用域层级">六、可诊断性：线程转储里的作用域层级</h2>
+<p>JEP 543 的目标之一，是让线程转储把任务层级显示出来。JDK 28 沿用了虚拟线程引入的 JSON 线程转储格式，用 <code>jcmd &lt;pid&gt; Thread.dump_to_file -format=json dump.json</code> 导出，每个作用域对应一个 threadContainer 对象，里面是该作用域内 fork 的线程数组与堆栈，并带有 owner 与 parent 字段。</p>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://img2024.cnblogs.com/blog/485422/202612/485422-20261228173514482-1153983647.png" class="lazyload"></p>
+<blockquote>
+<p>图 6：线程转储里看到的作用域层级结构。withName("order-detail") 设置的名字直接出现在 container 字段，子任务以 virtual: true 的虚拟线程挂在作用域之下。</p>
+</blockquote>
+<pre><code>try (var scope = StructuredTaskScope.open(
+        StructuredTaskScope.Joiner.&lt;String&gt;awaitAllSuccessfulOrThrow(),
+        cf -&gt; cf.withName("order-detail"))) {
+    Subtask&lt;String&gt; user = scope.fork(() -&gt; { Thread.sleep(8000); return "user"; });
+    Subtask&lt;String&gt; route = scope.fork(() -&gt; { Thread.sleep(8000); return "route"; });
+    scope.join();
+}
+</code></pre>
+<p>作用域打开期间执行转储，导出文件的 <code>threadContainers</code> 里能看到这样的结构（字段节选）：</p>
+<pre><code>{
+  "container": "order-detail/java.util.concurrent.StructuredTaskScopeImpl@12a3a380",
+  "parent": "&lt;root&gt;",
+  "owner": 3,
+  "threads": [
+    {
+      "tid": 24,
+      "virtual": true,
+      "state": "TIMED_WAITING",
+      "stack": ["java.base/java.lang.Thread.sleep(Thread.java:618)",
+                "com.example.sc.DumpDemo.lambda$main$1(DumpDemo.java:18)",
+                "java.base/java.util.concurrent.StructuredTaskScopeImpl$SubtaskImpl.run(StructuredTaskScopeImpl.java:362)"]
+    }
+  ]
+}
+</code></pre>
+<p>这份输出比文本版线程栈好用得多。container 字段直接给出作用域名与实现类，owner 指向 owner 线程的 tid，每个子任务线程的栈顶都经过 <code>StructuredTaskScopeImpl$SubtaskImpl.run</code>。线上排查接口卡顿时，按作用域名就能把一个请求 fork 出去的子任务一次列全，不用再靠线程名去猜。</p>
+<h2 id="七踩坑与迁移预览期的写法不能照抄">七、踩坑与迁移：预览期的写法不能照抄</h2>
+<p>结构化并发从 JDK 19 孵化算起，经历了九次 JEP 迭代，API 形状改过好几轮。社区里流传的示例很多来自 JDK 21 到 JDK 24，直接复制到 JDK 28 会编译不过。</p>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://img2024.cnblogs.com/blog/485422/202612/485422-20261228173514500-408622473.png" class="lazyload"></p>
+<blockquote>
+<p>图 7：九个版本的 API 演进时间线。JDK 25 的 JEP 505 把公共构造器换成静态工厂 open()，JDK 27 的 JEP 533 给 join() 增加了异常类型参数，JDK 28 的 JEP 543 只去掉预览标记。</p>
+</blockquote>
+<p>最容易踩混的是四处。第一处是 <code>new StructuredTaskScope.ShutdownOnFailure()</code> 与 <code>joinUntil()</code> 这类旧写法，JDK 25 起已经不存在，取而代之的是 <code>open(Joiner)</code> 加 <code>Configuration.withTimeout</code>。第二处是异常类型，JDK 26 及以前预览版抛出的 <code>FailedException</code> 已替换为 <code>ExecutionException</code>，<code>StructuredTaskScope.TimeoutException</code> 被移除，超时改为 <code>CancelledByTimeoutException</code> 作为 cause。第三处是 <code>fork</code> 的返回值，从 JDK 21 起就是 <code>Subtask</code>，不再是 <code>Future</code>，读取结果用 <code>get()</code>。第四处是自定义 Joiner 的签名，JDK 27 起多了第三个类型参数 <code>R_X</code>。</p>
+<p>写示例时实际撞到三个运行时行为，整理成踩坑记录：</p>
+<blockquote>
+<ol>
+<li>在 join() 之前调用 <code>Subtask.get()</code>，抛出 <code>IllegalStateException</code>。结果只能在 join 返回后读取，这一点与旧版 Future 的直觉相反。</li>
+<li>在子任务线程里对父作用域调用 <code>fork()</code>，join() 抛出 <code>ExecutionException</code>，根因是 <code>java.lang.WrongThreadException: Current thread not owner</code>。作用域的 fork/join 只能由 owner 线程调用。</li>
+<li>fork 之后忘记调用 join()，退出 try 块时抛 <code>IllegalStateException: Owner did not join after forking</code>。作用域可以取消剩余任务，但不会替 owner 决定结果。</li>
+</ol>
+</blockquote>
+<p>对应的复现代码很短：</p>
+<pre><code>// 坑 1：join 之前读结果
+try (var scope = StructuredTaskScope.open()) {
+    Subtask&lt;String&gt; task = scope.fork(() -&gt; { Thread.sleep(100); return "ok"; });
+    System.out.println(task.get());   // IllegalStateException
+    scope.join();
+}
+
+// 坑 2：子任务线程里 fork 父作用域
+try (var scope = StructuredTaskScope.&lt;String&gt;open()) {
+    Subtask&lt;String&gt; outer = scope.fork(() -&gt; {
+        Subtask&lt;String&gt; illegal = scope.fork(() -&gt; "x");   // WrongThreadException
+        scope.join();
+        return illegal.get();
+    });
+    scope.join();
+}
+</code></pre>
+<p>实测输出（原始输出节选）：</p>
+<pre><code>join 之前 get() -&gt; java.lang.IllegalStateException
+子任务线程里 fork 外层 scope -&gt; 外层 ExecutionException，根因 java.lang.WrongThreadException: Current thread not owner
+忘记 join -&gt; java.lang.IllegalStateException: Owner did not join after forking
+</code></pre>
+<p>迁移路径按原版本分三档。已经在 JDK 27 上的工程只需要删除编译、测试、启动脚本里的 <code>--enable-preview</code>，用 JDK 28 重新编译并跑完整测试，业务代码不用改。从 JDK 25、JDK 26 升级的工程要重点检查异常类型、<code>R_X</code> 类型参数以及超时相关的 catch 分支。从 JDK 21 到 JDK 24 升级的工程相当于重写并发编排部分，构造器、join 签名、Joiner 都要按正式版改一遍。生产还停在 JDK 25 LTS 的团队，在 JDK 28 GA 之前只能继续使用 JEP 505 的预览版，编译与启动都要带 <code>--enable-preview</code>，这部分成本需要放进升级评估。</p>
+<h2 id="八选型什么时候用它什么时候留用旧工具">八、选型：什么时候用它，什么时候留用旧工具</h2>
+<p>JEP 543 在非目标里写得很清楚：不取代 ExecutorService 与 Future，不试图成为适用于所有 Java 程序的并发 API，也不取代线程中断机制。判断标准只有一条，代码里是否存在「一组相关子任务，要求同生共死」的边界。</p>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://img2024.cnblogs.com/blog/485422/202612/485422-20261228173514486-2044141289.png" class="lazyload"></p>
+<blockquote>
+<p>图 8：StructuredTaskScope 的选型决策流程。左侧是适合作用域的场景，右侧是继续使用 ExecutorService、CompletableFuture 或 ForkJoinPool 的场景，底部是两条生产底线。</p>
+</blockquote>
+<p>对照下来，接口聚合、多副本竞速、带截止时间的批量调用、需要在线程转储里看清层级的服务，适合用 StructuredTaskScope。定时任务、消息消费这类彼此独立的异步任务，继续用 ExecutorService；函数式组合、回调编排继续用 CompletableFuture；计算密集型并行继续用 ForkJoinPool 与并行流。JEP 543 对 CompletableFuture 的评价是：它面向异步编程范式，提供的自由度在结构化并发里起反作用。作用域鼓励阻塞式写法，阻塞一次，统一取结果。</p>
+<p>生产落地还有两条底线。子任务必须写成可被中断的代码，<code>Thread.sleep</code>、虚拟线程上的 Socket I/O、<code>HttpClient.send</code>、<code>lockInterruptibly</code> 都能响应中断；如果子任务卡在不可中断的第三方调用上，close() 会一直等下去。虚拟线程便宜不等于下游资源便宜，一次请求 fork 几十个子任务很轻松，数据库连接、下游线程池与限流配额并不会跟着变多，信号量、舱壁、最大 fan-out 仍然要保留。</p>
+<h2 id="九常见问题-faq">九、常见问题 FAQ</h2>
+<h3 id="faq-1jdk-25-lts-上能用这套-api-吗">FAQ 1：JDK 25 LTS 上能用这套 API 吗？</h3>
+<p>不能直接用正式版。JDK 25 的 JEP 505 仍是预览 API，编译和运行都要加 <code>--enable-preview</code>，而且构造器形态是 <code>open()</code> 加 Joiner，与 JDK 28 的正式版接近但不完全一致。生产停在 JDK 25 的团队可以把 JDK 28 作为下一个升级目标，等 2027 年 3 月 GA 后再迁移。</p>
+<h3 id="faq-2structuredtaskscope-和虚拟线程是什么关系">FAQ 2：StructuredTaskScope 和虚拟线程是什么关系？</h3>
+<p>作用域默认用虚拟线程执行每个 fork 的子任务，也可以通过 <code>withThreadFactory</code> 指定其他线程工厂。虚拟线程决定子任务跑在什么线程上，作用域决定这组子任务什么时候必须结束，两者解决的不是同一个问题。没有作用域，虚拟线程依然会泄漏，只是泄漏的成本低一些。</p>
+<h3 id="faq-3子任务里还能再开作用域吗">FAQ 3：子任务里还能再开作用域吗？</h3>
+<p>可以。子任务可以创建自己的 StructuredTaskScope，形成作用域层级，这棵层级会反映在代码块嵌套里，也会出现在线程转储的 threadContainer 结构中。不能做的是在子任务线程里对父作用域调用 fork 或 join，实测会抛 <code>WrongThreadException: Current thread not owner</code>。</p>
+<h2 id="十总结与下一步">十、总结与下一步</h2>
+<ul>
+<li>JDK 28 的 JEP 543 把 StructuredTaskScope 转正，API 与 JDK 27 预览版保持一致，迁移只需去掉 <code>--enable-preview</code>。</li>
+<li>它解决的是并发正确性：失败短路、取消传播、超时控制、线程转储可见，不解决吞吐与容量。</li>
+<li>本机 JDK 28 EA 实测，三个 300ms 下游从串行 905ms 降到 300ms；快速失败时慢任务在 105ms 被中断，ExecutorService 版本则继续跑完 2000ms。</li>
+<li>预览期写法不能照抄，构造器、异常类型、Joiner 签名都变过，join 之前读结果、跨线程 fork、忘记 join 都会抛异常。</li>
+</ul>
+<p>下一步可以沿着两条线继续。一条是把示例接到真实的 Spring Boot 订单接口上，用 <code>withTimeout</code> 做下游兜底，再对照《性能暴涨，CTO问我是不是偷偷升级硬件了：JDK 21虚拟线程真香实录》里的虚拟线程配置一起看。另一条是 JDK 28 同批的 JEP 540 Simple JSON API，孵化阶段的 <code>JsonValue</code> 与 Jackson 的边界，值得单独写一篇。完整示例工程按上面的 pom.xml 与代码清单即可创建，本地路径 <code>output/csdn-article/demo</code>，用 <code>mvn compile</code> 加 <code>java -cp target/classes com.example.sc.OrderDetailApp</code> 即可复现。</p>
+<h2 id="参考来源">参考来源</h2>
+<ul>
+<li><a href="https://openjdk.org/jeps/543" title="JEP 543: Structured Concurrency" target="_blank" rel="noopener nofollow">JEP 543: Structured Concurrency</a></li>
+<li><a href="https://openjdk.org/jeps/533" title="JEP 533: Structured Concurrency (Seventh Preview)" target="_blank" rel="noopener nofollow">JEP 533: Structured Concurrency (Seventh Preview)</a></li>
+<li><a href="https://openjdk.org/jeps/505" title="JEP 505: Structured Concurrency (Fifth Preview)" target="_blank" rel="noopener nofollow">JEP 505: Structured Concurrency (Fifth Preview)</a></li>
+<li><a href="https://openjdk.org/jeps/506" title="JEP 506: Scoped Values" target="_blank" rel="noopener nofollow">JEP 506: Scoped Values</a></li>
+<li><a href="https://openjdk.org/jeps/444" title="JEP 444: Virtual Threads" target="_blank" rel="noopener nofollow">JEP 444: Virtual Threads</a></li>
+<li><a href="https://openjdk.org/projects/jdk/28/" title="JDK 28 Project Page（RDP1 与 GA 日期）" target="_blank" rel="noopener nofollow">JDK 28 Project Page（RDP1 与 GA 日期）</a></li>
+<li><a href="https://jdk.java.net/28/" title="JDK 28 Early-Access Builds" target="_blank" rel="noopener nofollow">JDK 28 Early-Access Builds</a></li>
+<li>站内相关旧文：</li>
+<li><a href="https://blog.csdn.net/boling_cavalry/article/details/158100897" title="性能暴涨，CTO问我是不是偷偷升级硬件了：JDK 21虚拟线程真香实录" target="_blank" rel="noopener nofollow">性能暴涨，CTO问我是不是偷偷升级硬件了：JDK 21虚拟线程真香实录</a></li>
+<li><a href="https://blog.csdn.net/boling_cavalry/article/details/158762244" title="Advisors，Spring AI里这个被忽视的功能，让我的AI开发效率翻倍" target="_blank" rel="noopener nofollow">Advisors，Spring AI里这个被忽视的功能，让我的AI开发效率翻倍</a></li>
+<li><a href="https://blog.csdn.net/boling_cavalry/article/details/105068742" title="程序员欣宸文章汇总(Java篇)" target="_blank" rel="noopener nofollow">程序员欣宸文章汇总(Java篇)</a></li>
+</ul>
+<hr>
+<p>全部原创的分类导航与配套源码：<a href="https://github.com/zq2599/blog_demos" target="_blank" rel="noopener nofollow">github.com/zq2599/blog_demos</a></p>
+
+
+</div>
+<div class="clear"></div>
+
+		</div>
+		<div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-28 18:38">2026-12-28 18:38</span>&nbsp;
+<a href="https://www.cnblogs.com/bolingcavalry">程序员欣宸</a>&nbsp;
+Views(<span id="post_view_count">40</span>)&nbsp;
+Comments(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24101976);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fbolingcavalry%2Fp%2F24101976&amp;targetId=24101976&amp;targetType=0" target="_blank">举报</a>
+</div>
+	
