@@ -1,0 +1,703 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/netcasewqs/p/24113621" title="发布于 2026-12-29 21:04">
+    
+
+    <span role="heading" aria-level="2">20 字节之后：Vane.Rpc 的帧、24 键元数据与跨语言互操作</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                    <div id="cnblogs_post_description" style="display: none">
+        
+        4B 传输前缀 + 20B 定长头 + 24 键 meta + 原始 body，偏移、长度、大端全部固定。
+24 键 meta 用 3B 存在位掩码先声明哪些键出现，再按编号写值，不按字段名排序。
+VR 多路复用按 requestId 配对，VO 有序 12B 头按 FIFO 配对，同一端点按首帧魔数选模式。
+6 条拒收规则宁可断开不猜半帧：头长/魔数/版本、长度闭合、id 一致、方向位、空 body、超帧上限。
+跨语言互操作靠 vectors.json 的 hex 逐字节对拍，Python/Node 参考客户端能独立解析同一帧。
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<h1 id="20-字节之后vanerpc-的帧24-键元数据与跨语言互操作">20 字节之后：Vane.Rpc 的帧、24 键元数据与跨语言互操作</h1>
+<p><strong>一条帧如何被另一门语言逐字节读懂，而不是“看起来差不多”</strong></p>
+<blockquote>
+<p><strong>摘要</strong>：RPC 的“快”只是结果，能不能被另一门语言独立实现才是协议。本文拆开 Vane.Rpc 的线格式：4B 传输前缀 + 20B 定长头 + 24 键 meta + 原始 body；给出 C# 与 Python 两端的头解析代码、有序模式 12B 头、6 条拒收规则，以及 <code>interop/vectors.json</code> 的逐字节对拍口径。</p>
+<ul>
+<li><strong>定长头</strong>：<code>magic(2B) + version(1B) + flags(1B) + requestId(8B) + metaLength(4B) + bodyLength(4B)</code>，全部大端，偏移固定。</li>
+<li><strong>固定 schema</strong>：24 个 meta 键按编号写值，3B 存在位掩码先说明“哪些键出现”，没出现的不写空字节。</li>
+<li><strong>双模式</strong>：<code>VR</code> 多路复用 20B 头，按 id 配对；<code>VO</code> 有序 12B 头，按 FIFO 配对，同一端点按首帧魔数自动选。</li>
+<li><strong>可互操作</strong>：不靠文档“描述得像”，靠 <code>interop/vectors.json</code> 的 hex 逐字节对拍；Python/Node 参考客户端都能独立解出同一帧。</li>
+<li><strong>可验收</strong>：流式攒帧、位掩码读法、三层互操作矩阵与协议故障定位表，边界帧不再靠“猜”。</li>
+</ul>
+</blockquote>
+<p><img src="https://img2024.cnblogs.com/blog/10072/202612/10072-20261229205035574-333464445.png" alt="20 字节之后" loading="lazy"></p>
+<p>关键词：.NET、Vane.Rpc、线协议、20 字节帧头、24 键元数据、跨语言、JSON-RPC、互操作</p>
+<blockquote>
+<p><strong>系列导航</strong>：前传 <a href="https://www.cnblogs.com/netcasewqs/p/24006591" target="_blank">Remoting 死了，WCF 封印了</a> · 01 <a href="https://www.cnblogs.com/netcasewqs/p/24078786" target="_blank">不是三套网关，是一个引擎</a> · 02 <a href="https://www.cnblogs.com/netcasewqs/p/24083385" target="_blank">一次调用的账单</a> · 03 <a href="https://www.cnblogs.com/netcasewqs/p/24087167" target="_blank">一个端口，把 Web API 做完</a> · 04 <a href="https://www.cnblogs.com/netcasewqs/p/24090639" target="_blank">别把 RPC 只挂在 TCP 上</a> · <a href="https://www.cnblogs.com/netcasewqs/p/24095642" target="_blank">05 客户端治理的四本账</a> · 06 一条连接，一万个调用 · 07 Redis 线程模型对比 · <strong>08 本篇：帧与元数据</strong> · 09 错误不是异常 · 10 服务端先学会拒绝 · 11 别把字节变成对象</p>
+</blockquote>
+<blockquote>
+<p><strong>前情与路线</strong>：第 6 篇讲一条连接怎么同时跑多个调用，第 7 篇用 Redis 做了一次横向对照；这一篇把镜头推到字节层：<code>RequestId</code> 在帧里长什么样，meta 怎么表达“哪些字段出现”，为什么另一门语言能独立解出来。读完这一篇，再看第 11 篇的原始结果通道，就能理解“字节边界”与“所有权”为什么要一起设计。</p>
+</blockquote>
+<h2 id="一为什么线协议必须能被别人实现">一、为什么线协议必须“能被别人实现”</h2>
+<p>判断一个 RPC 协议是否真的开放，不看它有没有文档，而看三件事：</p>
+<ol>
+<li>另一门语言能不能只读文档就解出帧；</li>
+<li>解出来的字段能不能和原实现逐字节对上；</li>
+<li>对不上时，协议是否明确说“拒收”，而不是“尽量猜”。</li>
+</ol>
+<p>Vane.Rpc 的线格式按这个标准设计：头部定长、整数大端、偏移固定、长度必须闭合；元数据是固定 schema，不靠字段名排序；body 是原始字节，不做 base64、不做转义。这样 Python、Node、Go 都能独立实现，不需要链接 .NET 运行时。</p>
+<p><img src="https://img2024.cnblogs.com/blog/10072/202612/10072-20261229205051292-1647394431.png" alt="一帧的解剖" loading="lazy"></p>
+<p>一帧分四层：</p>
+<table>
+<thead>
+<tr>
+<th>层</th>
+<th>内容</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>L0 传输前缀</td>
+<td>4B 长度</td>
+<td>流式介质上先知道“这一帧多长”</td>
+</tr>
+<tr>
+<td>L1 定长头</td>
+<td>20B（<code>VR</code>）或 12B（<code>VO</code>）</td>
+<td>魔数、版本、方向、配对键、两个长度</td>
+</tr>
+<tr>
+<td>L2 元数据</td>
+<td><code>metaLength</code> 字节</td>
+<td>24 键固定 schema，描述路由、参数、结果、追踪</td>
+</tr>
+<tr>
+<td>L3 正文</td>
+<td><code>bodyLength</code> 字节</td>
+<td>应用原始字节，解释权归 <code>contentType</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="二20-字节定长头每个偏移都要能背下来">二、20 字节定长头：每个偏移都要能背下来</h2>
+<p>多路复用帧的 20B 头：</p>
+<table>
+<thead>
+<tr>
+<th>偏移</th>
+<th>长度</th>
+<th>字段</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td>2</td>
+<td><code>magic</code></td>
+<td><code>'V' 'R'</code>（<code>0x56 0x52</code>）</td>
+</tr>
+<tr>
+<td>2</td>
+<td>1</td>
+<td><code>version</code></td>
+<td>恒为 1；只做等值校验，不按版本分支</td>
+</tr>
+<tr>
+<td>3</td>
+<td>1</td>
+<td><code>flags</code></td>
+<td>bit0=1 表示响应；bit1/2/3 为 v1 预留，恒 0</td>
+</tr>
+<tr>
+<td>4</td>
+<td>8</td>
+<td><code>requestId</code></td>
+<td><code>int64</code>，请求/响应配对键，响应原样回带</td>
+</tr>
+<tr>
+<td>12</td>
+<td>4</td>
+<td><code>metaLength</code></td>
+<td><code>int32</code>，meta 字节数</td>
+</tr>
+<tr>
+<td>16</td>
+<td>4</td>
+<td><code>bodyLength</code></td>
+<td><code>int32</code>，body 字节数</td>
+</tr>
+<tr>
+<td>20</td>
+<td>n</td>
+<td><code>meta</code></td>
+<td>固定 schema 二进制</td>
+</tr>
+<tr>
+<td>20+n</td>
+<td>m</td>
+<td><code>body</code></td>
+<td>应用原始字节</td>
+</tr>
+</tbody>
+</table>
+<p><img src="https://img2024.cnblogs.com/blog/10072/202612/10072-20261229205109209-2136173867.png" alt="一帧的字节账：20B 头 + meta + body" loading="lazy"></p>
+<p>这张图建议和上面的偏移表一起看。表的每一行对应图里的一个色块，色块宽度不按比例，只按字段顺序；真正要背的是偏移和长度，不是颜色。</p>
+<p>所有多字节整数都是<strong>大端（network byte order）</strong>。<code>requestId</code> 是有符号 <code>int64</code>，两个长度是有符号 <code>int32</code>；负数直接拒收。</p>
+<p>C# 读取一头的最小实现：</p>
+<pre><code class="language-csharp">using System.Buffers.Binary;
+
+public readonly record struct RpcFrameHeader(
+    ushort Magic,
+    byte Version,
+    byte Flags,
+    long RequestId,
+    int MetaLength,
+    int BodyLength)
+{
+    public bool IsResponse =&gt; (Flags &amp; 0b0000_0001) != 0;
+}
+
+public static bool TryReadHeader(ReadOnlySpan&lt;byte&gt; buffer, out RpcFrameHeader header)
+{
+    header = default;
+    if (buffer.Length &lt; 20) return false;
+
+    ushort magic = BinaryPrimitives.ReadUInt16BigEndian(buffer);
+    byte version = buffer[2];
+    byte flags = buffer[3];
+    long requestId = BinaryPrimitives.ReadInt64BigEndian(buffer[4..16]);
+    int metaLength = BinaryPrimitives.ReadInt32BigEndian(buffer[12..16]);
+    int bodyLength = BinaryPrimitives.ReadInt32BigEndian(buffer[16..20]);
+
+    if (magic != 0x5652 || version != 1) return false;
+    if (metaLength &lt; 0 || bodyLength &lt; 0) return false;
+
+    long total = 20L + metaLength + bodyLength;
+    // 这里假设 buffer 恰好是一整帧；流式场景先读 20B，再按 total 攒满。
+    if (total != buffer.Length) return false;
+
+    header = new RpcFrameHeader(magic, version, flags, requestId, metaLength, bodyLength);
+    return true;
+}
+</code></pre>
+<p>这段代码不是 Vane.Rpc 的公开 API，而是线格式的“可独立实现”示例。它刻意把六件事写死：头长、魔数、版本、大端、长度非负、长度闭合。少任何一条，跨语言实现就会在边界帧上分叉。</p>
+<h3 id="21-流式读取先读前缀再按长度攒满">2.1 流式读取：先读前缀，再按长度攒满</h3>
+<p>真实连接不会一次把整帧送到。TCP 可能在任意字节处切开，Pipe 也可能只给你半张头。正确的读取顺序是“先拿 4B 传输前缀，再按 prefix 长度攒满”，而不是“读到哪算哪”。</p>
+<pre><code class="language-csharp">using System.Buffers;
+using System.Buffers.Binary;
+
+static bool TryTakeFrame(ref ReadOnlySequence&lt;byte&gt; buffer, out ReadOnlySequence&lt;byte&gt; frame)
+{
+    frame = default;
+    if (buffer.Length &lt; 4) return false;
+
+    Span&lt;byte&gt; prefix = stackalloc byte[4];
+    buffer.Slice(0, 4).CopyTo(prefix);
+    int length = BinaryPrimitives.ReadInt32BigEndian(prefix);
+    if (length &lt; 12) throw new InvalidDataException("frame too small"); // 12B 是最小头；VR 还要再验 20B
+
+    if (buffer.Length &lt; 4L + length) return false;
+    frame = buffer.Slice(4, length);
+    buffer = buffer.Slice(4L + length);
+    return true;
+}
+</code></pre>
+<p>这段代码只做“攒帧”这一件事，故意不碰业务。它的三个要点是：</p>
+<ul>
+<li>前缀长度本身也是大端 <code>int32</code>，并且要校验下界；</li>
+<li><code>buffer.Length &lt; 4 + length</code> 时直接返回，保留已有字节，等下一次读；</li>
+<li>切片后只推进到帧尾，尾部多余字节留给下一帧。</li>
+</ul>
+<p>如果实现里出现“读到一半也先交给解码器试试”，就会在跨语言对拍时暴露：C# 端可能靠容错蒙对，Python 端却按严格长度直接拒收。协议要么两边都严格，要么两边都不严格；不能一边猜、一边不猜。</p>
+<h2 id="三24-键元数据不是-24-个字段是-24-个槽位">三、24 键元数据：不是 24 个字段，是 24 个槽位</h2>
+<p>20B 头之后是 meta。默认编码是 <code>BinaryMetaCodec</code>，布局是：</p>
+<ol>
+<li>先写 <strong>3B 存在位掩码</strong>（24 个 bit，对应 0..23 号键）；</li>
+<li>再按编号从小到大，只为置位的键写值；</li>
+<li>没出现的键按默认值省略，线上不写空串、不写占位。</li>
+</ol>
+<p><img src="https://img2024.cnblogs.com/blog/10072/202612/10072-20261229205126406-1584481790.png" alt="24 个键，不是 24 个字段" loading="lazy"></p>
+<p>24 个键的完整 schema：</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>键</th>
+<th>类型</th>
+<th>方向</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td><code>requestId</code></td>
+<td>int64</td>
+<td>双向</td>
+<td>必须与帧头一致</td>
+</tr>
+<tr>
+<td>1</td>
+<td><code>route</code></td>
+<td>string</td>
+<td>请求</td>
+<td>业务路由</td>
+</tr>
+<tr>
+<td>2</td>
+<td><code>arguments</code></td>
+<td>object</td>
+<td>请求</td>
+<td>参数包</td>
+</tr>
+<tr>
+<td>3</td>
+<td><code>binaryBody</code></td>
+<td>bool</td>
+<td>请求</td>
+<td>body 是否为二进制</td>
+</tr>
+<tr>
+<td>4</td>
+<td><code>headers</code></td>
+<td>object&lt;string,string&gt;</td>
+<td>请求</td>
+<td>透传请求头</td>
+</tr>
+<tr>
+<td>5</td>
+<td><code>routeValues</code></td>
+<td>object&lt;string,string&gt;</td>
+<td>请求</td>
+<td>路由变量</td>
+</tr>
+<tr>
+<td>6</td>
+<td><code>contentType</code></td>
+<td>string</td>
+<td>双向</td>
+<td>正文媒体类型</td>
+</tr>
+<tr>
+<td>7</td>
+<td><code>accept</code></td>
+<td>string</td>
+<td>请求</td>
+<td>期望响应类型</td>
+</tr>
+<tr>
+<td>8</td>
+<td><code>validateRequest</code></td>
+<td>bool</td>
+<td>请求</td>
+<td>是否做请求校验</td>
+</tr>
+<tr>
+<td>9</td>
+<td><code>statusCode</code></td>
+<td>int32</td>
+<td>响应</td>
+<td>结果状态码</td>
+</tr>
+<tr>
+<td>10</td>
+<td><code>error</code></td>
+<td>string</td>
+<td>响应</td>
+<td>失败信息</td>
+</tr>
+<tr>
+<td>11</td>
+<td><code>problemStatus</code></td>
+<td>int32</td>
+<td>响应</td>
+<td>RFC 7807 <code>status</code></td>
+</tr>
+<tr>
+<td>12</td>
+<td><code>problemTitle</code></td>
+<td>string</td>
+<td>响应</td>
+<td>RFC 7807 <code>title</code></td>
+</tr>
+<tr>
+<td>13</td>
+<td><code>problemDetail</code></td>
+<td>string</td>
+<td>响应</td>
+<td>RFC 7807 <code>detail</code></td>
+</tr>
+<tr>
+<td>14</td>
+<td><code>deadlineUs</code></td>
+<td>int64</td>
+<td>请求</td>
+<td>端到端 deadline（微秒）</td>
+</tr>
+<tr>
+<td>15</td>
+<td><code>traceId</code></td>
+<td>string</td>
+<td>双向</td>
+<td>链路追踪</td>
+</tr>
+<tr>
+<td>16</td>
+<td><code>spanId</code></td>
+<td>string</td>
+<td>双向</td>
+<td>当前 span</td>
+</tr>
+<tr>
+<td>17</td>
+<td><code>parentSpanId</code></td>
+<td>string</td>
+<td>双向</td>
+<td>父 span</td>
+</tr>
+<tr>
+<td>18</td>
+<td><code>logId</code></td>
+<td>string</td>
+<td>双向</td>
+<td>日志关联</td>
+</tr>
+<tr>
+<td>19</td>
+<td><code>errorCode</code></td>
+<td>int32</td>
+<td>响应</td>
+<td>位段错误码</td>
+</tr>
+<tr>
+<td>20</td>
+<td><code>retryable</code></td>
+<td>bool</td>
+<td>响应</td>
+<td>是否可重试</td>
+</tr>
+<tr>
+<td>21</td>
+<td><code>compressType</code></td>
+<td>string</td>
+<td>双向</td>
+<td>压缩类型</td>
+</tr>
+<tr>
+<td>22</td>
+<td><code>verb</code></td>
+<td>string</td>
+<td>请求</td>
+<td>HTTP 方法语义</td>
+</tr>
+<tr>
+<td>23</td>
+<td><code>allowedVerbs</code></td>
+<td>uint（varint 位标志）</td>
+<td>响应</td>
+<td>405 的 <code>Allow</code> 事实源</td>
+</tr>
+</tbody>
+</table>
+<p>这张表的关键不是“字段多”，而是<strong>固定 schema</strong>：每个键有唯一编号、唯一类型、唯一方向。接收方不需要按名字匹配，也不需要容忍“多一个少一个”；位掩码说哪些键在，后面就按编号读。这样跨语言实现不会因为字典排序、空值省略、字段别名而漂移。</p>
+<p>一个只写三个键的请求：</p>
+<pre><code class="language-text">mask: 0..2 置位
+requestId = 7
+route = "todo/Create"
+arguments = ["写线协议"]
+</code></pre>
+<p>其余 21 个键一个字节都不写。省的是空字段，不是语义；接收端按默认值补齐，行为与显式写默认值一致。</p>
+<h3 id="31-位掩码先读有没有再读是什么">3.1 位掩码：先读“有没有”，再读“是什么”</h3>
+<p>meta 的第一个结构是 3 字节存在位掩码，正好 24 个 bit。它的作用不是压缩，而是把“这个键是否出现”变成固定顺序的事实：</p>
+<ol>
+<li>先读 3 字节掩码，得到 24 个布尔值；</li>
+<li>按编号 0..23 遍历，只有置位的键才继续读值；</li>
+<li>未置位的键按 schema 默认值处理，不读任何字节。</li>
+</ol>
+<p>这条顺序不能改成“按字段名匹配”，也不能用字典序列化器“有就写、没有就跳过”的默认行为。原因很简单：跨语言实现需要知道下一个值属于哪个键；如果顺序由字典决定，Python 和 C# 的哈希顺序不同，字节立刻分叉。</p>
+<p>位序本身也必须固定。接收端不能今天按 LSB-first 读、明天按 MSB-first 读；一旦位序变了，<code>route</code> 可能被读成 <code>arguments</code>，类型再对也会得到错误结果。协议里没有“差不多”的位序。</p>
+<h2 id="四有序模式省-8-字节换-fifo-配对">四、有序模式：省 8 字节，换 FIFO 配对</h2>
+<p>多路复用帧的 8B <code>requestId</code> 是并发的代价，也是并发的能力。不是所有场景都需要它：Redis 式短命令就是“单连接串行、响应按发送顺序配对”。Vane.Rpc 用帧魔数在同一端点上并存两种模式：</p>
+<table>
+<thead>
+<tr>
+<th>模式</th>
+<th>魔数</th>
+<th>头长</th>
+<th>配对方式</th>
+<th>适用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>多路复用</td>
+<td><code>VR</code></td>
+<td>20B</td>
+<td>按 <code>requestId</code></td>
+<td>SDK 主力、并发在途</td>
+</tr>
+<tr>
+<td>有序</td>
+<td><code>VO</code></td>
+<td>12B</td>
+<td>连接级 FIFO</td>
+<td>短命令、Redis 式串行</td>
+</tr>
+</tbody>
+</table>
+<p>12B 有序头：</p>
+<table>
+<thead>
+<tr>
+<th>偏移</th>
+<th>长度</th>
+<th>字段</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td>2</td>
+<td><code>magic</code></td>
+<td><code>'V' 'O'</code>（<code>0x56 0x4F</code>）</td>
+</tr>
+<tr>
+<td>2</td>
+<td>1</td>
+<td><code>version</code></td>
+<td>恒为 1</td>
+</tr>
+<tr>
+<td>3</td>
+<td>1</td>
+<td><code>flags</code></td>
+<td>bit0=1 表示响应</td>
+</tr>
+<tr>
+<td>4</td>
+<td>4</td>
+<td><code>metaLength</code></td>
+<td>meta 字节数</td>
+</tr>
+<tr>
+<td>8</td>
+<td>4</td>
+<td><code>bodyLength</code></td>
+<td>body 字节数</td>
+</tr>
+<tr>
+<td>12</td>
+<td>n</td>
+<td><code>meta</code></td>
+<td>与 <code>VR</code> 相同 schema，但不含 <code>requestId</code> 键</td>
+</tr>
+<tr>
+<td>12+n</td>
+<td>m</td>
+<td><code>body</code></td>
+<td>原始字节</td>
+</tr>
+</tbody>
+</table>
+<p>有序模式的正确性靠两条硬约束：</p>
+<ul>
+<li>服务端对有序连接<strong>严格串行</strong>：逐帧 <code>await</code> 处理并写回，不并发；</li>
+<li>客户端必须按 FIFO 配对；超时或取消后不能“跳过这一帧继续读”，而要毒化连接，避免响应错位。</li>
+</ul>
+<p>同一端点按每帧首 2 字节自动选编解码器：<code>VR</code> 走 <code>FlatWireCodec</code>，<code>VO</code> 走 <code>OrderedWireCodec</code>。同一条连接的首帧决定模式，之后混用 <code>VR</code>/<code>VO</code> 视为协议中毒并断连。</p>
+<h2 id="五6-条拒收规则宁可断开不要猜">五、6 条拒收规则：宁可断开，不要猜</h2>
+<p><img src="https://img2024.cnblogs.com/blog/10072/202612/10072-20261229205142210-976773629.png" alt="六条拒收规则：宁可断开，不要猜" loading="lazy"></p>
+<p>接收方必须拒收的情况：</p>
+<ol>
+<li>头不足 20B（有序 12B）、<code>magic</code> 非 <code>VR</code>/<code>VO</code>、<code>version != 1</code>；</li>
+<li><code>metaLength &lt; 0</code> / <code>bodyLength &lt; 0</code>，或 <code>20 + metaLength + bodyLength != 实际负载长度</code>（缺字节、尾部垃圾都拒收）；</li>
+<li><code>meta.requestId != 头中的 requestId</code>；</li>
+<li>请求帧带 <code>flags.bit0=1</code>，或响应帧缺 <code>flags.bit0=1</code>（方向隔离）；</li>
+<li><code>binaryBody=true</code> 却 <code>bodyLength=0</code>；</li>
+<li>单帧超过 <code>MaxFrameBytes</code>（默认 1 MiB）；UDP 单数据报超过 <code>MaxDatagramBytes</code>（默认 1200B，避开 IP 分片）。</li>
+</ol>
+<p>这 6 条不是“防御性编程”，是协议的一部分。跨语言实现最容易犯的错，就是遇到长度对不上时“尽量读到哪算哪”。一旦容忍半帧，后面的帧边界就全错，最终表现成“偶尔解析出奇怪的路由”，比直接断开难查得多。</p>
+<h2 id="六跨语言python-也能只读-20-字节">六、跨语言：Python 也能只读 20 字节</h2>
+<p>同样的 20B 头，Python 实现：</p>
+<pre><code class="language-python">import struct
+
+def read_header(buf: bytes):
+    if len(buf) &lt; 20:
+        raise ValueError("truncated header")
+    magic, version, flags, request_id, meta_len, body_len = struct.unpack("&gt;2sBBqii", buf[:20])
+    if magic != b"VR" or version != 1:
+        raise ValueError("bad magic/version")
+    if meta_len &lt; 0 or body_len &lt; 0:
+        raise ValueError("negative length")
+    return {
+        "request_id": request_id,
+        "is_response": bool(flags &amp; 0x01),
+        "meta_len": meta_len,
+        "body_len": body_len,
+        "total": 20 + meta_len + body_len,
+    }
+</code></pre>
+<p><code>struct.unpack("&gt;2sBBqii", ...)</code> 的 20 字节正好对应：2B 魔数、1B 版本、1B flags、8B <code>requestId</code>、4B <code>metaLength</code>、4B <code>bodyLength</code>。<code>&gt;</code> 是大端，<code>q</code> 是 signed long long，<code>i</code> 是 signed int。</p>
+<p>但“能解出头”只是第一步。真正的互操作验收是<strong>逐字节对拍</strong>：</p>
+<ul>
+<li>仓内 <code>interop/vectors.json</code> 固定每类帧的 hex；</li>
+<li>Python / Node 参考客户端读取同一份 vectors，编码后与 hex 比较；</li>
+<li>任何字段顺序、默认值省略、varint 长度差异，都会让字节不相等。</li>
+</ul>
+<pre><code class="language-powershell">python interop/verify.py
+</code></pre>
+<p>这条命令不看“解析出来的对象像不像”，只看“字节等不等”。协议实现的自由度越低，跨语言越不容易分叉。</p>
+<h3 id="61-互操作验收三层证据不是一句能解析">6.1 互操作验收：三层证据，不是一句“能解析”</h3>
+<p>“Python 能解出这个帧”只能证明最浅的一层。真正可交付的互操作验收，至少要三层：</p>
+<table>
+<thead>
+<tr>
+<th>层</th>
+<th>证据</th>
+<th>失败的典型原因</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>金向量</td>
+<td><code>vectors.json</code> 里的 hex 与各语言编码结果逐字节相等</td>
+<td>字段顺序、默认值、varint、端序</td>
+</tr>
+<tr>
+<td>双向往返</td>
+<td>各语言编码 → 原实现解码 → 再编码，hex 不变</td>
+<td>默认值补齐、空字段省略、字符串编码</td>
+</tr>
+<tr>
+<td>边界/变异</td>
+<td>截断头、负长度、错 id、方向位反转、超上限全部拒收</td>
+<td>“尽量读”容错、半帧续读</td>
+</tr>
+</tbody>
+</table>
+<p>只做第一层，最容易出现“正常帧都能过，边界帧一边拒一边吞”。线上不会给你标准帧；网络切片、旧版本、代理改写都可能制造边界帧。<strong>边界帧的行为一致，才叫互操作。</strong></p>
+<h2 id="七http-与-udp-的边界">七、HTTP 与 UDP 的边界</h2>
+<p>线格式不是只有 TCP。不同介质对帧的承载方式不同：</p>
+<table>
+<thead>
+<tr>
+<th>介质</th>
+<th>承载方式</th>
+<th>注意</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>TCP / TLS / WebSocket / Pipe / UDS</td>
+<td>4B 长度前缀 + 帧</td>
+<td>流式，先读长度再攒满</td>
+</tr>
+<tr>
+<td>HTTP</td>
+<td>请求体承载帧，由 HTTP 自身定界</td>
+<td>仍走同一套帧格式，HTTP 只做语义网关</td>
+</tr>
+<tr>
+<td>UDP</td>
+<td>一个数据报 = 4B 前缀 + 帧</td>
+<td>默认单报 ≤ 1200B，避开 IP 分片</td>
+</tr>
+<tr>
+<td>InProcess</td>
+<td>真实 Pipe + 帧</td>
+<td>不占端口，但仍是同一套线格式</td>
+</tr>
+</tbody>
+</table>
+<p>这也是为什么“换介质不改业务”不等于“换介质没有代价”：HTTP 多一层语义和头，UDP 有报文上限和丢包，InProcess 少一次网络但仍要成帧。线格式统一，承载边界各自不同。</p>
+<h3 id="71-协议故障怎么定位先看边界再看字段">7.1 协议故障怎么定位：先看边界，再看字段</h3>
+<p>跨语言/跨介质出问题时，最容易一上来打印“解析出来的对象”，然后对着字段名猜。正确顺序是先把字节边界钉死：</p>
+<table>
+<thead>
+<tr>
+<th>现象</th>
+<th>先怀疑</th>
+<th>取证动作</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>偶发“路由不对/参数错位”</td>
+<td>半帧续读、长度不闭合</td>
+<td>打印帧起始偏移、<code>M/B</code>、实际剩余长度</td>
+</tr>
+<tr>
+<td>同一帧 C# 能解、Python 不能</td>
+<td>端序、varint、默认值省略</td>
+<td>用 <code>vectors.json</code> 对同一 hex 逐字节比</td>
+</tr>
+<tr>
+<td>连接周期性断开</td>
+<td>方向位错、id 错位、超帧上限</td>
+<td>记录断连前最后一个头的 20B hex</td>
+</tr>
+<tr>
+<td>HTTP 正常、UDP 丢</td>
+<td>数据报超过 1200B 被分片/丢弃</td>
+<td>统计单报大小与丢包位置</td>
+</tr>
+<tr>
+<td>升级后旧客户端全断</td>
+<td>版本/魔数校验变严</td>
+<td>对比旧帧头版本与 <code>flags</code> 保留位</td>
+</tr>
+</tbody>
+</table>
+<p>一张帧的 hex 比十行“看起来像”更有用。先把 <code>magic/version/flags/requestId/M/B</code> 这六个事实打印出来，再谈字段值。</p>
+<h2 id="八可运行验证">八、可运行验证</h2>
+<pre><code class="language-powershell"># 构建 + net10.0 / net11.0 测试 + API 快照
+pwsh ./verify.ps1
+
+# 跨语言：Python 参考客户端与 vectors.json 逐字节对拍
+pwsh ./verify.ps1 -Interop
+</code></pre>
+<p>对应测试定位：</p>
+<ul>
+<li>帧头/长度/方向/魔数：<code>tests/Vane.Rpc.Tests/ProtocolTests.cs</code>、<code>FlatWireCodecTests.cs</code></li>
+<li>元数据 schema 与拒收：<code>tests/Vane.Rpc.Tests/BinaryMetaCodecTests.cs</code>、<code>MetaGuardTests.cs</code></li>
+<li>有序模式与 FIFO：<code>tests/Vane.Rpc.Tests/OrderedModeTests.cs</code></li>
+<li>跨语言 vectors：<code>interop/verify.py</code>、<code>interop/vectors.json</code></li>
+</ul>
+<h2 id="九要点">九、要点</h2>
+<ul>
+<li>20B 头是定长的：偏移、长度、大端、长度闭合，四件事都不能“灵活”。</li>
+<li>24 键 meta 是固定 schema：3B 位掩码先说明哪些键在，再按编号写值。</li>
+<li><code>VR</code> 多路复用按 id 配对；<code>VO</code> 有序按 FIFO 配对，同端点按首帧魔数选择。</li>
+<li>6 条拒收规则宁可断开，不要猜半帧；跨语言互操作靠 hex 对拍，不靠“看起来一样”。</li>
+</ul>
+<blockquote>
+<p>代码与教程：<code>docs/book</code> 16 章、<code>samples/Vane.Rpc.Samples</code> 可运行示例；Vane.Rpc 1.1.0，<code>net10.0</code> / <code>net11.0</code>，MIT。<br>
+仓库：<a href="https://gitee.com/netcasewqs/vane.rpc" target="_blank" rel="noopener nofollow">gitee.com/netcasewqs/vane.rpc</a> · <a href="https://www.nuget.org/packages/Vane.Rpc" target="_blank" rel="noopener nofollow">NuGet</a></p>
+</blockquote>
+<h2 id="参考资料">参考资料</h2>
+<ul>
+<li>Vane.Rpc 线协议规范：仓内 <code>docs/WIRE_PROTOCOL.md</code></li>
+<li>第 07 章：线协议帧与元数据（仓内 <code>docs/book/07-线协议帧与元数据.md</code>）</li>
+<li>跨语言向量：仓内 <code>interop/vectors.json</code></li>
+<li>RFC 7807：Problem Details for HTTP APIs — <a href="https://www.rfc-editor.org/rfc/rfc7807" target="_blank" rel="noopener nofollow">https://www.rfc-editor.org/rfc/rfc7807</a></li>
+</ul>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-29 21:04">2026-12-29 21:04</span>&nbsp;
+<a href="https://www.cnblogs.com/netcasewqs">风云</a>&nbsp;
+阅读(<span id="post_view_count">0</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24113621);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fnetcasewqs%2Fp%2F24113621&amp;targetId=24113621&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
