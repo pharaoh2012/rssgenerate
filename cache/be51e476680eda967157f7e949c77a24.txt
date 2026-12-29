@@ -1,0 +1,217 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/zhangs1986/p/23546874" title="发布于 2026-12-29 08:17">
+    
+
+    <span role="heading" aria-level="2">Async上下文透传在高并发下竟然"翻车"了</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                <div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p><img src="https://img2024.cnblogs.com/blog/273387/202612/273387-20261228231627845-415042349.png" alt="image" loading="lazy"></p>
+<p>前阵子线上报了个问题，仓库系统在高峰期会间歇性出现数据串库的现象——明明操作的是 A 仓，结果数据写进了 B 仓。不是每次必现，只在并发量大的时候才冒出来，测试环境一直复现不了。</p>
+<p>排查了一圈，最终发现罪魁祸首是异步线程池的上下文透传机制。这个坑埋得挺深，涉及到的代码逻辑本身没问题，但在高并发 + 线程池拒绝策略的组合拳下，问题就暴露出来了。</p>
+<h2 id="背景">背景</h2>
+<p>项目里用了一个很常见的方案来做 <code>@Async</code> 的上下文透传：实现 Spring 的 <code>TaskDecorator</code> 接口，在父线程提交任务时把 <code>dbFlag</code>、<code>requestId</code>、<code>FeignHeaderContext</code> 这些 ThreadLocal 里的值拷贝一份到子线程。</p>
+<p>核心代码长这样：</p>
+<pre><code class="language-Java">public class ContextCopyingDecorator implements TaskDecorator {
+
+    @Override
+    public Runnable decorate(Runnable runnable) {
+        try {
+            RequestAttributes attributes = RequestContextHolder.getRequestAttributes();
+            Map&lt;String, String&gt; feignHeaders = FeignHeaderContext.get();
+            String dbFlag = Utils.dbFlagTL.get();
+            return () -&gt; {
+                try {
+                    RequestContextHolder.setRequestAttributes(attributes);
+                    Utils.dbFlagTL.set(dbFlag);
+                    if (feignHeaders != null) {
+                        FeignHeaderContext.set(new HashMap&lt;&gt;(feignHeaders));
+                    }
+                    runnable.run();
+                } finally {
+                    RequestContextHolder.resetRequestAttributes();
+                    Utils.dbFlagTL.remove();
+                    FeignHeaderContext.clear();
+                }
+            };
+        } catch (IllegalStateException e) {
+            return runnable;
+        }
+    }
+}
+</code></pre>
+<p>这段代码在网上到处都能找到类似的写法，看起来也没什么毛病。</p>
+<h2 id="第一个坑异常静默吞掉上下文全丢">第一个坑：异常静默吞掉，上下文全丢</h2>
+<p>仔细看 <code>decorate()</code> 方法的结构，所有的上下文获取操作都放在<strong>同一个</strong> <strong><code>try</code></strong> <strong>块</strong>里面：</p>
+<pre><code class="language-Java">try {
+    RequestAttributes attributes = RequestContextHolder.getRequestAttributes(); // 非Web上下文直接抛异常
+    Map&lt;String, String&gt; feignHeaders = FeignHeaderContext.get();
+    String dbFlag = Utils.dbFlagTL.get();
+    return () -&gt; { ... };
+} catch (IllegalStateException e) {
+    return runnable;  // 啥也不说，直接返回原始任务
+}
+</code></pre>
+<p>问题出在哪呢？假设 <code>RequestContextHolder.getRequestAttributes()</code> 抛了个 <code>IllegalStateException</code>（比如在 MQ 消费者这种没有 HTTP 请求的上下文里调用，就会抛这个异常），那 <code>dbFlag</code> 的获取代码 <code>Utils.dbFlagTL.get()</code> 压根还没执行到。</p>
+<p>但 <code>catch</code> 块里什么也没干——不记日志、不抛异常，直接把<strong>没有拷贝过任何上下文的原始</strong> <strong><code>runnable</code></strong> 丢给了线程池。</p>
+<p>结果就是子线程里拿到的是空上下文：<code>dbFlag</code> 是 null，业务代码里如果有 <code>if (dbFlag == null)</code> 的兜底还好，没有的话就直接 NPE 或者串库了。</p>
+<p>而且因为是 <code>catch (IllegalStateException e)</code>，其他类型的异常（比如 NPE）根本 catch 不住，会直接往上抛，任务干脆就不执行了。</p>
+<p><strong>这个坑最阴险的地方在于：它静默生效，不报错、不告警，只有查业务数据的时候才会发现串了。</strong></p>
+<h2 id="第二个坑ttlexecutors-包装直接把装饰器架空了">第二个坑：<code>TtlExecutors</code> 包装直接把装饰器架空了</h2>
+<p>有的线程池配置更骚，代码长这样：</p>
+<pre><code class="language-Java">ThreadPoolTaskExecutor ishExecutor = new ThreadPoolTaskExecutor();
+ishExecutor.setCorePoolSize(6);
+ishExecutor.setMaxPoolSize(10);
+ishExecutor.setQueueCapacity(200);
+ishExecutor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
+ishExecutor.setTaskDecorator(new ContextCopyingDecorator());
+ishExecutor.initialize();
+return TtlExecutors.getTtlExecutorService(ishExecutor.getThreadPoolExecutor());
+</code></pre>
+<p>注意最后那行，用阿里 TTL（TransmittableThreadLocal）的 <code>TtlExecutors.getTtlExecutorService()</code> 把<strong>底层的裸线程池</strong>包了一层返回去了。</p>
+<p>这里有个很多人忽略的执行链路问题。</p>
+<p>Spring 的 <code>ThreadPoolTaskExecutor</code> 调用 <code>execute()</code> 的时候，流程是这样的：</p>
+<pre><code class="language-Plain">ThreadPoolTaskExecutor.execute(task)
+  → decorate(task)  // 调用 ContextCopyingDecorator
+  → rawExecutor.execute(decoratedTask)  // 提交给底层裸线程池
+</code></pre>
+<p>但 <code>TtlExecutors.getTtlExecutorService(rawExecutor)</code> 返回的是一个包装过的 <code>ExecutorService</code>，调用者拿到的是这个包装对象。提交任务的时候流程变成：</p>
+<pre><code class="language-Plain">TtlExecutorService.execute(task)
+  → TTL 包装
+  → rawExecutor.execute(task)  // 直接提交给底层裸线程池
+</code></pre>
+<p><strong><code>ThreadPoolTaskExecutor</code></strong> <strong>完全被绕过了！</strong> <code>ContextCopyingDecorator</code> 从头到尾就没被调用过。</p>
+<p>那结果可想而知：<code>Utils.dbFlagTL</code> 是普通 <code>ThreadLocal</code>，TTL 管不了它，子线程永远拿不到 <code>dbFlag</code>。<code>FeignHeaderContext</code> 虽然底层用了 <code>TransmittableThreadLocal</code>，理论上 TTL 能自动传递，但因为装饰器里的防御性拷贝 <code>new HashMap&lt;&gt;(feignHeaders)</code> 也没了，如果父线程提交任务后又修改了头信息，子线程拿到的就是脏数据。</p>
+<p>说白了，<code>TaskDecorator</code> 和 <code>TtlExecutors</code> 两套方案<strong>不能混用</strong>。要么用 <code>TaskDecorator</code> 手动管理所有上下文，要么用 <code>TtlExecutors</code> 并确保所有 ThreadLocal 都是 <code>TransmittableThreadLocal</code>。这个代码两边都用了，结果两边都没管好。</p>
+<h2 id="第三个坑callerrunspolicy-在高并发下反向污染父线程">第三个坑：CallerRunsPolicy 在高并发下反向污染父线程</h2>
+<p>这个坑是真正在生产高并发环境下"引爆"的核心原因。</p>
+<p>项目里线程池配了 <code>CallerRunsPolicy</code> 拒绝策略，意思是当线程池队列满了，由提交任务的<strong>父线程自己来跑这个任务</strong>，算是一种保护机制，防止任务被丢弃。</p>
+<p>但问题来了，看 <code>ContextCopyingDecorator</code> 返回的那个 lambda：</p>
+<pre><code class="language-Java">return () -&gt; {
+    try {
+        RequestContextHolder.setRequestAttributes(attributes);
+        Utils.dbFlagTL.set(dbFlag);
+        // ...
+        runnable.run();
+    } finally {
+        RequestContextHolder.resetRequestAttributes();  // 清掉了！
+        Utils.dbFlagTL.remove();                        // 清掉了！
+        FeignHeaderContext.clear();                     // 清掉了！
+        // ...
+    }
+};
+</code></pre>
+<p><strong>当</strong> <strong><code>CallerRunsPolicy</code></strong> <strong>触发时，这个 lambda 是在父线程里直接执行的。</strong></p>
+<p>而 <code>finally</code> 块里的清理操作，是<strong>无条件执行</strong>的。它不会管当前线程是子线程还是父线程，只要 lambda 跑完了，就清理。</p>
+<p>那问题就很严重了：</p>
+<ol>
+<li>
+<p>高峰期，队列打满，<code>CallerRunsPolicy</code> 触发</p>
+</li>
+<li>
+<p>父线程直接执行这个 lambda</p>
+</li>
+<li>
+<p><code>finally</code> 块把父线程的 <code>dbFlag</code>、<code>FeignHeaderContext</code>、<code>MDC</code> 全清了</p>
+</li>
+<li>
+<p>这个父线程后面还要继续处理其他请求（如果是 Tomcat 工作线程的话）</p>
+</li>
+<li>
+<p>后续提交的任务通过 <code>decorate()</code> 捕获上下文时，发现父线程的上下文已经被清掉了</p>
+</li>
+<li>
+<p>新任务拿到的是空上下文</p>
+</li>
+</ol>
+<p>这就解释了为什么问题只在高峰期才出现：平时队列没满，任务都在子线程跑，<code>finally</code> 清理的是子线程的 ThreadLocal，没问题。一旦高峰期队列满了，<code>CallerRunsPolicy</code> 把 lambda 丢给父线程跑，父线程的上下文就被 <code>finally</code> 给误杀了。</p>
+<p>而且这还是个<strong>滚雪球</strong>的效应：第一个被误杀的任务清掉了父线程的上下文，后续所有从这个父线程提交的任务都拿不到正确的上下文，直到下一个正常请求重新设置了 ThreadLocal。</p>
+<h2 id="怎么修的">怎么修的</h2>
+<h3 id="1-每个上下文独立-try-catch互不影响">1. 每个上下文独立 try-catch，互不影响</h3>
+<p>把所有上下文捕获操作拆到独立的 <code>try-catch</code> 里，一个失败了不影响其他的：</p>
+<pre><code class="language-Java">String dbFlag = null;
+try {
+    dbFlag = Utils.dbFlagTL.get();
+} catch (Exception e) {
+    log.warn("Failed to capture dbFlag from parent thread", e);
+}
+// 其他上下文同理...
+</code></pre>
+<p>这样即使 <code>RequestContextHolder.getRequestAttributes()</code> 抛了异常，<code>dbFlag</code> 照样能正常捕获。</p>
+<h3 id="2-去掉-ttlexecutors-包装直接返回-threadpooltaskexecutor">2. 去掉 <code>TtlExecutors</code> 包装，直接返回 <code>ThreadPoolTaskExecutor</code></h3>
+<pre><code class="language-Java">// 错误写法
+return TtlExecutors.getTtlExecutorService(ishExecutor.getThreadPoolExecutor());
+
+// 正确写法
+return ishExecutor;
+</code></pre>
+<p>装饰器里已经手动拷贝了 <code>FeignHeaderContext</code>，<code>TtlExecutors</code> 的包装纯属多余，而且会把装饰器架空。</p>
+<h3 id="3-加上父线程判断callerrunspolicy-场景下跳过清理">3. 加上父线程判断，CallerRunsPolicy 场景下跳过清理</h3>
+<p>在 lambda 里加个判断，如果当前线程就是父线程，就不设置也不清理上下文：</p>
+<pre><code class="language-Java">final long parentThreadId = Thread.currentThread().getId();
+
+return () -&gt; {
+    boolean isCallerThread = Thread.currentThread().getId() == parentThreadId;
+    try {
+        if (!isCallerThread) {
+            // 设置上下文
+        }
+        runnable.run();
+    } finally {
+        if (!isCallerThread) {
+            // 清理上下文
+        }
+    }
+};
+</code></pre>
+<p>因为 <code>CallerRunsPolicy</code> 触发时，lambda 是在父线程里执行的，此时 <code>isCallerThread</code> 为 <code>true</code>，设置和清理都会被跳过，父线程的上下文得以保留。</p>
+<h2 id="几个小问题顺手也修了">几个小问题顺手也修了</h2>
+<ul>
+<li><strong>catch 的范围从</strong> <strong><code>IllegalStateException</code></strong> <strong>扩大到了</strong> <strong><code>Exception</code></strong>。原来只 catch <code>IllegalStateException</code>，其他异常会直接往上抛，任务就丢了。</li>
+</ul>
+<h2 id="最后">最后</h2>
+<p>这个问题排查下来最大的感受是：<strong>ThreadLocal 相关的坑，很多时候不是代码逻辑写错了，而是在并发场景下各种边界条件没覆盖到。</strong> 线程池拒绝策略、异常静默吞掉、两套机制混用，每一个单独看都不是大 bug，但组合在一起就在高并发时产生了连锁反应。</p>
+<p>如果你项目里也用了 <code>TaskDecorator</code> + <code>CallerRunsPolicy</code> 的方案，建议也自查一下这几个点。这类问题不会在单元测试里暴露，只会在生产环境最忙的时候蹦出来，而且一出来就是数据层面的问题，排查成本很高。</p>
+
+
+</div>
+<div id="MySignature" role="contentinfo">
+    <div style="background: rgb(230, 250, 230); padding: 10px 10px 10px 10px; border: 1px dashed rgb(224, 224, 224); font-family: 微软雅黑; font-size: 13px">
+作者：<a href="http://www.cnblogs.com/zhangs1986/" target="_blank">一个码农的日常</a>
+<br>公众号【一个码农的日常】
+
+<br>
+出处：<a href="http://zhangs1986.cnblogs.com/" target="_blank">http://zhangs1986.cnblogs.com/</a>
+<br>
+码云：<a href="https://gitee.com/huanzui" target="_blank">https://gitee.com/huanzui</a>
+<br>
+本文版权归作者和博客园共有，欢迎转载，但未经作者同意必须保留此段声明，且在文章页面明显位置给出原文连接，否则保留追究法律责任的权利。
+
+ 
+<div style="position: fixed; right: 140px; bottom: 40px" id="div_diggc">            
+    <div class="diggit" style="height: 25px; background-image: none; color: #FFFFFF; background-color: #2DAEBF; border: medium none; font-weight: bold; text-decoration: none">
+        <span class="diggnum"><a style="color: #FFFFFF; font-size: 12pt" href="#top">Top</a></span>         
+    </div>            
+</div>
+ 
+</div>
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-29 08:17">2026-12-29 08:17</span>&nbsp;
+<a href="https://www.cnblogs.com/zhangs1986">一个码农的日常</a>&nbsp;
+阅读(<span id="post_view_count">112</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(23546874);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fzhangs1986%2Fp%2F23546874&amp;targetId=23546874&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
