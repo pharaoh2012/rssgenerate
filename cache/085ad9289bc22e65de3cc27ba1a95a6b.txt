@@ -1,0 +1,470 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/netcasewqs/p/24116513" title="发布于 2026-12-30 09:04">
+    
+
+    <span role="heading" aria-level="2">错误不是异常：Vane.Rpc 的八类失败、位段错误码与重试否决</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                    <div id="cnblogs_post_description" style="display: none">
+        
+        - 八类失败 + `Ok` 共九个分类：Business / Transport / Protocol / Canceled / Timeout / Throttled / Unavailable / Internal，`IsUnhealthy` 只认后五类，业务失败、取消、超时都不判下游死刑。
+- 一个异常出口、一个非抛路径：跨进程失败统一走 `RpcException`，批处理走 `RpcOutcome
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<h1 id="错误不是异常vanerpc-的八类失败位段错误码与重试否决">错误不是异常：Vane.Rpc 的八类失败、位段错误码与重试否决</h1>
+<p><strong>业务失败、传输失败、取消、超时、限流、不可用、内部错误，为什么要分开</strong></p>
+<blockquote>
+<p><strong>摘要</strong>：很多 RPC 的错误模型只有“成功 / 失败”两档，最后所有问题都变成 500。Vane.Rpc 把失败分成八类（加 <code>Ok</code> 共九个分类），用一个 <code>RpcException</code> 出口、一个 <code>RpcOutcome&lt;T&gt;</code> 非抛路径、一套 32 位位段错误码，并用“不可重放 / 永久失败 / 投递不确定”三种标记否决重试。</p>
+<ul>
+<li><strong>分类</strong>：<code>Business / Transport / Protocol / Canceled / Timeout / Throttled / Unavailable / Internal</code>，<code>IsUnhealthy</code> 只认后五类。</li>
+<li><strong>出口</strong>：跨进程失败统一走 <code>RpcException</code>；不想用异常打断流程时走 <code>RpcOutcome&lt;T&gt;{ Value, Error }</code>。</li>
+<li><strong>错码</strong>：<code>[8 facility][4 category][20 reason]</code>，线上 <code>0x03200006</code> 这样的 10 字符字形；名字只进日志，不进帧。</li>
+<li><strong>否决重试</strong>：不可重放、永久失败、已写出但结果不确定，三类失败直接终止重试与故障转移。</li>
+<li><strong>可运维</strong>：五问决策树、三种出口选型、按 facility/category/reason 聚合，外加六个上线反模式。</li>
+</ul>
+</blockquote>
+<p><img src="https://img2024.cnblogs.com/blog/10072/202612/10072-20261230084346034-1461282982.png" alt="错误不是异常" loading="lazy"></p>
+<p>关键词：.NET、Vane.Rpc、错误模型、RpcException、RpcOutcome、错误码、重试、ProblemDetails</p>
+<blockquote>
+<p><strong>系列导航</strong>：前传 <a href="https://www.cnblogs.com/netcasewqs/p/24006591" target="_blank">Remoting 死了，WCF 封印了</a> · 01 <a href="https://www.cnblogs.com/netcasewqs/p/24078786" target="_blank">不是三套网关，是一个引擎</a> · 02 <a href="https://www.cnblogs.com/netcasewqs/p/24083385" target="_blank">一次调用的账单</a> · 03 <a href="https://www.cnblogs.com/netcasewqs/p/24087167" target="_blank">一个端口，把 Web API 做完</a> · 04 <a href="https://www.cnblogs.com/netcasewqs/p/24090639" target="_blank">别把 RPC 只挂在 TCP 上</a> · <a href="https://www.cnblogs.com/netcasewqs/p/24095642" target="_blank">05 客户端治理的四本账</a> · 06 一条连接，一万个调用 · 07 Redis 线程模型对比 · 08 20 字节之后 · <strong>09 本篇：错误模型</strong> · 10 服务端先学会拒绝 · 11 别把字节变成对象</p>
+</blockquote>
+<blockquote>
+<p><strong>前情与路线</strong>：第 6 篇讲调用怎么结束，第 8 篇讲帧怎么被读懂；这一篇回答“结束得不正常时，系统怎么知道该重试、该熔断，还是该改业务”。错误模型不是日志格式，它是治理层的输入。</p>
+</blockquote>
+<h2 id="一一个-500-说明不了什么">一、一个 500 说明不了什么</h2>
+<p>同一个 500，可能来自四种完全不同的处置：</p>
+<ul>
+<li>业务参数不合法：应该把错误交给调用方，不该熔断下游；</li>
+<li>连接断了：可以换条通道再试；</li>
+<li>服务端准入拒绝：应该退避，不该当成业务错误；</li>
+<li>调用方自己取消：不该计入服务端健康度。</li>
+</ul>
+<p>如果这四种都折成 500，监控只能看到“失败率上升”，却不知道该扩容、该重试、该改参数，还是该忽略。错误模型的第一价值不是“报告得好看”，而是<strong>让治理层能做对决定</strong>。</p>
+<h2 id="二九分类八类失败--ok">二、九分类：八类失败 + Ok</h2>
+<p><code>RpcStatusCategory</code> 的完整集合：</p>
+<table>
+<thead>
+<tr>
+<th>分类</th>
+<th>含义</th>
+<th>典型状态码</th>
+<th><code>IsUnhealthy</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Ok</code></td>
+<td>成功</td>
+<td>200</td>
+<td>false</td>
+</tr>
+<tr>
+<td><code>Business</code></td>
+<td>业务失败（参数/路由/鉴权/冲突）</td>
+<td>400 / 404 / 409</td>
+<td>false</td>
+</tr>
+<tr>
+<td><code>Transport</code></td>
+<td>传输/环境失败</td>
+<td>连接掉线等</td>
+<td>true</td>
+</tr>
+<tr>
+<td><code>Protocol</code></td>
+<td>帧畸形、id 错位、方向不符、meta 非法</td>
+<td>协议中毒</td>
+<td>true</td>
+</tr>
+<tr>
+<td><code>Canceled</code></td>
+<td>调用方主动取消</td>
+<td>499</td>
+<td>false</td>
+</tr>
+<tr>
+<td><code>Timeout</code></td>
+<td>本地超时或端到端 deadline 过期</td>
+<td>504（本地超时用 499）</td>
+<td>false</td>
+</tr>
+<tr>
+<td><code>Throttled</code></td>
+<td>过载限流、准入拒绝</td>
+<td>429</td>
+<td>true</td>
+</tr>
+<tr>
+<td><code>Unavailable</code></td>
+<td>下游不可用</td>
+<td>503</td>
+<td>true</td>
+</tr>
+<tr>
+<td><code>Internal</code></td>
+<td>服务端内部错误</td>
+<td>500</td>
+<td>true</td>
+</tr>
+</tbody>
+</table>
+<p><code>IsUnhealthy</code> 只看 <code>Transport / Protocol / Throttled / Unavailable / Internal</code>。这条口径直接决定熔断器：业务失败、取消、超时都不该把下游判死。</p>
+<p><img src="https://img2024.cnblogs.com/blog/10072/202612/10072-20261230084402671-770225655.png" alt="失败先分类，再决定谁该被熔断" loading="lazy"></p>
+<p><code>RpcStatus</code> 是语言中立的 <code>record struct</code>：<code>(Code, Reason, Category)</code>。跨语言客户端按 <code>Code</code> 对照，不解析消息文本。内置实例包括：</p>
+<pre><code class="language-csharp">RpcStatus.Ok          // 200, null,        Ok
+RpcStatus.BadRequest  // 400, "bad_request", Business
+RpcStatus.NotFound     // 404, "not_found", Business
+RpcStatus.Conflict     // 409, "conflict",  Business
+RpcStatus.Canceled     // 499, "canceled",  Canceled
+RpcStatus.Throttled    // 429, "throttled", Throttled
+RpcStatus.Timeout      // 504, "timeout",   Timeout
+RpcStatus.Unavailable  // 503, "unavailable", Unavailable
+RpcStatus.Internal     // 500, "internal",  Internal
+</code></pre>
+<p>注意一个容易混的点：<code>RpcStatus.Timeout</code> 的状态码是 <code>504</code>，但本地 <code>CallTimeout</code> 抛出的 <code>DispatchException</code> 状态码是 <code>499</code>，分类仍是 <code>Timeout</code>。<strong>状态码是 HTTP 语义，分类是治理语义</strong>，两者不能互相替代。</p>
+<h2 id="三一个异常出口一个非抛路径">三、一个异常出口，一个非抛路径</h2>
+<p>跨进程调用失败，用户侧只需要接住一个类型：</p>
+<pre><code class="language-csharp">using Vane.Rpc.Contracts;
+
+try
+{
+    long id = await client.CallAsync&lt;long&gt;("todo/Create",
+        new Dictionary&lt;string, object&gt; { ["title"] = "错误模型" });
+    Console.WriteLine($"created={id}");
+}
+catch (RpcException ex)
+{
+    Console.WriteLine($"code={ex.Status.Code}");
+    Console.WriteLine($"category={ex.Status.Category}");
+    Console.WriteLine($"failure=0x{ex.FailureCode:X8} {ex.FailureName}");
+
+    if (ex.IsUnhealthy)
+    {
+        // Transport / Protocol / Throttled / Unavailable / Internal
+        // 这里才推进熔断、降权、告警。
+    }
+
+    if (ex.IsCanceled || ex.IsTimeout)
+    {
+        // 本地取消或超时：不要算到下游健康度里。
+    }
+}
+</code></pre>
+<p><code>RpcException</code> 的字段是结构化的，不是从消息文本里猜：</p>
+<pre><code class="language-csharp">public class RpcException : Exception
+{
+    public RpcStatus Status { get; }
+    public int FailureCode =&gt; Status.FailureCode;      // 0 = 无码
+    public string? FailureName =&gt; Status.FailureName;  // 如 rpc.call-timeout
+    public bool IsCanceled =&gt; Status.IsCanceled;
+    public bool IsTimeout =&gt; Status.IsTimeout;
+    public bool IsUnhealthy =&gt; Status.IsUnhealthy;
+}
+</code></pre>
+<p>不想让异常打断批量流程，就走非抛路径：</p>
+<pre><code class="language-csharp">RpcOutcome&lt;long&gt; outcome = await client.TryCallAsync&lt;long&gt;("todo/Create",
+    new Dictionary&lt;string, object&gt; { ["title"] = "非抛路径" });
+
+if (!outcome.IsSuccess)
+{
+    RpcException error = outcome.Error!;
+    Console.WriteLine($"failed: 0x{error.FailureCode:X8} {error.FailureName}");
+    return;
+}
+
+long id = outcome.Value;
+</code></pre>
+<p><code>RpcOutcome&lt;T&gt;</code> 的形态是 <code>{ Value, Error, IsSuccess }</code>；成功时 <code>Error == null</code>，失败时 <code>Value</code> 是默认值。它适合“批量调用、逐条检查失败、不希望异常打断流程”的场景，不适合替代所有 <code>try/catch</code>。</p>
+<h3 id="31-三种出口怎么选异常outcome裸状态码">3.1 三种出口怎么选：异常、Outcome、裸状态码</h3>
+<p>错误模型不是“只留一个出口”，而是让三种出口各归其位：</p>
+<table>
+<thead>
+<tr>
+<th>出口</th>
+<th>适合场景</th>
+<th>不适合场景</th>
+<th>关键约束</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>RpcException</code></td>
+<td>单次调用、失败即中断、需要栈与上下文</td>
+<td>批量逐条检查</td>
+<td>必须能取到结构化 <code>Status</code>，不能只留消息</td>
+</tr>
+<tr>
+<td><code>RpcOutcome&lt;T&gt;</code></td>
+<td>批处理、网关聚合、失败可继续</td>
+<td>没有统一上层的零散调用</td>
+<td>失败时必须带同一个 <code>RpcException</code>，不要另造错误类型</td>
+</tr>
+<tr>
+<td><code>RpcStatus</code> / 状态码</td>
+<td>协议网关、跨语言、日志与指标</td>
+<td>业务代码直接分支</td>
+<td>分类位段是唯一事实，名字只进日志</td>
+</tr>
+</tbody>
+</table>
+<p>最糟的是“三种出口三套错误码”：HTTP 网关返回一套、SDK 抛一套、日志再拼一套。排障时无法对齐，监控也无法按码聚合。Vane.Rpc 把结构收敛到 <code>RpcStatus</code>，异常与 Outcome 只是它的两种携带方式。</p>
+<h2 id="四32-位错误码机器能分支人能读">四、32 位错误码：机器能分支，人能读</h2>
+<p>错误码不是短字符串枚举，而是位段整数：</p>
+<pre><code class="language-text">[8 位 facility][4 位 category][20 位 reason]
+ 0x03 = RPC     2=传输 3=协议 4=内部    段内序号，从 1 开始
+</code></pre>
+<p>线上字形由 <code>RpcFailureCodes.Format</code> 唯一产生：<code>0x</code> + 8 位大写十六进制，恒 10 字符。例如：</p>
+<table>
+<thead>
+<tr>
+<th>码</th>
+<th>可读名</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>0x03200001</code></td>
+<td><code>rpc.not-sent</code></td>
+<td>请求帧未完整上线，服务端必然未执行</td>
+</tr>
+<tr>
+<td><code>0x03200006</code></td>
+<td><code>rpc.call-timeout</code></td>
+<td>本地调用超时，不是服务端 504</td>
+</tr>
+<tr>
+<td><code>0x0320000B</code></td>
+<td><code>rpc.delivery-uncertain</code></td>
+<td>已写出、结果不确认</td>
+</tr>
+<tr>
+<td><code>0x0320000D</code></td>
+<td><code>rpc.call-budget-exhausted</code></td>
+<td>单次调用预算耗尽，不可再重试</td>
+</tr>
+<tr>
+<td><code>0x03300006</code></td>
+<td><code>rpc.meta-invalid</code></td>
+<td>元数据缺失/非法/解析失败</td>
+</tr>
+<tr>
+<td><code>0x03400004</code></td>
+<td><code>rpc.formatter-failed</code></td>
+<td>序列化/渲染抛错</td>
+</tr>
+</tbody>
+</table>
+<p><img src="https://img2024.cnblogs.com/blog/10072/202612/10072-20261230084440564-1030425610.png" alt="32 位错误码：机器能分支，人能读" loading="lazy"></p>
+<p>分类位段是唯一分类事实：客户端用 <code>(code &gt;&gt; 20) &amp; 0xF</code> 得到 <code>2/3/4</code>，不解析名字、不看程序集、不看异常类型名。可读名只进日志，永不进帧；<code>NameOf</code> 只在离开进程的冷路径调用。</p>
+<p><code>call-timeout</code> 与 <code>call-budget-exhausted</code> 为什么要两个码？因为处置相反：</p>
+<table>
+<thead>
+<tr>
+<th>事实</th>
+<th>码</th>
+<th>谁产生</th>
+<th>换通道重试</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>单次尝试等答复到期</td>
+<td><code>rpc.call-timeout</code></td>
+<td>通道看门狗</td>
+<td>合理：别的通道可能没堵</td>
+</tr>
+<tr>
+<td>整条逻辑调用的预算耗尽</td>
+<td><code>rpc.call-budget-exhausted</code></td>
+<td>per-call 预算</td>
+<td>无意义：再发一次在发出前就失败</td>
+</tr>
+<tr>
+<td>对端报的期限（504/408）</td>
+<td><code>dispatch.*</code></td>
+<td>服务端</td>
+<td>合理：那是对端的期限</td>
+</tr>
+</tbody>
+</table>
+<p>三者报告口径都可能是“超时”，但重试口径不同。共用一个码，下游就无法区分“换条通道再试”和“别再试了”。</p>
+<h3 id="41-位段怎么读先-category再-reason">4.1 位段怎么读：先 category，再 reason</h3>
+<p>错误码不是“随机编号”，而是可以位运算拆开的事实：</p>
+<pre><code class="language-text">0x03200006
+  │││└──── reason = 0x00006 → rpc.call-timeout
+  │└───── category = 0x2     → Transport
+  └────── facility = 0x03    → RPC
+</code></pre>
+<p>客户端要判断“是不是传输类失败”，用 <code>(code &gt;&gt; 20) &amp; 0xF</code> 取 category，而不是拿状态码 500/499 猜。原因很直接：同一个 499 既可能是本地超时，也可能是调用方取消；同一个 504 既可能来自服务端 deadline，也可能被 HTTP 网关改写。<strong>状态码是传输/HTTP 语义，category 才是治理语义。</strong></p>
+<p>这条口径对跨语言尤其重要。Python 客户端不需要知道 .NET 的异常类型名，也不需要解析英文消息；它只要按位段读出 facility/category/reason，就能决定退避、熔断还是直接失败。</p>
+<h2 id="五三类失败直接否决重试">五、三类失败直接否决重试</h2>
+<p><img src="https://img2024.cnblogs.com/blog/10072/202612/10072-20261230084459710-411954774.png" alt="拿到失败先问五个问题" loading="lazy"></p>
+<p>治理层最初的重试判据常是“除业务失败外都算传输失败，传输失败可重试”。这条黑名单在“请求可能已经执行”这件事上必然出错：连接断了，不代表服务端没收到、没执行。</p>
+<p>Vane.Rpc 用三个标记否决重试：</p>
+<table>
+<thead>
+<tr>
+<th>标记</th>
+<th>事实</th>
+<th>处置</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>IRpcNonReplayableFailure</code></td>
+<td>可能已在服务端产生副作用</td>
+<td>终止重试与故障转移</td>
+</tr>
+<tr>
+<td><code>RpcDeliveryUncertainException</code></td>
+<td>已写出，但结果不确认</td>
+<td>交给业务幂等处理，不自动重放</td>
+</tr>
+<tr>
+<td><code>IRpcNonRetryableFailure</code></td>
+<td>重试必然得到同一个结果</td>
+<td>协议拒绝、能力缺失、装配/参数错误</td>
+</tr>
+</tbody>
+</table>
+<p>判定看标记，不只看分类。连接确实断了（分类是 <code>Transport</code>），但“断了”与“可重放”是两件事；一个 MQTT 写出 PUBLISH 之后的失败，可能已经产生副作用，不能再自动重试。</p>
+<h2 id="六http-与-json-rpc映射只有一个规则点">六、HTTP 与 JSON-RPC：映射只有一个规则点</h2>
+<p>HTTP 映射：</p>
+<pre><code class="language-csharp">public static int MapHttpStatus(int code) =&gt; code is &gt;= 400 and &lt;= 599 ? code : 500;
+</code></pre>
+<ul>
+<li>合法 HTTP 区间（400–599）原样保留；</li>
+<li>越界归 500；</li>
+<li><code>499</code> 等私有码在 HTTP 语义网关上映射成 500。</li>
+</ul>
+<p>映射只在 HTTP 语义网关发生，SDK 帧路径不经过这一层。</p>
+<p>JSON-RPC 映射：</p>
+<pre><code class="language-csharp">public int ToJsonRpcCode() =&gt; Category switch
+{
+    RpcStatusCategory.Ok =&gt; 0,
+    RpcStatusCategory.Business when Code == 404 =&gt; -32601,
+    RpcStatusCategory.Business when Code == 400 =&gt; -32602,
+    _ =&gt; -32000 - (Code % 1000),
+};
+</code></pre>
+<p>避开预定义保留段：<code>-32700</code> Parse、<code>-32600</code> Invalid Request、<code>-32601</code> Method not found、<code>-32602</code> Invalid params、<code>-32603</code> Internal error；业务故障映射到 <code>-32000</code> 以下可扩展段。</p>
+<p>失败帧的 <code>contentType</code> 恒为 <code>application/problem+json</code>，按 RFC 7807 形状携带 <code>problemStatus / problemTitle / problemDetail</code>（meta 第 11–13 键）。业务层只写“合法就返回、非法就抛”，<code>400 + ProblemDetails</code> 由引擎统一产出。</p>
+<h2 id="七日志与监控按码聚合不按文本">七、日志与监控：按码聚合，不按文本</h2>
+<p><img src="https://img2024.cnblogs.com/blog/10072/202612/10072-20261230084522661-29068103.png" alt="错误码怎么变成可运维的信号" loading="lazy"></p>
+<p>一个可运维的错误模型，至少要支持三种聚合：</p>
+<ul>
+<li>按 <code>facility</code> 看“哪个库产生的事实”：Vane.NET 内核、Vane.Dispatch、RPC 自身；</li>
+<li>按 <code>category</code> 看“哪类失败在涨”：传输、协议、限流、不可用、内部；</li>
+<li>按 <code>reason</code> 看“具体哪个环节”：<code>call-timeout</code>、<code>meta-invalid</code>、<code>formatter-failed</code>。</li>
+</ul>
+<p>不要按异常消息文本聚合。消息会变、语言会变、拼接顺序会变；错误码不会。</p>
+<p>示例：</p>
+<pre><code class="language-csharp">Console.WriteLine(
+    $"rpc_call_failed code=0x{ex.FailureCode:X8} name={ex.FailureName} " +
+    $"category={ex.Status.Category} status={ex.Status.Code} unhealthy={ex.IsUnhealthy}");
+</code></pre>
+<p>日志里出现 <code>0x02200004</code> 而不是 <code>dispatch.deadline-expired</code>，说明 <code>NameOf</code> 的 facility 回落被绕过了；这不是“日志不好看”，是码表归属错了。</p>
+<h2 id="八六个反模式与上线检查清单">八、六个反模式与上线检查清单</h2>
+<p>错误模型最容易在“看起来能跑”的代码里埋雷。下面六个反模式，上线前应逐条对照：</p>
+<table>
+<thead>
+<tr>
+<th>反模式</th>
+<th>后果</th>
+<th>正确做法</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>把所有失败折成 500</td>
+<td>无法区分扩容、退避、改参数</td>
+<td>至少保留 category + 一个稳定 reason</td>
+</tr>
+<tr>
+<td>用消息文本做监控</td>
+<td>文案一改告警失效</td>
+<td>按错误码聚合，文本只给人看</td>
+</tr>
+<tr>
+<td>业务失败也触发熔断</td>
+<td>参数错把下游全熔断</td>
+<td><code>IsUnhealthy</code> 只认传输/协议/限流/不可用/内部</td>
+</tr>
+<tr>
+<td>取消计入下游健康度</td>
+<td>用户点“取消”把服务打挂</td>
+<td><code>Canceled</code> 单独分类，不参与熔断</td>
+</tr>
+<tr>
+<td>连接断了就自动重放</td>
+<td>非幂等写执行两次</td>
+<td>看 <code>IRpcNonReplayableFailure</code> / 投递不确定标记</td>
+</tr>
+<tr>
+<td>HTTP 与 SDK 各一套错码</td>
+<td>同一个故障两套告警</td>
+<td>映射只在一个语义网关发生，其余复用 <code>RpcStatus</code></td>
+</tr>
+</tbody>
+</table>
+<p>上线前至少跑一遍这张检查表：</p>
+<ol>
+<li>业务异常、协议拒绝、传输失败、取消、超时，是否各有独立可观测码；</li>
+<li><code>RpcException</code> 是否携带结构化 <code>Status</code>，而不是只拼消息；</li>
+<li>批量路径是否用 <code>RpcOutcome&lt;T&gt;</code>，且失败仍带同一个错误对象；</li>
+<li>重试判定是否看“是否已写出/是否幂等/是否永久失败”，而不只看 category；</li>
+<li>HTTP/JSON-RPC 映射是否只有一个规则点；</li>
+<li>日志能否按 facility、category、reason 三级聚合。</li>
+</ol>
+<h2 id="九可运行验证">九、可运行验证</h2>
+<pre><code class="language-powershell">pwsh ./verify.ps1
+</code></pre>
+<p>对应测试定位：</p>
+<ul>
+<li>分类与不健康口径：<code>RpcStatusClassifierTests.cs</code>、<code>W9ErrorClassificationTests.cs</code></li>
+<li>异常传播/不可重放/永久失败：<code>RpcErrorPropagationTests.cs</code>、<code>GovernanceExceptionAccountingTests.cs</code></li>
+<li>HTTP/JSON-RPC 映射：<code>HttpSemanticGatewayTests.cs</code>、<code>HttpClientChannelClassificationTests.cs</code></li>
+<li>错误码簇与门禁：<code>RpcFailureCodesTests.cs</code>、<code>RpcErrorCodeIntegrationTests.cs</code>、<code>RpcFailureCodeCatalogTests.cs</code></li>
+</ul>
+<h2 id="十要点">十、要点</h2>
+<ul>
+<li>八类失败 + <code>Ok</code> 共九个分类；<code>IsUnhealthy</code> 只认五类，业务失败、取消、超时都不算下游坏了。</li>
+<li>跨进程失败统一走 <code>RpcException</code>；不想抛异常时走 <code>RpcOutcome&lt;T&gt;</code>。</li>
+<li>错误码是 32 位位段：facility 说归属、category 说类别、reason 说具体原因；名字只进日志。</li>
+<li>不可重放、永久失败、投递不确定，三类失败直接否决重试；判定看标记，不只看分类。</li>
+<li>HTTP 与 JSON-RPC 映射各有唯一规则点，避免散落多处口径漂移。</li>
+</ul>
+<blockquote>
+<p>代码与教程：<code>docs/book</code> 16 章、<code>samples/Vane.Rpc.Samples</code> 可运行示例；Vane.Rpc 1.1.0，<code>net10.0</code> / <code>net11.0</code>，MIT。<br>
+仓库：<a href="https://gitee.com/netcasewqs/vane.rpc" target="_blank" rel="noopener nofollow">gitee.com/netcasewqs/vane.rpc</a> · <a href="https://www.nuget.org/packages/Vane.Rpc" target="_blank" rel="noopener nofollow">NuGet</a></p>
+</blockquote>
+<h2 id="参考资料">参考资料</h2>
+<ul>
+<li>第 14 章：错误模型与错误码（仓内 <code>docs/book/14-错误模型与错误码.md</code>）</li>
+<li>源码：<code>src/Vane.Rpc/Contracts/RpcErrorModel.cs</code>、<code>Shared/RpcFailureCodes.cs</code></li>
+<li>RFC 7807：Problem Details for HTTP APIs — <a href="https://www.rfc-editor.org/rfc/rfc7807" target="_blank" rel="noopener nofollow">https://www.rfc-editor.org/rfc/rfc7807</a></li>
+<li>JSON-RPC 2.0 Specification — <a href="https://www.jsonrpc.org/specification" target="_blank" rel="noopener nofollow">https://www.jsonrpc.org/specification</a></li>
+</ul>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-30 09:05">2026-12-30 09:04</span>&nbsp;
+<a href="https://www.cnblogs.com/netcasewqs">风云</a>&nbsp;
+阅读(<span id="post_view_count">21</span>)&nbsp;
+评论(<span id="post_comment_count">2</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24116513);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fnetcasewqs%2Fp%2F24116513&amp;targetId=24116513&amp;targetType=0" target="_blank">举报</a>
+</div>
+        

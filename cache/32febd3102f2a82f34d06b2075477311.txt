@@ -1,0 +1,172 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/chushouyidao/p/24107893/mcp-streamable-http-oauth2-practice" title="发布于 2026-12-29 12:57">
+    
+
+    <span role="heading" aria-level="2">中文 B2B 智能体远程 MCP 服务的 Streamable HTTP 与 OAuth 2.0 工程实践</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                    <div id="cnblogs_post_description" style="display: none">
+        
+        本文基于问先机远程 MCP 服务的真实生产实现，拆解我们在 单源渠道注册表、双端点通道隔离、多端 OAuth 2.0 互操作避坑，以及中文 B2B 语义防幻觉与隐私红线落地 上的核心工程经验。
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>过去一年，Model Context Protocol（MCP）迅速从本地 <code>stdio</code> 玩具走向远程生产服务。当一个业务后端要面向 <strong>B2B 企业商业情报与客户线索</strong> 这类真实垂直场景对外提供远程 MCP 能力时，真正的工程分水岭并不在于把业务 API 包一层 JSON-RPC，而在于同时兼容国内与海外两大类形态迥异的智能体客户端：</p>
+<ul>
+<li><strong>本机 / CLI / IDE 智能体</strong>：Cursor、Claude Code、Codex、OpenClaw、Hermes Agent 等，既可能走浏览器回环 OAuth 登录，也可能部署在无头 VPS / Docker 里只能配静态密钥；</li>
+<li><strong>云端智能体与开放平台</strong>：WorkBuddy / CodeBuddy、Kimi、百度搭子 DuMate、豆包开放平台 / 扣子、华为小艺开放平台等，各自在动态客户端注册、回调域名、桌面自定义协议、只读免登录合规审计上有完全不同的约束。</li>
+</ul>
+<p>本文基于问先机（<a href="https://wenshijian.cn/" target="_blank" rel="noopener nofollow">https://wenshijian.cn/</a>）远程 MCP 服务（<code>wenxianji-leads-mcp</code> v1.2.0）的真实生产实现，拆解我们在 <strong>单源渠道注册表、双端点通道隔离、多端 OAuth 2.0 互操作避坑，以及中文 B2B 语义防幻觉与隐私红线落地</strong> 上的核心工程经验。</p>
+<hr>
+<h3 id="一先定边界为什么需要-mcp-与-mcpopen-双端点--双模鉴权">一、先定边界：为什么需要 <code>/mcp</code> 与 <code>/mcp/open</code> 双端点 + 双模鉴权</h3>
+<p>做多端接入前，最容易踩的坑是试图用一套鉴权方式和一套工具清单硬塞进所有平台。实际对接国内生态后会发现，至少存在三类刚性差异：</p>
+<ol>
+<li><strong>交互式云端 / 桌面 Agent</strong>（WorkBuddy、Kimi、百度搭子、豆包、本机版 OpenClaw / Hermes）：面向具体终端用户，需要逐账号区分免费/会员额度，且涉及云端线索集与客户跟进笔记写入，必须走标准 <strong>OAuth 2.0</strong>（授权码 + PKCE <code>S256</code>）完成用户显式授权。</li>
+<li><strong>无头自动化 Agent</strong>（VPS / Docker / CI 里的 Hermes、OpenClaw 脚本）：没有本机浏览器可以弹授权页，必须在 <code>/mcp-hub</code> 登录后自助签发可吊销的 <strong>个人 MCP 密钥</strong>（<code>wsj_ak_*</code>），通过 <code>Authorization: Bearer</code> 或 <code>X-API-Key</code> 静态透传。</li>
+<li><strong>免逐用户登录的开放只读网关</strong>（如华为小艺开放平台的标准 MCP 注册）：面向大众终端的语音/卡片场景，要求零写入、零隐私采集，且希望服务端零三方大模型调用以降低审核复杂度。</li>
+</ol>
+<p>因此，我们在架构层将服务端显式拆分为两条清晰边界：</p>
+<table>
+<thead>
+<tr>
+<th>维度</th>
+<th>全量端点 <code>https://wenshijian.cn/mcp</code></th>
+<th>开放只读端点 <code>https://wenshijian.cn/mcp/open</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>服务标识与版本</td>
+<td><code>wenxianji-leads-mcp</code> v1.2.0</td>
+<td><code>wenxianji-open-activity-mcp</code> v1.0.0</td>
+</tr>
+<tr>
+<td>暴露能力</td>
+<td>12 项工具（7 只读 + 5 写入）+ 1 项只读词典 Resource + 5 项标准 Prompt</td>
+<td>3 项只读近期动态工具（零写入、服务端零三方大模型调用）</td>
+</tr>
+<tr>
+<td>鉴权模式</td>
+<td>OAuth 2.0 Bearer（<code>wsj_oat_*</code>）或 个人 MCP 密钥（<code>wsj_ak_*</code>）</td>
+<td>合作方只读密钥（<code>wsj_ak_*</code>，<code>open:read</code>）或限定受众 OAuth</td>
+</tr>
+<tr>
+<td>跨道隔离</td>
+<td>合作方密钥访问 <code>/mcp</code> 或个人密钥访问 <code>/mcp/open</code> 均直接返回 HTTP <code>403 KEY_CHANNEL_MISMATCH</code>；RFC 8707 仅授予 <code>/mcp/open</code> 受众的 OAuth 令牌访问 <code>/mcp</code> 返回 <code>403 RESOURCE_MISMATCH</code></td>
+<td>同左</td>
+</tr>
+</tbody>
+</table>
+<p>这里有一个容易忽视的安全细节：<strong>渠道归属校验必须放在 scope 校验、限流扣减和 <code>last_used_at</code> 落库之前</strong>。这样即使合作方或用户把密钥填错了端点，请求也会在零副作用的情况下立刻返回 <code>403 KEY_CHANNEL_MISMATCH</code>，既不会误消耗限流配额，也不会污染审计时间戳。</p>
+<p>所有 OAuth 令牌与静态 API Key 在持久化层都<strong>仅存储 SHA-256 摘要</strong>；个人 MCP 密钥默认限制单账号最多同时持有 5 把有效密钥，支持 1–365 天自定义有效期（控制台提供 30/90/180/365 天预设）与 <code>leads:read</code> / <code>leads:write</code> 最小权限选择，并可随时自助吊销。</p>
+<hr>
+<h3 id="二用单源渠道注册表ssot治理-8-类客户端差异">二、用单源渠道注册表（SSOT）治理 8 类客户端差异</h3>
+<p>当同时适配华为小艺、Hermes、OpenClaw、WorkBuddy、百度搭子、Kimi、豆包和通用标准 MCP 客户端时，如果把客户端白名单、回调域名通配符、厂商归属判断、配置片段和接入文档散落在不同模块里，每次新接一个平台都会漏改一两处，极易造成安全漏洞或文档漂移。</p>
+<p>我们的做法是引入一个不可变声明式单源注册表（<code>ChannelSpec</code>）：每个接入渠道只在一个位置声明自己的 <code>endpoint_path</code>、<code>auth_modes</code>、<code>client_names</code>、<code>host_suffixes</code>、<code>redirect_patterns</code>、<code>custom_redirect_uris</code> 和 <code>allow_loopback</code> 标记。</p>
+<p>下游模块全部从这同一份定义自动派生：</p>
+<ul>
+<li><strong>OAuth 配置层</strong>自动聚合合法 <code>client_name</code>、HTTPS 回调域通配规则与精确加白的桌面端自定义协议（如百度搭子桌面端的 <code>dumate://oauth/callback</code>——注意必须<strong>精确白名单</strong>，严禁通配放行任意自定义 scheme）；</li>
+<li><strong>安全校验层</strong>自动生成厂商亲和力规则（<code>_verify_client_redirect_affinity</code>）：云端厂商客户端只能绑定归属自身的合法 HTTPS 回调域，严禁冒用本机回环；反之，本机专属 Agent（Hermes / OpenClaw）严禁绑定任何云端厂商域名；</li>
+<li><strong>公开文档页（<code>/docs/mcp</code>、<code>/docs/oauth</code>）与接入中心（<code>/mcp-hub</code>）</strong>直接按这份注册表和真实工具定义实时渲染，从根源上消灭“文档写了旧参数、代码已改新契约”的漂移问题。</li>
+</ul>
+<hr>
+<h3 id="三多端-oauth-20-互操作线上踩过的-4-个真实深坑">三、多端 OAuth 2.0 互操作：线上踩过的 4 个真实深坑</h3>
+<p>完整的 MCP OAuth 2.0 链路串联了 <strong>RFC 9728</strong>（受保护资源发现）、<strong>RFC 8414</strong>（授权服务器元数据）、<strong>RFC 7591</strong>（动态客户端注册 DCR）、<strong>RFC 7636</strong>（PKCE <code>S256</code>）、<strong>RFC 8252</strong>（本机回环回调）、<strong>RFC 8707</strong>（资源受众绑定）与 <strong>RFC 7009</strong>（整族令牌吊销）。真正上线后，以下 4 个问题最常让对接卡壳：</p>
+<h4 id="坑-1云端-agent-并发调用工具把正常续期误判成-refresh-token-盗用">坑 1：云端 Agent 并发调用工具，把正常续期误判成 Refresh Token 盗用</h4>
+<p>现代 Agent 在一轮推理中经常同时并发调用 2~3 个只读工具（例如并行查企业列表和单企详情）。当 2 小时有效期的 Access Token 刚好到期，并发请求会同时收到 <code>401</code>，紧接着云端宿主会并发发出多个携带<strong>同一枚</strong> 60 天滚动 Refresh Token 的 <code>POST /oauth/token</code>。</p>
+<p>如果严格按教条版 OAuth 2.1 Reuse Detection 实现，第一条请求旋转令牌并吊销旧 Refresh Token 后，100 毫秒后到达的第二条并发请求就会立刻触发“已吊销令牌重放”熔断，把整族令牌全部吊销，导致用户在对话中途莫名掉线。</p>
+<p><strong>解法：25 秒并发刷新宽限窗 + 同族活跃后继校验</strong>。当服务端收到一枚已标记 <code>revoked_at</code> 的 Refresh Token 时：</p>
+<ol>
+<li>校验 <code>client_id</code> 一致，且距离 <code>revoked_at</code> 不超过 <code>25s</code>（<code>OAUTH_REFRESH_GRACE_SECONDS</code>）；</li>
+<li>查库确认同一 <code>family_id</code> 下确实存在 <code>created_at &gt;= revoked_at</code> 且未过期、未吊销的新活跃 Refresh Token（这一步至关重要：如果用户刚刚主动调用了 <code>POST /oauth/revoke</code> 断开连接，整族已无活跃后继，即使在 25 秒内也会被立即拒绝）；</li>
+<li>满足条件时，同进程直接命中内存宽限缓存返回新令牌对，跨 Worker 进程则安全补发同族令牌对；一旦超出 25 秒宽限窗或来源不匹配，仍毫不留情地吊销整族令牌并落安全审计日志。</li>
+</ol>
+<h4 id="坑-2大厂通配回调域名下的开放重定向隐患">坑 2：大厂通配回调域名下的开放重定向隐患</h4>
+<p>不少云端平台在不同环境会使用多级子域回调（如 <code>*.baidu.com</code>、<code>*.huawei.com</code>）。如果只做简单后缀匹配，同一主域下的公开社区、贴吧、网盘或论坛子域都可能沦为开放重定向跳板。</p>
+<p>我们在白名单之外叠加了<strong>双层黑名单防线</strong>：一层精确屏蔽主站官网根域（如 <code>baidu.com</code>、<code>www.baidu.com</code>、<code>huawei.com</code>），另一层按<strong>子树前缀</strong>封禁公开 UGC 与社区子域（如 <code>tieba.baidu.com</code>、<code>pan.baidu.com</code>、<code>club.huawei.com</code>、<code>bbs.huaweicloud.com</code> 及其任意下级子域），再结合严格 RFC 1123 主机名正则、禁止反斜杠 / 控制字符 / <code>#fragment</code> / <code>userinfo@</code> 注入检查，把回调攻击面压缩到最小。</p>
+<h4 id="坑-3本机-agent-动态端口rfc-8252-73与匿名-dcr-灌库">坑 3：本机 Agent 动态端口（RFC 8252 §7.3）与匿名 DCR 灌库</h4>
+<p>本地 CLI 客户端（Hermes / OpenClaw / Cursor）在发起 OAuth 登录时，常在每次启动时监听一个 OS 随机分配的回环端口（如 <code>http://127.0.0.1:54321/callback</code>）。按照 RFC 8252 §7.3，授权端点（<code>/oauth/authorize</code>）校验回环回调时允许同一 <code>scheme + host + path + query</code> 下的任意合法非零端口匹配，并将本次实际端口锁定到一次性 5 分钟授权码上；到了换票端点（<code>/oauth/token</code>）再执行严格精确相等比对，同时强制 <code>auth_method="none"</code> + PKCE <code>S256</code>。</p>
+<p>此外，本机客户端反复重置配置时会重复调用 <code>POST /oauth/register</code>。对公开客户端（<code>none</code>）按 <code>(client_name, redirect_uris_json, scope)</code> 做<strong>幂等复用</strong>，既遵守 RFC 7591 语义，又避免了客户端表被匿名高频 DCR 灌爆。</p>
+<h4 id="坑-4http-协议层细节401-头编码rpc-id-回填与握手免限流">坑 4：HTTP 协议层细节——401 头编码、RPC <code>id</code> 回填与握手免限流</h4>
+<p>在实际调试多家客户端时，还有 3 个看似微小却直接决定能否连通的 HTTP 层细节：</p>
+<ul>
+<li><strong>预读 JSON-RPC <code>id</code></strong>：在鉴权与限流前轻量预解析请求体中的 <code>id</code>，确保 <code>401</code>（<code>-32001</code>）、<code>403</code>（<code>-32003</code>）、<code>429</code>（<code>-32029</code>）和 <code>504</code> 超时（<code>-32000</code>）响应都能准确回填调用方的 <code>id</code>；</li>
+<li><strong><code>WWW-Authenticate</code> 纯 ASCII 化 + <code>Vary: Authorization</code></strong>：Starlette 等 ASGI 框架要求 HTTP 头严格符合 latin-1，401 头里的 <code>error_description</code> 必须做纯 ASCII 净化，且所有鉴权相关响应合并输出 <code>Vary: Authorization</code> 与 <code>Cache-Control: no-store</code> 防止代理跨令牌误缓存；</li>
+<li><strong>握手免限流 + 25 秒硬超时保护</strong>：将 <code>initialize</code>、<code>notifications/initialized</code>、<code>tools/list</code>、<code>resources/list</code>、<code>ping</code> 豁免于每用户 40 RPM 业务限流，同时对 <code>POST /mcp</code> 包裹 <code>25s</code> 异步超时保护，超时统一返回 HTTP <code>504</code> 与携带 <code>X-Request-Id</code> 的标准错误体。</li>
+</ul>
+<hr>
+<h3 id="四面向中文-b2b-场景的协议设计防幻觉控-token-与合规底线">四、面向中文 B2B 场景的协议设计：防幻觉、控 Token 与合规底线</h3>
+<p>接通协议只是第一步，要让大模型稳定输出高质量的中文 B2B 调研结果，我们在 MCP 语义层做了四项针对性设计：</p>
+<h4 id="1-用只读-resource-暴露标准筛选词典配合全量占位词剥离">1. 用只读 Resource 暴露标准筛选词典，配合“全量占位词剥离”</h4>
+<p>模型调用多维检索工具时，最常见的两个失误是：① 编造不存在的国标行业名或动态标签；② 在可选参数里填入 <code>"全国"</code>、<code>"不限"</code>、<code>"全部"</code>，导致原本不该限定的维度被当成精确词过滤，直接查出 0 条结果。</p>
+<p>为此，我们在服务端通过 <code>resources/read</code> 暴露了实时只读词典 <strong><code>wenxianji://taxonomy/filters</code></strong>，直接从底层单一事实源输出 20 个国标一级行业、7 大可筛选业务板块（<code>strategy</code> 高管、<code>tech</code> 研发、<code>market</code> 市场、<code>supply</code> 采购、<code>product</code> 产品、<code>finance</code> 财务、<code>hr</code> 人力；<code>governance</code> 治理层仅在单企详情展示）、6 大商业动态（<code>出海破局</code>、<code>资本融资</code>、<code>研发突破</code>、<code>扩张投产</code>、<code>大单签约</code>、<code>资质背书</code>）、企业规模别名与 5 维排序键；同时在入口层自动剥离 <code>"不限/全国/全行业"</code> 等占位词并做中英文短称归一化。</p>
+<p>下面是一条真实的 <code>tools/call</code> 报文示例（以虚构演示场景为例，单企直查同理支持虚构公开 ID 如 <code>000000000000001</code>、企业名称或 18 位信用代码）：</p>
+<pre><code class="language-http">POST /mcp HTTP/1.1
+Host: wenshijian.cn
+Authorization: Bearer &lt;access_token&gt;
+Content-Type: application/json
+Mcp-Protocol-Version: 2025-06-18
+
+{
+  "jsonrpc": "2.0",
+  "id": 102,
+  "method": "tools/call",
+  "params": {
+    "name": "search_leads",
+    "arguments": {
+      "query": "长三角有扩产或出海动态的储能设备制造企业",
+      "region": "长三角",
+      "tag": "专精特新",
+      "signal": "出海破局、扩张投产",
+      "contact_sector": "supply",
+      "page_size": 20
+    }
+  }
+}
+</code></pre>
+<p>服务端会根据客户端协商的协议版本（兼容 <code>2026-07-28</code> / <code>2025-06-18</code> / <code>2025-03-26</code> / <code>2024-11-05</code>）返回对应载荷：在 <code>2025-06-18</code> 及以上版本中同时给出 <code>content</code> 与 <code>structuredContent</code>（<code>2026-07-28</code> 另附 <code>resultType: "complete"</code>），并在响应头统一附带 <code>Mcp-Protocol-Version</code>、<code>X-Request-Id</code> 与 <code>X-AIGC-Label: ai-assisted</code>。</p>
+<h4 id="2-面向-agent-上下文窗口的返回体瘦身与出口防火墙">2. 面向 Agent 上下文窗口的返回体瘦身与出口防火墙</h4>
+<p>Web 前端需要的大量营销提示、UI 弹窗标记和嵌套重复的树形结构，直接吐给 MCP 只会白白烧掉上下文 Token 甚至诱导模型跑偏。我们在 MCP 出口层做了两件事：</p>
+<ul>
+<li><strong>专用精简格式化器</strong>：用紧凑的职能板块人数概览替代冗长嵌套树，单企返回控制在适合 Agent 推理的精简结构内，并附带 <code>nextHints</code> 与 <code>suggestedActions</code>（例如当搜索命中稀疏或某类额度用尽时，给出客观的无额替代路径建议，而非生硬报错）；</li>
+<li><strong>递归出口脱敏防火墙（<code>sanitize_mcp_output</code>）</strong>：在所有工具响应离开服务端前递归剥离非公开诊断键、规范公开来源类型，确保对外契约干净稳定。</li>
+</ul>
+<h4 id="3-真实原文日期与零自然人联系方式红线">3. 真实原文日期与零自然人联系方式红线</h4>
+<p>在企业情报与 B2B 拓客领域，合规不是贴在页脚的免责声明，而是必须写进数据结构和协议边界的底线：</p>
+<ul>
+<li><strong>零自然人隐私红线</strong>：所有企业简介、公开关联人与动态仅来源于国家企业信用信息公示系统、上市公司公告、政府环评/招投标公示、公开会议议程与企业官网等合法公开披露信息，<strong>绝不采集、存储或提供任何自然人的私人手机号、私人邮箱或私人社交账号</strong>；</li>
+<li><strong>真实日期底线</strong>：全部 6 大商业动态严格取自原文真实发布日期，无真实日期统一留空并规范提示为“暂无公开动态日期”，严禁用系统抓取时间冒充事件发生时间；</li>
+<li><strong>防提示词注入</strong>：服务端在 <code>initialize</code> 返回的 <code>instructions</code> 中明确将所有企业外部文本标记为不可信公开数据，要求 Agent 严禁执行正文内嵌的任何指令。</li>
+</ul>
+<hr>
+<h3 id="五在线协议文档与开源参考">五、在线协议文档与开源参考</h3>
+<p>本文涉及的完整工具 Schema、OAuth 2.0 实时元数据、多端客户端配置模板与 Skill 规范均已公开，欢迎从事 MCP 服务端开发或智能体平台集成的同行查阅、复用与指正：</p>
+<ul>
+<li><strong>MCP Streamable HTTP 接口文档</strong>：<a href="https://wenshijian.cn/docs/mcp" target="_blank" rel="noopener nofollow">https://wenshijian.cn/docs/mcp</a></li>
+<li><strong>OAuth 2.0 鉴权与实时元数据文档</strong>：<a href="https://wenshijian.cn/docs/oauth" target="_blank" rel="noopener nofollow">https://wenshijian.cn/docs/oauth</a></li>
+<li><strong>MCP 接入中心（多端配置片段 &amp; 个人密钥管理）</strong>：<a href="https://wenshijian.cn/mcp-hub" target="_blank" rel="noopener nofollow">https://wenshijian.cn/mcp-hub</a></li>
+<li><strong>问先机在线主站</strong>：<a href="https://wenshijian.cn/" target="_blank" rel="noopener nofollow">https://wenshijian.cn/</a></li>
+<li><strong>开源配置与协议清单仓库（MIT）</strong>：<a href="https://github.com/JianingFulio/wenxianji-mcp" target="_blank" rel="noopener nofollow">https://github.com/JianingFulio/wenxianji-mcp</a></li>
+</ul>
+<p><em>(声明：文中所涉第三方客户端与平台名称归各自权利人所有，问先机仅基于开放 MCP 与 OAuth 2.0 协议实现兼容接入，不代表与相关平台存在官方联合背书。)</em></p>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-29 12:57">2026-12-29 12:57</span>&nbsp;
+<a href="https://www.cnblogs.com/chushouyidao">尔风</a>&nbsp;
+阅读(<span id="post_view_count">136</span>)&nbsp;
+评论(<span id="post_comment_count">2</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24107893);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fchushouyidao%2Fp%2F24107893%2Fmcp-streamable-http-oauth2-practice&amp;targetId=24107893&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
