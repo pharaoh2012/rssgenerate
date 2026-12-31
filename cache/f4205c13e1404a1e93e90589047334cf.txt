@@ -1,0 +1,314 @@
+
+		<h1 class="postTitle">
+			<a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/bolingcavalry/p/24123237" title="发布于 2026-12-31 10:50">
+    
+
+    <span role="heading" aria-level="2">Spring AI 2.1.1 一口气修了 3 个高危 CVE：我在本地把 MCP 端点打出了 OOM，升级后直接 413</span>
+    
+
+</a>
+
+		</h1>
+		<div class="clear"></div>
+		<div class="postBody">
+			    <div id="cnblogs_post_description" style="display: none">
+        <img src="https://img2024.cnblogs.com/blog/485422/202612/485422-20261231105028154-1689977750.png" alt="Spring AI 2.1.1 一口气修了 3 个高危 CVE：我在本地把 MCP 端点打出了 OOM，升级后直接 413" class="desc_img">
+        Spring AI 2.1.1 修复 3 个高危 CVE：本地实测 17 MiB 请求从 OOM 变为 413、会话超限返回 503、空闲会话 404，附源码级拆解与容量边界。
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>当前线上使用 Spring AI 2.1.0 或 2.0.x 对外暴露 WebMVC MCP 端点的项目，正面临一个现实问题：2026-12-17 Spring 官方连续发布 CVE-2026-59490、CVE-2026-59491、CVE-2026-59493 三份 HIGH 级安全公告，2.1.1 与 2.0.4 同日给出修复。升级说明写得很短，但「到底哪条请求会把服务打挂、升级后具体变成什么响应」缺少可核对的实测记录。本文用同一份 Spring Boot 4.2.1 工程只切换 <code>spring-ai-bom</code> 版本，在本机 127.0.0.1 跑出 2.1.0 与 2.1.1 的完整对照：17 MiB 请求在旧版打出 <code>OutOfMemoryError</code>、在新版返回 413，会话超限由 200 变成 503，空闲会话由长期驻留变成 404；同时把一个容易被忽略的容量边界一并摆出来。</p>
+<p>目录</p>
+<ul>
+<li>一、总览：三个高危 CVE 与一条本地验证路径</li>
+<li>二、分类：影响范围、官方口径与版本归属</li>
+<li>三、可运行示例：同一工程切换 2.1.0 与 2.1.1</li>
+<li>四、实验一：17 MiB 请求体，从 OOM 到 413</li>
+<li>五、实验二：会话上限与空闲驱逐</li>
+<li>六、源码级拆解与自定义请求体阈值</li>
+<li>七、第三个 CVE：PDF 大纲遍历与防御替代</li>
+<li>八、关键边界：16 MiB 以内仍可能 OOM</li>
+<li>九、升级自查清单与灰度建议</li>
+<li>十、常见问题 FAQ</li>
+<li>十一、总结与下一步</li>
+</ul>
+<h2 id="一总览三个高危-cve-与一条本地验证路径">一、总览：三个高危 CVE 与一条本地验证路径</h2>
+<p>先给架构与流程全景。这次修复集中在 Spring AI MCP Server 的传输层与 RAG 文档读取器，三份公告分别对应「请求体无上限」「会话无上限与无驱逐」「PDF 大纲死循环」三类资源耗尽问题。</p>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://img2024.cnblogs.com/blog/485422/202612/485422-20261230173708873-1589171922.png" class="lazyload"></p>
+<blockquote>
+<p>图 1 总览图把三份官方公告、修复版本与本地 127.0.0.1 对照实验放在同一条链上，底部标出实测发现的关键容量边界。</p>
+</blockquote>
+<p>三个 CVE 的身份需要分清。<code>CVE-2026-59493</code>（CWE-770）来自 <code>mcp-spring-webmvc</code>，WebMVC 传输把整个请求体读进内存且没有大小上限；<code>CVE-2026-59490</code>（CWE-770）来自 MCP Server 的 Streamable HTTP Starter，缺少会话数量上限与空闲驱逐配置；<code>CVE-2026-59491</code>（CWE-835）来自 <code>ParagraphPdfDocumentReader</code>，处理不可信 PDF 时可能进入退出条件不可达的循环。</p>
+<p>Spring AI 2.1.0 是 2.1 分支的首个正式版，2.1.1 是它的维护修复版，基于 Spring Boot 4.2.1；2.0.4 对应 2.0 分支，基于 Spring Boot 4.1.4。我的验证方式是不碰业务代码，只替换 BOM 版本，用同一组本地 HTTP 请求观察状态码与服务端日志，避免把「升级说明推测」混成「实测结论」。</p>
+<h2 id="二分类影响范围官方口径与版本归属">二、分类：影响范围、官方口径与版本归属</h2>
+<p>三份公告都来自 spring.io/security，发布时间同为 2026-12-17，定级均为 HIGH，CVSS v3.1 向量均为 <code>AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H</code>。受影响区间并不完全一致，需要逐条核对，不能一句「2.0.x 到 2.1.0 都受影响」带过。</p>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://img2024.cnblogs.com/blog/485422/202612/485422-20261230173708817-528962912.png" class="lazyload"></p>
+<blockquote>
+<p>图 2 按「公告 → 受影响区间 → 修复版本」的流程拆开三个 CVE，避免把 2.0.0 的归属混进会话漏洞。</p>
+</blockquote>
+<table>
+<thead>
+<tr>
+<th>CVE</th>
+<th>漏洞位置与机理</th>
+<th>受影响 Spring AI 版本</th>
+<th>官方修复版本</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>CVE-2026-59490</td>
+<td>Streamable HTTP Starter 无会话上限与空闲驱逐</td>
+<td>2.1.0、2.0.1 ~ 2.0.3</td>
+<td>2.1.1、2.0.4</td>
+</tr>
+<tr>
+<td>CVE-2026-59491</td>
+<td><code>ParagraphPdfDocumentReader</code> 处理不可信 PDF 死循环</td>
+<td>2.1.0、2.0.1 ~ 2.0.3</td>
+<td>2.1.1、2.0.4</td>
+</tr>
+<tr>
+<td>CVE-2026-59493</td>
+<td><code>mcp-spring-webmvc</code> 无界读取请求体导致堆耗尽</td>
+<td>2.1.0、2.0.0 ~ 2.0.3</td>
+<td>2.1.1、2.0.4</td>
+</tr>
+</tbody>
+</table>
+<p>官方公告同时写了适用前提：CVE-2026-59493 只影响把 WebMVC MCP 端点暴露给不可信客户端、且前方没有网关或过滤器限制请求体的应用；CVE-2026-59491 只影响用 <code>ParagraphPdfDocumentReader</code> 处理不可信 PDF 的应用；CVE-2026-59490 针对对外提供 Streamable HTTP MCP 服务的应用，并特别强调会话限制不能替代鉴权与限流。</p>
+<p>阅读顺序按「先请求体、再会话、最后 PDF」递进：请求体上限最直接，可由外部请求立刻触发；会话泄漏需要连续初始化与空闲等待才能观测；PDF 死循环则依赖具体文档输入，只在对应解析组件被使用时生效。</p>
+<h2 id="三可运行示例同一工程切换-210-与-211">三、可运行示例：同一工程切换 2.1.0 与 2.1.1</h2>
+<p>实验工程放在 <code>output/csdn-article/article5/demo5</code>，运行环境是 JDK 21.0.11、Maven 3.9.16，启动参数统一绑定 <code>127.0.0.1:18080</code>，不涉及任何外部模型 API Key。</p>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://img2024.cnblogs.com/blog/485422/202612/485422-20261230173708769-1690945082.png" class="lazyload"></p>
+<blockquote>
+<p>图 3 Python 请求脚本与 Spring Boot 应用都跑在本机回环地址，唯一变量是 <code>spring-ai-bom</code> 的版本号与两个新增测试参数。</p>
+</blockquote>
+<p><code>pom.xml</code> 用属性控制 Spring AI 版本，两次打包的命令只差一个 <code>-Dspring-ai.version</code>：</p>
+<pre><code class="language-xml">&lt;parent&gt;
+  &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+  &lt;artifactId&gt;spring-boot-starter-parent&lt;/artifactId&gt;
+  &lt;version&gt;4.2.1&lt;/version&gt;
+&lt;/parent&gt;
+&lt;properties&gt;
+  &lt;java.version&gt;21&lt;/java.version&gt;
+  &lt;spring-ai.version&gt;2.1.1&lt;/spring-ai.version&gt;
+&lt;/properties&gt;
+&lt;dependencyManagement&gt;
+  &lt;dependencies&gt;
+    &lt;dependency&gt;
+      &lt;groupId&gt;org.springframework.ai&lt;/groupId&gt;
+      &lt;artifactId&gt;spring-ai-bom&lt;/artifactId&gt;
+      &lt;version&gt;${spring-ai.version}&lt;/version&gt;
+      &lt;type&gt;pom&lt;/type&gt;
+      &lt;scope&gt;import&lt;/scope&gt;
+    &lt;/dependency&gt;
+  &lt;/dependencies&gt;
+&lt;/dependencyManagement&gt;
+&lt;dependencies&gt;
+  &lt;dependency&gt;
+    &lt;groupId&gt;org.springframework.ai&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-ai-starter-mcp-server-webmvc&lt;/artifactId&gt;
+  &lt;/dependency&gt;
+&lt;/dependencies&gt;
+</code></pre>
+<p>应用侧注册一个无害的 <code>@McpTool</code> 方法，供基线请求验证协议连通性：</p>
+<pre><code class="language-java">@SpringBootApplication
+public class McpSecurityDemoApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(McpSecurityDemoApplication.class, args);
+    }
+
+    @Bean
+    public EchoTool echoTool() {
+        return new EchoTool();
+    }
+
+    public static class EchoTool {
+        @McpTool(name = "echo", description = "Echo the input text back to the caller")
+        public String echo(String text) {
+            return "echo:" + text;
+        }
+    }
+}
+</code></pre>
+<p><code>application.properties</code> 指定 <code>STREAMABLE</code> 协议，与 CVE-2026-59490 的受影响传输保持一致：</p>
+<pre><code class="language-text">server.port=18080
+spring.ai.mcp.server.name=mcp-security-demo
+spring.ai.mcp.server.version=1.0.0
+spring.ai.mcp.server.protocol=STREAMABLE
+</code></pre>
+<p>打包并启动两个版本。两个启动参数在 2.1.0 中不存在、会被忽略，在 2.1.1 中生效；<code>max-sessions=2</code> 与 <code>session-idle-timeout=3s</code> 是把官方默认 10000 与 30m 缩小到可在十几秒内观测的量级：</p>
+<pre><code class="language-bash">mvn -DskipTests -Dspring-ai.version=2.1.0 package
+mvn -DskipTests -Dspring-ai.version=2.1.1 package
+
+java -Xmx96m -jar target/mcp-security-demo-2.1.0.jar \
+  --spring.ai.mcp.server.streamable-http.max-sessions=2 \
+  --spring.ai.mcp.server.streamable-http.session-idle-timeout=3s
+
+java -Xmx96m -jar target/mcp-security-demo-2.1.1.jar \
+  --spring.ai.mcp.server.streamable-http.max-sessions=2 \
+  --spring.ai.mcp.server.streamable-http.session-idle-timeout=3s
+</code></pre>
+<p>基线请求先取 <code>Mcp-Session-Id</code>，再调用 <code>tools/list</code> 和 <code>tools/call</code>，两个版本均返回 200，<code>echo</code> 工具正常回显 <code>echo:AAAAA</code>。这一步排除了「端点没起来导致误判」的可能。请求头里的 <code>Accept: application/json, text/event-stream</code> 与 <code>Mcp-Session-Id</code> 均为必需项，实测省略会话头时服务端直接返回 400 <code>Session ID missing</code>。</p>
+<h2 id="四实验一17-mib-请求体从-oom-到-413">四、实验一：17 MiB 请求体，从 OOM 到 413</h2>
+<h3 id="41-请求构造与两种发送方式">4.1 请求构造与两种发送方式</h3>
+<p>请求体载荷是 17 × 1024 × 1024 字节的 <code>A</code>，外加 JSON-RPC 外壳共 17825888 字节，超过 2.1.1 默认的 16 MiB（16777216 字节）。脚本用流式方式发送，不在客户端堆里攒出整份大字符串，分别覆盖带 <code>Content-Length</code> 的定长 POST 与不带 <code>Content-Length</code> 的 <code>Transfer-Encoding: chunked</code> 分块 POST：</p>
+<pre><code class="language-python">prefix = ('{"jsonrpc":"2.0","id":10,"method":"tools/call",'
+          '"params":{"name":"echo","arguments":{"text":"').encode()
+suffix = b'"}}}'
+body = prefix + b"A" * (17 * 1024 * 1024) + suffix
+
+# chunked 分支按 64 KiB 写出，规避客户端自身内存干扰
+for i in range(0, len(body), 64 * 1024):
+    piece = body[i:i + 64 * 1024]
+    conn.send(f"{len(piece):X}\r\n".encode("ascii") + piece + b"\r\n")
+conn.send(b"0\r\n\r\n")
+</code></pre>
+<h3 id="42-双版本实测响应">4.2 双版本实测响应</h3>
+<p>2.1.0 的实测结果是定长与分块都返回 HTTP 500，服务端连续出现两次 <code>java.lang.OutOfMemoryError: Java heap space</code>：</p>
+<pre><code class="language-text">OVERSIZED_FIXED:   500  body_bytes=17825888
+OVERSIZED_CHUNKED: 500  body_bytes=17825888
+LOG: Servlet.service() for servlet [dispatcherServlet] threw exception
+LOG: java.lang.OutOfMemoryError: Java heap space
+</code></pre>
+<p>同一份请求打到 2.1.1，两种发送方式都在读取输入流之前或刚超过阈值时被拦下，返回 413 并打出明确的 WARN：</p>
+<pre><code class="language-text">OVERSIZED_FIXED:   413  body_bytes=17825888
+OVERSIZED_CHUNKED: 413  body_bytes=17825888
+WARN .WebMvcStreamableServerTransportProvider : Rejected request: body exceeds
+     the maximum allowed size of 16777216 bytes
+</code></pre>
+<p>2.1.1 的请求体双重校验流程如下，它同时堵住了定长头与分块绕过两条路径：</p>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://img2024.cnblogs.com/blog/485422/202612/485422-20261230173708769-1513403122.png" class="lazyload"></p>
+<blockquote>
+<p>图 4 流程图对应 <code>RequestBodyUtils.readBody</code>：先看 <code>Content-Length</code>，再用 <code>readNBytes(max + 1)</code> 截断读取，两条路径都汇入 <code>ContentTooLargeException</code>。</p>
+</blockquote>
+<p>把七个场景放在一起，两个版本的差异一目了然：</p>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://img2024.cnblogs.com/blog/485422/202612/485422-20261230173708810-1570831110.png" class="lazyload"></p>
+<blockquote>
+<p>图 5 所有数据来自本机 <code>-Xmx96m</code> 下的真实响应码与服务端日志，未做外推。</p>
+</blockquote>
+<h2 id="五实验二会话上限与空闲驱逐">五、实验二：会话上限与空闲驱逐</h2>
+<p>MCP Streamable HTTP 通过 <code>initialize</code> 响应头 <code>Mcp-Session-Id</code> 维持会话。2.1.0 的 <code>McpServerStreamableHttpProperties</code> 里没有会话数量与空闲超时配置，会话会一直驻留到应用重启；2.1.1 新增了 <code>max-sessions</code>（默认 10000）与 <code>session-idle-timeout</code>（默认 30m，<code>0</code> 表示关闭驱逐）。</p>
+<p>把测试参数设为 <code>max-sessions=2</code> 与 <code>session-idle-timeout=3s</code>，连发三次 <code>initialize</code>，再等待 6.2 秒复用第一个会话：</p>
+<pre><code class="language-bash">for i in 2 3 4; do
+  curl -si -X POST http://127.0.0.1:18080/mcp \
+    -H "Content-Type: application/json" \
+    -H "Accept: application/json, text/event-stream" \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":$i,\"method\":\"initialize\", \
+         \"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{}, \
+         \"clientInfo\":{\"name\":\"probe-$i\",\"version\":\"1.0.0\"}}}"
+done
+</code></pre>
+<p>实测时序与预期完全一致：</p>
+<pre><code class="language-text"># 2.1.0：三次 initialize 全部成功，空闲后旧会话仍有效
+SESSIONS(2,3,4): [200, 200, 200]
+AFTER_IDLE: 200  echo:AAAAAAAAAA
+
+# 2.1.1：第三次被拒，空闲会话被驱逐
+SESSIONS(2,3,4): [200, 503, 503]
+AFTER_IDLE: 404  {"jsonRpcError":{"code":-32603,
+                 "message":"Session not found: 41936c6a-..."}}
+</code></pre>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://img2024.cnblogs.com/blog/485422/202612/485422-20261230173708894-1563122210.png" class="lazyload"></p>
+<blockquote>
+<p>图 6 时序图把「限额触发 503」与「空闲超时触发 404」分开标注，这两种失败在排查时容易混淆。</p>
+</blockquote>
+<p>反编译 2.1.1 的 <code>McpServerStreamableHttpProperties</code> 可以核对默认值，构造函数里写入 <code>10000L</code>，静态初始化块写入 <code>Duration.ofMinutes(30)</code>。同一份字节码还包含一项启动期校验：配置 <code>keep-alive-interval</code> 时，空闲超时必须严格大于心跳间隔，否则应用拒绝启动。</p>
+<h2 id="六源码级拆解与自定义请求体阈值">六、源码级拆解与自定义请求体阈值</h2>
+<p>2.1.0 的 <code>mcp-spring-webmvc</code> 没有 <code>RequestBodyUtils</code> 这个类，<code>WebMvcStreamableServerTransportProvider</code> 与 <code>WebMvcStatelessServerTransport</code> 都直接调用 <code>ServerRequest.body(Class)</code>，输入流读多少就分配多少内存。2.1.1 新增了包级私有的 <code>RequestBodyUtils</code>，传输层改为调用 <code>RequestBodyUtils.readBody(ServerRequest, int)</code>。</p>
+<p>用 <code>javap</code> 看常量与字节码，修复逻辑能逐行对上：</p>
+<pre><code class="language-bash">javap -constants -p -cp mcp-spring-webmvc-2.1.1.jar \
+  org.springframework.ai.mcp.server.webmvc.transport.RequestBodyUtils
+</code></pre>
+<pre><code class="language-text">static final int DEFAULT_MAX_REQUEST_SIZE = 16777216;
+static java.lang.String readBody(
+    org.springframework.web.servlet.function.ServerRequest, int) throws java.io.IOException;
+</code></pre>
+<p><code>readBody</code> 的字节码分两段。第一段取 <code>headers().contentLength()</code>，只要存在且大于 <code>maxRequestSize</code>，立即 <code>new ContentTooLargeException(null)</code> 抛出，不碰输入流；第二段用 <code>Math.min((long) maxRequestSize + 1L, Integer.MAX_VALUE)</code> 算出截断长度，调用 <code>ServletInputStream.readNBytes</code>，若读到的字节数大于上限同样抛 <code>ContentTooLargeException</code>，最后按请求 <code>Content-Type</code> 字符集构造 <code>String</code>。这就是为什么伪造或省略 <code>Content-Length</code> 都绕不过去。</p>
+<h3 id="61-按业务下调上限">6.1 按业务下调上限</h3>
+<p>阈值可以按业务调整。2.1.1 的 <code>WebMvcStreamableServerTransportProvider.Builder</code> 提供 <code>maxRequestSize(int)</code>，通过 <code>McpServerCustomizer</code> 注入即可：</p>
+<pre><code class="language-java">@Bean
+@ConditionalOnProperty(name = "app.mcp.max-request-size-bytes")
+public McpServerCustomizer&lt;WebMvcStreamableServerTransportProvider.Builder&gt;
+        customRequestSizeLimit(
+        @Value("${app.mcp.max-request-size-bytes}") int maxBytes) {
+    return builder -&gt; builder.maxRequestSize(maxBytes);
+}
+</code></pre>
+<p>启动时加 <code>--app.mcp.max-request-size-bytes=65536</code> 后复测，1 KiB 请求返回 200，70 KiB chunked 请求返回 413，服务端 WARN 中的数值也同步变成 <code>65536 bytes</code>。需要留意的是，2.1.1 的 YAML 配置对 modern 协议提供 <code>spring.ai.mcp.server.modern.max-request-size</code>，而本文使用的 <code>STREAMABLE</code> 传输通过 customizer 调整更直接。</p>
+<p>示例工程为了让同一份源码在 2.1.0 与 2.1.1 下都能编译，customizer 内部用反射调用 <code>maxRequestSize(int)</code>；只在 2.1.1 上运行时，可以直接写成上面这段强类型调用。</p>
+<h2 id="七第三个-cvepdf-大纲遍历与防御替代">七、第三个 CVE：PDF 大纲遍历与防御替代</h2>
+<p><code>CVE-2026-59491</code> 落在 RAG 链路，不在 MCP 传输层。Spring 官方公告指出，<code>ParagraphPdfDocumentReader</code> 处理畸形 PDF 文档结构时缺少充分防护，攻击者构造的 PDF 能让读取器进入退出条件不可达的循环（CWE-835），最终耗尽内存。受影响范围是 2.1.0 与 2.0.1 ~ 2.0.3，修复版本同样是 2.1.1 与 2.0.4。</p>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://img2024.cnblogs.com/blog/485422/202612/485422-20261230173708752-647948080.png" class="lazyload"></p>
+<blockquote>
+<p>图 7 左侧是恶意 PDF 触发路径，右侧给出升级与组件替换两条官方缓解方式。</p>
+</blockquote>
+<p>这次没有构造恶意 PDF 去触发死循环，因此不给出 OOM 复现数据。可核对的事实是：对比 <code>spring-ai-pdf-document-reader</code> 两个版本的 jar，二进制差异集中在 <code>ParagraphManager</code> 与 <code>ParagraphManager$Paragraph</code>，其中 <code>generateParagraphs</code> 明确限制 PDF 大纲最多 64 层，并用 <code>Set&lt;COSDictionary&gt;</code> 记录已访问节点以识别循环引用；2.1.1 把异常信息拆成「嵌套超过 64 层」与「大纲存在循环引用」两类，便于定位。</p>
+<p>暂时无法升级的项目按官方建议处理：不要向 <code>ParagraphPdfDocumentReader</code> 传入不可信 PDF，改用 <code>PagePdfDocumentReader</code>，或在上传入口校验文档来源。把用户上传文件直接送进按大纲切段的解析器，本身就是不该省的输入校验环节。</p>
+<h2 id="八关键边界16-mib-以内仍可能-oom">八、关键边界：16 MiB 以内仍可能 OOM</h2>
+<p>实验里出现了一个容易被「升级到 2.1.1 就安全了」盖过去的现象。用 16 MiB 减去 4 KiB 的文本构造一个总长小于 16777216 字节的请求，2.1.1 的 <code>RequestBodyUtils</code> 校验会放行，但在 <code>-Xmx96m</code> 下服务端仍然返回 500 并打出 <code>OutOfMemoryError</code>：</p>
+<pre><code class="language-text">NEAR_16MIB (text=16773120 B):
+  2.1.0 -&gt; 500  java.lang.OutOfMemoryError: Java heap space
+  2.1.1 -&gt; 500  java.lang.OutOfMemoryError: Java heap space
+</code></pre>
+<p>原因并不复杂：<code>RequestBodyUtils</code> 先把最多 16 MiB 的字节数组读进堆，再按字符集构造成 <code>String</code>，随后 JSON 解析与回显结果还要继续占内存。16 MiB 的「请求体上限」管的是入口缓冲，不等于整条处理链的峰值内存预算。在 96 MiB 这样偏小的堆上，即使请求体刚好过闸，也可能在后续解析阶段溢出。</p>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://img2024.cnblogs.com/blog/485422/202612/485422-20261230173708787-647051299.png" class="lazyload"></p>
+<blockquote>
+<p>图 9 按阶段拆开堆占用：字节数组、UTF-8 字符数组与 JSON 解析临时对象会在同一时刻并存。</p>
+</blockquote>
+<p>这条结论改变了升级动作本身：除了把 BOM 升到 2.1.1，还要按实际堆容量下调 <code>maxRequestSize</code>，并在网关层设更小的 body 上限。官方公告也强调会话限制不能替代鉴权与限流，413 护栏同样不能替代容量规划。</p>
+<h2 id="九升级自查清单与灰度建议">九、升级自查清单与灰度建议</h2>
+<p>按下面四步核对，基本能覆盖这次三份公告涉及的全部风险面：</p>
+<p><img alt="在这里插入图片描述" loading="lazy" data-src="https://img2024.cnblogs.com/blog/485422/202612/485422-20261230173708783-684825413.png" class="lazyload"></p>
+<blockquote>
+<p>图 8 从版本、阈值、边界到回归验证，给出可直接落到发布单上的四项检查。</p>
+</blockquote>
+<ol>
+<li>核版本：<code>spring-ai-bom</code> 升到 2.1.1（Boot 4.2.1）或 2.0.4（Boot 4.1.4），确认依赖树里 <code>mcp-spring-webmvc</code> 与 <code>mcp-core</code> 同步更新。</li>
+<li>设上限：<code>max-sessions</code>、<code>session-idle-timeout</code> 与 <code>maxRequestSize</code> 按单机内存与客户端长连接周期设定，超时值必须大于 <code>keep-alive-interval</code>。</li>
+<li>加边界：MCP 端点加鉴权，网关或 Nginx 限制请求体大小，PDF 上传入口校验来源或改用 <code>PagePdfDocumentReader</code>。</li>
+<li>做回归：把 17 MiB 定长、chunked 分块、并发会话超限、空闲驱逐、边界大小请求纳入本地回归用例。</li>
+</ol>
+<p>灰度阶段建议盯三项指标：413 计数、503 计数、以及 <code>Session not found</code> 的 404 计数。413 与 503 上升通常意味着上游客户端行为触发了新护栏；404 增多可能是心跳与空闲超时配置不匹配，需要回查 <code>keep-alive-interval</code> 与 <code>session-idle-timeout</code> 的比值。</p>
+<h2 id="十常见问题-faq">十、常见问题 FAQ</h2>
+<p><strong>Q1：项目用的是 WebFlux MCP Server，升到 2.1.1 还需要做这些检查吗？</strong> CVE-2026-59490 的 Streamable HTTP Starter 配置与 WebMVC 的 <code>RequestBodyUtils</code> 针对具体传输实现。WebFlux 不在 <code>mcp-spring-webmvc</code> 的包范围内，但同属 Spring AI 2.1.0 与 2.0.1 ~ 2.0.3 的修复版本区间，仍建议升级到 2.1.1 或 2.0.4，并按官方文档核对该传输的请求体与会话配置。</p>
+<p><strong>Q2：把 <code>session-idle-timeout=0</code> 设成永不驱逐，能规避 404 吗？</strong> 可以关闭驱逐，但等于放弃 CVE-2026-59490 的核心修复，会话会重新累积到应用重启。更稳妥的做法是让客户端按心跳间隔保活，同时保留空闲超时与 <code>max-sessions</code> 双上限。</p>
+<p><strong>Q3：网关已经限制了 10 MiB，还需要升级吗？</strong> 网关限制能覆盖 CVE-2026-59493 的主要触发面，但覆盖不了会话泄漏（CVE-2026-59490）和 PDF 解析死循环（CVE-2026-59491）。三份公告对应三条独立路径，逐项核对后再判断是否暂缓升级。</p>
+<h2 id="十一总结与下一步">十一、总结与下一步</h2>
+<ol>
+<li>三份公告都属 HIGH 级资源耗尽，影响区间存在差别：CVE-2026-59493 覆盖 2.0.0 ~ 2.0.3 与 2.1.0，另两个覆盖 2.0.1 ~ 2.0.3 与 2.1.0，统一修复版本是 2.0.4 与 2.1.1。</li>
+<li>本地双版本对照证实：17 MiB 请求在 2.1.0 打出 <code>OutOfMemoryError</code>，在 2.1.1 变成 413；会话超限由 200 变成 503，空闲超时由长期驻留变成 404；自定义阈值通过 <code>McpServerCustomizer</code> 生效。</li>
+<li>16 MiB 默认上限不是内存保险箱。在 <code>-Xmx96m</code> 下，小于 16 MiB 的请求仍可能让 2.1.1 触发 OOM，阈值必须和堆容量一起规划。</li>
+</ol>
+<p>下一步打算把这份实验工程补进 <code>zq2599/blog_demos</code>，加上 SSE 与 STATELESS 传输的同类对照，再检验 Spring AI 2.1.1 默认 OpenAI 模型名变更对既有配置的影响。</p>
+<p>相关旧文：《JDK 28 结构化并发转正：我把 3 个串行接口改成 StructuredTaskScope，耗时从 905ms 降到 300ms》(<a href="https://blog.csdn.net/boling_cavalry/article/details/173193450" target="_blank" rel="noopener nofollow">https://blog.csdn.net/boling_cavalry/article/details/173193450</a>)、《Redis 8.8 一条 INCREX 替掉我的限流 Lua：删了 40 行代码，漏了 ENX 差点把窗口续成永久》(<a href="https://blog.csdn.net/boling_cavalry/article/details/173228762" target="_blank" rel="noopener nofollow">https://blog.csdn.net/boling_cavalry/article/details/173228762</a>)、《LangChain4j 1.25.1 升级后 MCP 工具列表报错：7 项 Breaking Change，我用 12 个场景本地复现》(<a href="https://blog.csdn.net/boling_cavalry/article/details/173252295" target="_blank" rel="noopener nofollow">https://blog.csdn.net/boling_cavalry/article/details/173252295</a>)。</p>
+<blockquote>
+<p>本文为博主原创文章，遵循 CC 4.0 BY-SA 版权协议，转载请附上原文出处链接和本声明。示例工程与实测输出保存在 <code>output/csdn-article/article5</code>，实测环境为 JDK 21.0.11、Maven 3.9.16、Spring Boot 4.2.1、Spring AI 2.1.0 / 2.1.1，进程堆上限 <code>-Xmx96m</code>。</p>
+</blockquote>
+<hr>
+<p>参考资料</p>
+<ul>
+<li>Spring 官方安全公告 CVE-2026-59490：<a href="https://spring.io/security/cve-2026-59490" target="_blank" rel="noopener nofollow">https://spring.io/security/cve-2026-59490</a></li>
+<li>Spring 官方安全公告 CVE-2026-59491：<a href="https://spring.io/security/cve-2026-59491" target="_blank" rel="noopener nofollow">https://spring.io/security/cve-2026-59491</a></li>
+<li>Spring 官方安全公告 CVE-2026-59493：<a href="https://spring.io/security/cve-2026-59493" target="_blank" rel="noopener nofollow">https://spring.io/security/cve-2026-59493</a></li>
+<li>Spring AI v2.1.1 Release Notes：<a href="https://github.com/spring-projects/spring-ai/releases/tag/v2.1.1" target="_blank" rel="noopener nofollow">https://github.com/spring-projects/spring-ai/releases/tag/v2.1.1</a></li>
+<li>Spring AI MCP 官方文档：<a href="https://docs.spring.io/spring-ai/reference/api/mcp/mcp-overview.html" target="_blank" rel="noopener nofollow">https://docs.spring.io/spring-ai/reference/api/mcp/mcp-overview.html</a></li>
+</ul>
+<hr>
+<p>全部原创的分类导航与配套源码：<a href="https://github.com/zq2599/blog_demos" target="_blank" rel="noopener nofollow">github.com/zq2599/blog_demos</a></p>
+
+
+</div>
+<div class="clear"></div>
+
+		</div>
+		<div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2026-12-31 10:51">2026-12-31 10:50</span>&nbsp;
+<a href="https://www.cnblogs.com/bolingcavalry">程序员欣宸</a>&nbsp;
+Views(<span id="post_view_count">68</span>)&nbsp;
+Comments(<span id="post_comment_count">1</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24123237);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fbolingcavalry%2Fp%2F24123237&amp;targetId=24123237&amp;targetType=0" target="_blank">举报</a>
+</div>
+	
