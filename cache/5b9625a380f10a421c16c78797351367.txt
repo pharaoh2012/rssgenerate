@@ -1,0 +1,325 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/netcasewqs/p/24138672" title="发布于 2027-01-01 14:59">
+    
+
+    <span role="heading" aria-level="2">教程 03：开源 .NET RPC 框架 Vane.Rpc 的参数怎么传——被「请求正文为空」骗走的两小时</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                    <div id="cnblogs_post_description" style="display: none">
+        
+        联调时那句『参数 ids 为 [FromBody]，但请求正文为空』把我骗了两个小时：正文明明有值。这篇把 19 次调用摊在桌上，一次只改一处形状，看它分别坏成什么样：按名取值、必填门禁、集合吃整段正文、DTO 缺字段落默认值、枚举在签名上宽松在 DTO 里只认数字。全部是 Vane.Rpc 1.1.0 的本机真实输出。
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<h1 id="教程-03开源-net-rpc-框架-vanerpc-的参数怎么传被请求正文为空骗走的两小时">教程 03：开源 .NET RPC 框架 Vane.Rpc 的参数怎么传——被「请求正文为空」骗走的两小时</h1>
+<p>新版本联调，前端说"批量删除点不动了"。服务端日志里只有一行：</p>
+<pre><code class="language-text">400 参数绑定失败：ApiController 模式：参数 'ids' 为 [FromBody]，但请求正文为空。
+</code></pre>
+<p>前端当场截图给我看：请求体里明明有值。</p>
+<pre><code class="language-json">{ "ids": 3 }
+</code></pre>
+<p><code>Content-Length</code> 不为 0，<code>Content-Type</code> 是 <code>application/json</code>，没有压缩、没有网关改写。于是顺着这句文案查了两个小时：网关有没有吞 body、客户端是不是只发了 header、是不是 gzip 解压失败。</p>
+<p>真相在最后才浮出来：<strong>这句报错里的"正文为空"和 <code>Content-Length</code> 一点关系都没有。</strong></p>
+<p>Vane.Rpc 的参数分三套规则，而这三套规则对"正文"的理解完全不同：</p>
+<ul>
+<li>顶层简单参数（<code>string</code>、<code>long</code>）是<strong>按名字取值</strong>，整段正文是它们共享的取值表；</li>
+<li>集合参数（<code>long[]</code>）和 DTO 参数是<strong>整段正文</strong>，整段正文就是它自己；</li>
+<li>你把 <code>ids</code> 传成了单值 <code>3</code>，整段正文就是 <code>3</code>，它要把它读成 <code>long[]</code>，读不动，最后报出来的却是"正文为空"。</li>
+</ul>
+<p>这篇不讲协议、不讲内部结构，只把 19 次调用摊在桌上：每改一处形状，看它坏成什么样。所有输出都是 <code>Vane.Rpc 1.1.0</code> + <code>net11.0</code> 上跑出来的原文，包括那 6 次失败。</p>
+<h2 id="第一步先把最小例子跑起来">第一步：先把最小例子跑起来</h2>
+<pre><code class="language-powershell">dotnet new console -n Step1
+cd Step1
+dotnet add package Vane.Rpc --version 1.1.0
+</code></pre>
+<p><code>Program.cs</code> 换成这一份（服务端和客户端同进程，只为看得清）。先写控制器，一个方法一个形状，<strong>每个方法都是本文的一个实验</strong>：</p>
+<pre><code class="language-csharp">public enum Priority { Low, Normal, High }
+
+public sealed record TodoQuery(string? Keyword, long[]? Ids, Priority Priority);
+
+[Route("bind")]
+public sealed class BindController
+{
+    public string Echo(string title) =&gt; $"[{title}]";              // 按名取值
+    public string Maybe(string? keyword) =&gt; keyword ?? "&lt;null&gt;";    // 可空 = 门禁关掉
+    public long Number(long id) =&gt; id;                              // 值类型缺参
+    public string Ids(long[] ids) =&gt; string.Join(",", ids);         // 集合 = 整段正文
+    public Priority Next(Priority p) =&gt; (Priority)(((int)p + 1) % 3);
+    public string Query(TodoQuery q) =&gt;                             // DTO = 整段正文
+        $"keyword={q.Keyword ?? "&lt;null&gt;"} ids=[{string.Join(",", q.Ids ?? [])}] p={q.Priority}";
+    public string WithToken(string title, CancellationToken token) =&gt; $"{title}/{token.CanBeCanceled}";
+    public string OnlyOne(string a) =&gt; a;
+    public string Two(long[] ids, TodoQuery q) =&gt;                   // 两个都吃正文
+        $"ids=[{string.Join(",", ids ?? [])}] keyword={q.Keyword ?? "&lt;null&gt;"}";
+}
+</code></pre>
+<p>再起宿主、连自己、把 19 次调用挨个打一遍：</p>
+<pre><code class="language-csharp">internal static class Program
+{
+    private static async Task Main()
+    {
+        HostBuilder builder = HostBuilder.CreateDefault();
+        builder.UseRpc(services =&gt; services.Register&lt;BindController&gt;());
+        builder.MapRpc(new IPEndPoint(IPAddress.Loopback, 0));   // 0 = 系统分配端口
+        await using Host host = builder.Build();
+        await host.StartAsync();
+
+        var bound = (IPEndPoint)host.Rpc().EndPoints[0];
+        Console.WriteLine($"[server] listening {bound}");
+
+        await using RpcClient client = await Rpc.Setup().Endpoint("main", bound).OpenAsync();
+
+        await Try(client, "echo/按名",   "bind/Echo", new { title = "abc" }, "string");
+        await Try(client, "echo/多给一个", "bind/Echo", new { title = "abc", extra = 1 }, "string");
+        await Try(client, "echo/漏参数",  "bind/Echo", new { name = "abc" }, "string");
+        // …其余 15 次见下文的每一节，都是同一份程序
+    }
+
+    private static async Task Try(RpcClient client, string label, string route, object args, string type)
+    {
+        try
+        {
+            object? value = type switch
+            {
+                "string" =&gt; await client.Calls.CallAsync&lt;string&gt;(route, args),
+                "long"   =&gt; await client.Calls.CallAsync&lt;long&gt;(route, args),
+                "Priority" =&gt; await client.Calls.CallAsync&lt;Priority&gt;(route, args),
+                _ =&gt; null,
+            };
+            Console.WriteLine($"[ok]   {label,-16} -&gt; {value}");
+        }
+        catch (RpcException ex)
+        {
+            Console.WriteLine($"[fail] {label,-16} -&gt; {ex.Status.Code} {ex.Status.Reason} fc={ex.FailureCode} {ex.FailureName}");
+        }
+    }
+}
+</code></pre>
+<p><code>dotnet run</code>（本机真实输出，端口每次不同）：</p>
+<pre><code class="language-text">[server] listening 127.0.0.1:61108
+[ok]   echo/按名          -&gt; [abc]
+[ok]   echo/多给一个        -&gt; [abc]
+</code></pre>
+<p>跑通了，下面每节只改一处，看它怎么坏。</p>
+<h2 id="第二步一次只改一处">第二步：一次只改一处</h2>
+<h3 id="21-名字形参名就是键名">2.1 名字：形参名就是键名</h3>
+<pre><code class="language-csharp">new { title = "abc" }                  // -&gt; [abc]
+new { title = "abc", extra = 1 }       // -&gt; [abc]
+new { name  = "abc" }                  // -&gt; 400 参数绑定失败：必填参数缺失：title。
+new { Title = "abc" }                  // -&gt; [abc]（大小写不敏感）
+</code></pre>
+<p>四条，三种命：</p>
+<ul>
+<li><strong>多给一个键不报错</strong>：服务端只取自己声明过的名字，多余的键安静忽略。这条是契约演进的地基——客户端先上新字段、服务端还没升级，调用不会因此挂掉。</li>
+<li><strong>漏一个键就是 400</strong>，而且方法体根本没进去。门禁只看你的签名写没写 <code>?</code>。</li>
+<li>大小写不敏感，所以 <code>Title</code> 也能绑上；但<strong>别指望它替你纠错</strong>，见 2.2。</li>
+</ul>
+<h3 id="22-类型能转的会转不报错">2.2 类型：能转的会转，不报错</h3>
+<pre><code class="language-csharp">public string Echo(string title) =&gt; $"[{title}]";
+new { title = 123 }                    // -&gt; [123]
+</code></pre>
+<p>给 <code>string</code> 传了个 JSON 数字，绑定时做了 <code>ToString</code>，<code>title</code> 变成 <code>"123"</code>，<strong>调用成功</strong>。</p>
+<p>这就是最容易被误判"绑定层会校验"的地方：它只保证"形状能对上"，不保证"业务上说得通"。所以入参校验该写还要写，别把 <code>string</code> 签名的宽松当安全网。</p>
+<h3 id="23-可空性就是门禁开关值类型也不会偷偷给-0">2.3 可空性就是门禁开关：值类型也不会偷偷给 0</h3>
+<pre><code class="language-text">[ok]   maybe/不传         -&gt; &lt;null&gt;
+[ok]   maybe/显式 null    -&gt; &lt;null&gt;
+[fail] number/不传        -&gt; 400 参数绑定失败：必填参数缺失：id。
+</code></pre>
+<p><code>string? keyword</code> 缺了就是 <code>null</code>；<code>long id</code> 缺了直接 400，<strong>不会</strong>塞一个 <code>0</code> 进来。</p>
+<p>这条和很多手写 RPC 的默认行为相反，但它救的是排查时间：如果 <code>id</code> 缺参悄悄变成 <code>0</code>，你在业务里查不到数据、又不报错，最后会去怀疑存储。</p>
+<p>所以我给一条经验：<strong>写签名时先问一句"这个参数缺了要不要报错"</strong>。要报错，就别写 <code>?</code>。</p>
+<h3 id="24-集合它是整段正文不是按名取值">2.4 集合：它是整段正文，不是按名取值</h3>
+<p>正例先摆上：</p>
+<pre><code class="language-text">[ok]   ids/数组           -&gt; 3,5,8        // new { ids = new long[] { 3, 5, 8 } }
+</code></pre>
+<p>看着像按名绑定，其实是集合参数把<strong>整段正文</strong>整个读进去了。证据就是开头那条：</p>
+<pre><code class="language-text">[fail] ids/单值           -&gt; 400 参数绑定失败：ApiController 模式：参数 'ids' 为 [FromBody]，但请求正文为空。
+</code></pre>
+<p>我传的是 <code>{ "ids": 3 }</code>。正文非空，但整段正文反序列化成 <code>long[]</code> 失败，框架报的是"正文为空"。</p>
+<p><strong>这句话会把人引向错误的方向：别去查 <code>Content-Length</code>，去看你传的形状是不是数组。</strong> 我这两个小时就是花在这里的。</p>
+<p>给它写进一句话备忘：<strong>看到 <code>[FromBody] 但请求正文为空</code>，先怀疑形状，不怀疑传输。</strong></p>
+<h3 id="25-两个吃正文的参数好不容易有人替你说清楚了">2.5 两个"吃正文"的参数：好不容易有人替你说清楚了</h3>
+<p>顺手的推论是"一个方法里别放两个吃正文的参数"。这条不用猜，实测：</p>
+<pre><code class="language-csharp">public string Two(long[] ids, TodoQuery q) =&gt; ...;
+
+new { ids = new long[] { 9 }, q = new { keyword = "k" } }
+</code></pre>
+<pre><code class="language-text">[fail] 两个吃正文          -&gt; 500 请求编码失败：RPC 请求 'bind/Two' 含多个复杂参数或同时指定了 Body：请合并为单个 DTO。
+                               fc=54525956 rpc.formatter-failed
+</code></pre>
+<p>好消息：<strong>客户端在发请求之前就拦住了</strong>，不用等服务端 400。报错里还直接给了答案——合并成一个 DTO：</p>
+<pre><code class="language-csharp">public sealed record TwoArgs(long[] Ids, TodoQuery Q);
+public string Two(TwoArgs args) =&gt; ...;
+</code></pre>
+<h3 id="26-枚举方法签名上宽松dto-里严格">2.6 枚举：方法签名上宽松，DTO 里严格</h3>
+<pre><code class="language-text">[ok]   next/枚举按名        -&gt; Low        // new { p = "High" }
+[ok]   next/枚举按数        -&gt; Normal     // new { p = 0 }
+</code></pre>
+<p>顶层枚举参数，字符串名和数字都收。但<strong>同一个枚举塞进 DTO 就换规则</strong>：</p>
+<pre><code class="language-text">[fail] query/DTO 枚举名    -&gt; 400 参数绑定失败：参数 'q' 绑定失败：
+                              The JSON value could not be converted to Tutorial03.Priority. Path: $.priority
+[ok]   query/枚举数字       -&gt; keyword=&lt;null&gt; ids=[7] p=High
+</code></pre>
+<p>因为 DTO 走的是标准 JSON 反序列化，枚举默认只认数字，不认名字。要传 <code>"High"</code> 就得给序列化器装 <code>JsonStringEnumConverter</code>；不装，就<strong>老老实实传数字</strong>。</p>
+<p>这是本篇最值得记住的一处不一致：<strong>同一个枚举，写在签名上能传 <code>"High"</code>，写进 record 里只能传 <code>2</code>。</strong></p>
+<h3 id="27-dto整段正文--缺省填充这就是空标题的老家">2.7 DTO：整段正文 + 缺省填充，这就是"空标题"的老家</h3>
+<pre><code class="language-text">[ok]   query/少字段        -&gt; keyword=k ids=[] p=Low     // 只给了 keyword
+</code></pre>
+<p>只给了一个字段，另外两个没给——<strong>不报错</strong>，缺的字段按默认值填：<code>Ids</code> 是 <code>null</code>，<code>Priority</code> 落到 <code>0</code> 即 <code>Low</code>。</p>
+<p>记住这句话，它能解释你线上 80% 的"字段莫名是空/0"：<strong>DTO 没有必填门禁，缺字段一律落默认值。</strong></p>
+<p>这也和上一篇（契约那篇）接上了：字段改名之所以能从 200 里悄悄丢数据，靠的就是这条"缺字段落默认值"。</p>
+<h3 id="28-cancellationtoken不用传框架注入">2.8 CancellationToken：不用传，框架注入</h3>
+<pre><code class="language-text">[ok]   token/注入         -&gt; t/True
+</code></pre>
+<p><code>CancellationToken</code> 不是业务参数，别往 <code>args</code> 里塞。<code>CanBeCanceled=True</code> 说明它是活的、能被打断，不是 <code>default</code>。</p>
+<h2 id="第三步三条规则一句话一条">第三步：三条规则，一句话一条</h2>
+<table>
+<thead>
+<tr>
+<th>规则</th>
+<th>一句话</th>
+<th>记不住的后果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>顶层参数</td>
+<td>按名取值 + 必填门禁（看 <code>?</code>）</td>
+<td>改形参名 → 400；该报错的地方写 <code>?</code> → 静默 null</td>
+</tr>
+<tr>
+<td>集合 / DTO</td>
+<td>整段正文，缺字段落默认值</td>
+<td>传单值 → "正文为空"；少字段 → 空字符串/0</td>
+</tr>
+<tr>
+<td>枚举</td>
+<td>签名上宽松，DTO 里只认数字</td>
+<td>DTO 里传 <code>"High"</code> → 400</td>
+</tr>
+</tbody>
+</table>
+<p>再加一句最重要的：<strong>报错文案不一定指向真因。</strong>"正文为空"那一次，真因是形状；同理，400 里点名的参数名往往是对的（<code>必填参数缺失：title</code>），而 <code>[FromBody] … 正文为空</code> 这条是绑定的失败兜底文案。</p>
+<h2 id="第四步写完一个方法先过这三行">第四步：写完一个方法，先过这三行</h2>
+<ol>
+<li><strong>每个业务参数问一句"缺了要不要报错"</strong>：要报错就别写 <code>?</code>、别给默认值，让它变 400；允许缺就写 <code>?</code>，让 <code>null</code> 显式出现，别让业务里出现"看着有值其实是默认值"的分支。</li>
+<li><strong>一个方法最多一个"吃正文"的参数</strong>：集合和 DTO 都算，两个一起吃，客户端会先给你 <code>500 formatter-failed</code>（还算幸运）；更糟的是老版本随便挑一个绑，另一个永远空。</li>
+<li><strong>DTO 里的枚举写数字</strong>，除非你确实配了 <code>JsonStringEnumConverter</code>；配了也要记得两边一起改，不然老客户端还是传数字、新客户端传名字，又是一次安静的失败。</li>
+</ol>
+<h2 id="第五步贴墙上的表">第五步：贴墙上的表</h2>
+<table>
+<thead>
+<tr>
+<th>客户端传了什么</th>
+<th>服务端怎么接</th>
+<th>结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>new { title = "abc" }</code></td>
+<td><code>Echo(string title)</code></td>
+<td>✅ <code>[abc]</code></td>
+</tr>
+<tr>
+<td><code>new { title = "abc", extra = 1 }</code></td>
+<td>同上</td>
+<td>✅ 多余键忽略</td>
+</tr>
+<tr>
+<td><code>new { name = "abc" }</code></td>
+<td>同上</td>
+<td>❌ 400 必填参数缺失：title</td>
+</tr>
+<tr>
+<td><code>new { title = 123 }</code></td>
+<td>同上</td>
+<td>✅ <code>[123]</code>（转字符串，不校验）</td>
+</tr>
+<tr>
+<td><code>new { }</code></td>
+<td><code>Maybe(string? keyword)</code></td>
+<td>✅ <code>null</code></td>
+</tr>
+<tr>
+<td><code>new { }</code></td>
+<td><code>Number(long id)</code></td>
+<td>❌ 400 必填参数缺失：id</td>
+</tr>
+<tr>
+<td><code>new { ids = new long[]{3,5,8} }</code></td>
+<td><code>Ids(long[] ids)</code></td>
+<td>✅ <code>3,5,8</code></td>
+</tr>
+<tr>
+<td><code>new { ids = 3 }</code></td>
+<td>同上</td>
+<td>❌ 400 "正文为空"（文案误导）</td>
+</tr>
+<tr>
+<td><code>new { p = "High" }</code> / <code>new { p = 0 }</code></td>
+<td><code>Next(Priority p)</code></td>
+<td>✅ 两种都收</td>
+</tr>
+<tr>
+<td><code>new { q = new { priority = "High" } }</code></td>
+<td><code>Query(TodoQuery q)</code></td>
+<td>❌ 400 JSON 无法转换</td>
+</tr>
+<tr>
+<td><code>new { q = new { priority = 2 } }</code></td>
+<td>同上</td>
+<td>✅</td>
+</tr>
+<tr>
+<td><code>new { q = new { keyword = "k" } }</code></td>
+<td>同上</td>
+<td>✅ 缺字段落默认值</td>
+</tr>
+<tr>
+<td><code>new { ids = ..., q = ... }</code></td>
+<td><code>Two(long[], TodoQuery)</code></td>
+<td>❌ 500 formatter-failed（客户端先拦）</td>
+</tr>
+<tr>
+<td>不传</td>
+<td><code>CancellationToken</code></td>
+<td>✅ 框架注入，<code>CanBeCanceled=True</code></td>
+</tr>
+</tbody>
+</table>
+<p>一次没跑坏的账也要记：<code>total=19 failed=6 pending=0</code>——失败被计入失败、连接没留悬空调用（这和下一篇要讲的超时/取消是同一本账）。</p>
+<h2 id="写在最后">写在最后</h2>
+<p>这篇想说的不是"Vane 的参数怎么传"，而是一个更通用的习惯：</p>
+<p><strong>把"能编译过"和"能对上"分开看。</strong> 参数名、集合形状、枚举写法，这三样编译器一个都不管，只有运行时才发现。所以别靠记忆，靠一张表 + 三个自查；线上再看到含糊的报错，先怀疑形状，不要先怀疑网络。</p>
+<h2 id="下一篇">下一篇</h2>
+<p><strong>教程 04：超时、取消与重试——三把尺子别拿反。</strong></p>
+<p>会接着这篇的 <code>total=19 failed=6 pending=0</code> 往下说：一次超时到底算超时还是算失败、客户端取消时连接会不会被占着、重试为什么能把小故障放大成雪崩。全部用可复现的输出说话。</p>
+<h2 id="参考资料">参考资料</h2>
+<ul>
+<li>教程 01：<a href="https://www.cnblogs.com/netcasewqs/p/24130385" target="_blank">从 <code>dotnet new</code> 到第一次调用</a></li>
+<li>教程 02：<a href="https://www.cnblogs.com/netcasewqs/p/24135009" target="_blank">契约放哪儿——改个名字就坏了，怎么改才不炸</a></li>
+<li>系列旧文：<a href="https://www.cnblogs.com/netcasewqs/p/24129485" target="_blank">装上就能用：Vane.Rpc 从 NuGet 到第一次远程调用</a></li>
+<li>运行环境：Windows / .NET SDK 11.0.101 / <code>Vane.Rpc</code> 1.1.0（依赖 <code>Vane.NET</code> 1.1.0、<code>Vane.Dispatch</code> 1.4.0）</li>
+</ul>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2027-01-01 15:00">2027-01-01 14:59</span>&nbsp;
+<a href="https://www.cnblogs.com/netcasewqs">风云</a>&nbsp;
+阅读(<span id="post_view_count">44</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24138672);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fnetcasewqs%2Fp%2F24138672&amp;targetId=24138672&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
