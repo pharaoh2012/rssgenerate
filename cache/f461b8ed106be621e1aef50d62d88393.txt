@@ -1,0 +1,827 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/netcasewqs/p/24142749" title="发布于 2027-01-02 21:57">
+    
+
+    <span role="heading" aria-level="2">教程 05：开源 .NET RPC 框架 Vane.Rpc 的连接断了以后——在途的那次调用，对面到底做没做</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                <div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<h1 id="教程-05开源-net-rpc-框架-vanerpc-的连接断了以后在途的那次调用对面到底做没做">教程 05：开源 .NET RPC 框架 Vane.Rpc 的连接断了以后——在途的那次调用，对面到底做没做</h1>
+<p>先说一场夜里的重启。</p>
+<p>运维在凌晨重启服务，客户端的日志里冒出这样一行：<code>500 Transport rpc.connection-closed | 连接已关闭，RPC 调用失败</code>。值班的同学按"失败"处理：订单标成未支付，让用户重试。第二天对账，那笔订单在服务端<strong>已经写完了</strong>——三张表、两次扣减，一样没少。用户重试，于是又写了一遍。</p>
+<p>这不是日志写错了，是<strong>我们对"连接断了"这四个字的理解错了</strong>：</p>
+<blockquote>
+<p>断线能确定的是<strong>"没有答复"</strong>，不能确定的是<strong>"没有执行"</strong>。</p>
+</blockquote>
+<p>这篇把这件事的每一段都摊开：在途的调用被杀掉时客户端拿到什么、断线之后客户端还能不能自己恢复、哪几个读数能看、哪几个读数会让你误判。主体全部是 <code>Vane.Rpc 1.1.0</code> 本机实跑，输出原样贴出；3.1 节单独讲 1.2.0 起的内建重连，用的是仓库头的 1.2.0 预览包实跑，届时同样原样贴出。</p>
+<h2 id="一例子服务端必须放进子进程才断得真">一、例子：服务端必须放进子进程，才断得"真"</h2>
+<p>前面几篇都在同一个进程里跑客户端和服务端，这次不行。要复现"断了"，就得让服务端<strong>死得干脆</strong>，而不是优雅退出。</p>
+<p>优雅关站是排空的：<code>await host.StopAsync()</code> 会把在途请求做完再走。我先按那个思路写过一版，结果是这样——</p>
+<pre><code class="language-text">[server#1] 关站（此刻在途 1 次）
+① 在途时服务端关站        0ms  ok -&gt; slept 300ms
+</code></pre>
+<p><code>StopAsync</code> 期间那个 300ms 的调用照样跑完、照样返回成功。这不是 bug，是它该有的行为（<code>DrainTimeout</code> 默认 2 秒就是干这个的）。但它证明了一件事：<strong>要测断线，不能用关站。</strong></p>
+<p>所以例子拆成两个模式，同一个可执行文件：</p>
+<pre><code class="language-bash">dotnet new console -n T05 -f net11.0
+cd T05
+dotnet add package Vane.Rpc --version 1.1.0
+</code></pre>
+<ul>
+<li><code>dotnet T05.dll server</code>：起服务端，监听固定端口 5611，然后一直等着；</li>
+<li>不带参数：客户端模式，用 <code>Process.Start</code> 把服务端拉起来，需要"断线"的时候直接 <code>Kill(entireProcessTree: true)</code>。</li>
+</ul>
+<p>服务端只有一个方法值得看，就是它<strong>自己记账</strong>：每次进入方法往文件里写一行 <code>start</code>，正常结束时写一行 <code>done</code>。客户端说什么都不算，文件里留下的才算事实。</p>
+<pre><code class="language-csharp">[Route("svc")]
+public sealed class SvcController
+{
+    private static int _started, _done;
+    private static readonly string Marker = Path.Combine(AppContext.BaseDirectory, "marker.txt");
+
+    public async Task&lt;string&gt; Slow(int ms, CancellationToken token)
+    {
+        Interlocked.Increment(ref _started);
+        File.AppendAllText(Marker, $"start {ms}ms @{DateTime.Now:HH:mm:ss.fff}\n");
+        try
+        {
+            await Task.Delay(ms, token);
+            return $"slept {ms}ms";
+        }
+        catch (OperationCanceledException)
+        {
+            return "aborted";
+        }
+        finally
+        {
+            Interlocked.Increment(ref _done);
+            File.AppendAllText(Marker, $"done  {ms}ms @{DateTime.Now:HH:mm:ss.fff}\n");
+        }
+    }
+
+    public string Who() =&gt; $"pid={Environment.ProcessId} started={_started} done={_done}";
+}
+</code></pre>
+<p>客户端侧的关键就是四步：拨号、发一个 1000ms 的请求、200ms 后杀进程、看这次调用变成什么。</p>
+<pre><code class="language-csharp">await using RpcClient c = await Rpc.Setup().Endpoint("main", Ep)
+    .Configure(o =&gt; o.CallTimeout = TimeSpan.FromSeconds(5))
+    .OpenAsync();
+
+Task&lt;string&gt; inflight = c.Calls.CallAsync&lt;string&gt;("svc/Slow", new { ms = 1000 }).AsTask();
+await Task.Delay(200);
+Console.WriteLine($"[client] 在途 1 次，此刻 pending={c.PendingCount}，杀掉服务端进程");
+Kill(server);
+</code></pre>
+<blockquote>
+<p>注意 <code>CallAsync&lt;string&gt;</code> 返回的是 <code>ValueTask&lt;string&gt;</code>，要拿它做 <code>Task</code>（比如和别的任务一起 await）得先 <code>.AsTask()</code>。这是 1.1.0 的签名，写惯了 <code>Task</code> 的人第一次会编译不过。</p>
+</blockquote>
+<h2 id="二在途被杀2ms-就回来了可对面已经开工">二、在途被杀：2ms 就回来了，可对面已经开工</h2>
+<pre><code class="language-text">[server] 子进程 pid=54716 已就绪 127.0.0.1:5611
+热身：调一次 Who                   106ms  ok -&gt; pid=54716 started=0 done=0
+                                  connected=1 pending=0
+[client] 在途 1 次，此刻 pending=1，杀掉服务端进程
+① 在途时服务端进程被杀                   2ms  RpcException 500 Transport fc=52428805 rpc.connection-closed | RPC 传输失败：连接已关闭，RPC 调用失败。
+                                  connected=1 pending=0
+</code></pre>
+<p>三行读三件事：</p>
+<ol>
+<li><strong><code>pending=1</code></strong>：发出去的时候，客户端确实把它算作一条在途调用。</li>
+<li><strong><code>2ms</code> 就抛了</strong>：进程被杀时 TCP 会回 RST，接收循环立刻结束，这个调用被就地判死。它不是等超时等到死的（那要 5 秒）。</li>
+<li><strong>异常是 <code>500 / Transport / fc=52428805 / rpc.connection-closed</code></strong>。注意这个 <code>500</code> <strong>不是服务端返回 500</strong>，它是客户端把"传输失败"映射成的状态码。<code>Category</code> 是 <code>Transport</code>——这才是该看的字段。</li>
+</ol>
+<p>然后看服务端留下的文件（<code>marker.txt</code> 在输出目录里，两行，没有第三行）：</p>
+<pre><code class="language-text">start 1000ms @10:12:01.957
+start 1000ms @10:12:04.822
+</code></pre>
+<p><strong>只有 start，没有 done。</strong> 这意味着：</p>
+<ul>
+<li>请求<strong>确实到了对端</strong>，业务方法<strong>确实开始执行了</strong>；</li>
+<li>它没跑完（进程被杀了，<code>Task.Delay</code> 后面的代码永远不会执行）；</li>
+<li>而客户端手里只有一句"连接已关闭"，<strong>没有任何信息能区分"对面开工了"和"对面压根没收到"</strong>。</li>
+</ul>
+<p>把那句"没跑完"换成更狠一点的场景你就明白这事有多要命：如果这个方法是<strong>先写库、再算账</strong>，而它死在"写库之后、返回之前"，客户端拿到的是同一句"连接已关闭"，业务标成失败，用户重试，账就写了两遍。</p>
+<h2 id="三断线之后同一个客户端再也用不了而且它还以为自己连着">三、断线之后：同一个客户端再也用不了，而且它还以为自己连着</h2>
+<p>问题来了：连接断了，客户端能不能自己恢复？我把能想到的"等一等"都试了一遍。</p>
+<pre><code class="language-text">② 连接已断，同一客户端再发                 0ms  RpcException 500 Transport fc=52428805 rpc.connection-closed | RPC 传输失败：连接已断开，调用被拒绝。
+                                  connected=1 pending=0
+③ 等 2 秒后同一客户端再发                0ms  RpcException 500 Transport fc=52428805 rpc.connection-closed | RPC 传输失败：连接已断开，调用被拒绝。
+                                  connected=1 pending=0
+  [server] pid=26024 listening 127.0.0.1:5611
+[server] 新子进程 pid=26024 已就绪，端口不变
+④ 服务端已回来，同一客户端再发               0ms  RpcException 500 Transport fc=52428805 rpc.connection-closed | RPC 传输失败：连接已断开，调用被拒绝。
+                                  connected=1 pending=0
+</code></pre>
+<p>四条事实，一条比一条难看：</p>
+<ul>
+<li><strong>0ms 就拒绝</strong>：请求根本没上线，客户端知道连接已经不在了，直接拒发（这也是好事——没有白白占用在途名额）。</li>
+<li><strong>等 2 秒不会自己好</strong>。</li>
+<li><strong>服务端在原端口重新起来了，它还是不通</strong>：1.1.0 的客户端<strong>没有自动重连</strong>。<code>OpenAsync</code> 是一次性拨号，拨完就是拨完了。（1.2.0 起有了内建重连，默认关闭，见下面 3.1 节——真机输出另贴一份。）</li>
+<li><strong><code>connected=1</code> 一直在骗人</strong>。这个值的语义是"通道组里<strong>登记着</strong>的通道条目数"，实现是 <code>HealthyCount()</code>：条目只在<strong>通道组被释放</strong>时才失活，故障路径只走"标记失败 + 冷却自愈"、不摘条目。一条连接被 RST 掉，条目还在，所以它不会减。1.2.0 加了自动重连，这一点也没有改——重连是换掉那条腿，条目本身依旧在。</li>
+</ul>
+<p>换句话说：<code>ConnectedChannelCount</code> 回答的是"我还登记着几条腿"，不是"那条 TCP 还活着"。<strong>别拿它当健康检查。</strong></p>
+<p>唯一的出路是重建客户端：</p>
+<pre><code class="language-text">⑤ 换新客户端再发                     59ms  ok -&gt; pid=26024 started=0 done=0
+                                  connected=1 pending=0
+</code></pre>
+<p>59ms 是拨号 + 一次往返的代价。也就是说，<strong>"客户端"在这个框架里是一个可替换的对象，不是一个长寿的单例</strong>。这一点直接决定了第七节那个小壳该怎么写。</p>
+<p>第六节还有一个确认：新客户端也会被同样地断掉，<code>⑥ 新客户端在途时再杀一次 → 0ms rpc.connection-closed</code>。行为是一致的，不是旧客户端"坏了"。</p>
+<h3 id="31-120-起内建重连默认关闭">3.1 1.2.0 起：内建重连，默认关闭</h3>
+<p>上面那四条事实里最难受的一条，1.2.0 已经收掉了：<strong>腿死了，客户端自己按退避重拨，同一个客户端实例继续可用</strong>。开关是显式的（<code>RpcClientOptions.Reconnect</code>，默认 <code>null</code> = 保持 1.1.0 语义），因为这个库的调用一旦上线就不能替业务重投，而"断线后多久开始继续可用"是可观测行为，得由调用方拍板。</p>
+<pre><code class="language-csharp">RpcClient c = await Rpc.Setup().Endpoint("main", ep)
+    .Configure(o =&gt;
+    {
+        o.CallTimeout = TimeSpan.FromSeconds(5);
+        o.Reconnect = new RpcReconnectOptions
+        {
+            InitialDelay = TimeSpan.FromMilliseconds(200),  // 首档退避
+            MaxDelay = TimeSpan.FromSeconds(1),             // 封顶
+            MaxAttempts = 0,                                // 0 = 不限次
+            OnStateChanged = state =&gt; Console.WriteLine($"  [reconnect] {state}"),
+        };
+    })
+    .OpenAsync();
+</code></pre>
+<p>同一份程序（服务端仍放子进程、仍然是 <code>Kill(entireProcessTree: true)</code>）本机实跑，输出原样贴出：</p>
+<pre><code class="language-text">  [server] pid=47072 listening 127.0.0.1:5612
+[server] 子进程 pid=47072 已就绪 127.0.0.1:5612
+热身：调一次 Who                        76ms  ok -&gt; pid=47072
+[client] 11:57:27.781 已杀掉服务端进程
+  [reconnect] 11:57:27.779 Reconnecting
+① 刚断，同一客户端再发                       2ms  RpcException 500 Transport fc=52428814 rpc.reconnecting | RPC 传输失败：RPC 连接已断开，正在自动重连；本次调用未上线，可退避后重试。
+② 300ms 后再发                        0ms  RpcException 500 Transport fc=52428814 rpc.reconnecting | RPC 传输失败：RPC 连接已断开，正在自动重连；本次调用未上线，可退避后重试。
+③ 1.8s 后再发                         0ms  RpcException 500 Transport fc=52428814 rpc.reconnecting | RPC 传输失败：RPC 连接已断开，正在自动重连；本次调用未上线，可退避后重试。
+  [server] pid=22028 listening 127.0.0.1:5612
+  [reconnect] 11:57:30.022 Reconnected
+[server] 新子进程 pid=22028 已就绪，端口不变（不重建客户端）
+④ 服务端回来后同一客户端再发                   38ms  ok -&gt; pid=22028
+[client] 断线到恢复用时（含我们主动等的 2s）4431ms
+  [reconnect] 11:57:32.199 Reconnecting
+⑤ 再杀一次，同一客户端再发                     0ms  RpcException 500 Transport fc=52428814 rpc.reconnecting | RPC 传输失败：RPC 连接已断开，正在自动重连；本次调用未上线，可退避后重试。
+  [server] pid=3408 listening 127.0.0.1:5612
+  [reconnect] 11:57:32.892 Reconnected
+⑥ 第二次恢复后同一客户端再发                   34ms  ok -&gt; pid=3408
+[client] connected=1 pending=0 total=7 failed=4 canceled=0 timeout=0
+</code></pre>
+<p>对照 1.1.0 那一串，差别只有三处，但每一处都是工程上的分水岭：</p>
+<table>
+<thead>
+<tr>
+<th>你想知道的</th>
+<th>1.1.0</th>
+<th>1.2.0（开启 <code>Reconnect</code>）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>服务端回来后同一个客户端还能用吗</td>
+<td><strong>不能</strong>，只能换客户端（59ms）</td>
+<td>能：<code>Reconnected</code> 之后 38ms 就调通，<code>pid</code> 已经是新进程</td>
+</tr>
+<tr>
+<td>断线窗口里发起的调用拿到什么</td>
+<td><code>rpc.connection-closed</code></td>
+<td><code>rpc.reconnecting</code>（<strong>未上线</strong>，属可重试类）</td>
+</tr>
+<tr>
+<td>能重复吗（连杀两次）</td>
+<td>每次都只能换客户端</td>
+<td>第二次照样自己接回来（⑤⑥ 又是 0ms 拒发 → 34ms 调通）</td>
+</tr>
+<tr>
+<td><code>ConnectedChannelCount</code></td>
+<td>一直是 1</td>
+<td><strong>仍然是 1</strong>（换腿不动登记数）</td>
+</tr>
+</tbody>
+</table>
+<p>四件事它<strong>不做</strong>，这决定了代码该怎么写：</p>
+<ul>
+<li><strong>不重投调用。</strong> 窗口里的调用以 <code>rpc.reconnecting</code> 快速失败（<code>fc=52428814</code>、category=Transport），一次都没上线——"未上线"是比"可能已执行"干净得多的事实。要不要对 <code>rpc.reconnecting</code> 再发一次，是客户端治理面（<code>ClientGovernance.Retry</code>）按重试白名单判的，不是传输层替你猜。</li>
+<li><strong>不做健康探测。</strong> 它只在"腿被判定已死"时重拨，不额外发心跳、不维护第二套存活判断。</li>
+<li><strong>不缓存调用。</strong> 断线期间没有排队，没有"恢复后按序补发"——那是 MQTT 会话的离线队列语义，跟请求/响应模型不是一回事。</li>
+<li><strong>不改记账口径。</strong> <code>pending</code> 照样归零（上面 <code>total=7 failed=4</code>），失败依旧进 <code>failed</code>；"可能已执行"这件事仍然只能靠幂等键或对账确认。</li>
+</ul>
+<p>顺带一句第五节的判断在这里依旧成立：<strong>重连解决的是"可用性"，不是"确定性"。</strong> 连接自己接回来，不等于断线那一刻在途的那次调用有了结论。</p>
+<h2 id="四读数pending-老老实实归零但没有任何一个数告诉你可能已执行">四、读数：pending 老老实实归零，但没有任何一个数告诉你"可能已执行"</h2>
+<p>跑完这一串，看两个客户端的快照：</p>
+<pre><code class="language-text">[client] 旧客户端 connected=1 pending=0
+[client] 旧客户端快照 total=5 failed=4 canceled=0 timeout=0
+[client] 新客户端快照 total=2 failed=1 canceled=0 timeout=0
+</code></pre>
+<p>两个数值得记住：</p>
+<ul>
+<li><strong><code>pending</code> 从 1 变 0</strong>：在途的调用被判死后，名额确实还回来了。断线不会造成在途名额泄漏——这一点它做得对。</li>
+<li><strong><code>failed=4</code></strong>：四条失败（在途被杀、两次拒绝发送、重启后的那次拒绝）全进了 <code>failed</code>。<code>canceled</code> 和 <code>timeout</code> 都是 0，因为它们本来就不是取消也不是超时。</li>
+</ul>
+<p><strong>没有一个数在说"可能已执行"。</strong> 这不是记账漏了，是这一版<strong>没有把这件事当成发生过的信号</strong>。</p>
+<p>看源码可以确认这点。<code>Vane.Rpc</code> 里确实有一条专门的失败码：</p>
+<pre><code class="language-csharp">// D:\Vane\RPC\src\Vane.Rpc\Shared\RpcFailureCodes.cs
+/// &lt;summary&gt;请求已写出但结果不可确认，服务端可能已执行 → 不可重放。&lt;/summary&gt;
+internal const int DeliveryUncertain = 0x0320000B;   // rpc.delivery-uncertain
+</code></pre>
+<p>但它只在<strong>传输适配层主动抛 <code>RpcDeliveryUncertainException</code></strong> 时才会出现（客户端侧的分类点判的就是这个异常类型）。连接被 RST 掉这条路径抛的不是它，是普通的连接关闭。于是这条最需要"不确定"三个字的事故，恰好拿不到那个码。</p>
+<p>我把话说到位：</p>
+<table>
+<thead>
+<tr>
+<th>你想知道的事</th>
+<th>1.1.0 能给出的</th>
+<th>怎么读</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>请求发出去了吗</td>
+<td>能</td>
+<td><code>pending</code> 涨过 1；或异常码是不是 <code>rpc.not-sent</code>（写帧/Flush 就没成功）</td>
+</tr>
+<tr>
+<td>对面执行了吗</td>
+<td><strong>不能</strong></td>
+<td>断线只有 <code>rpc.connection-closed</code>，只能按"可能已执行"处理</td>
+</tr>
+<tr>
+<td>对面执行完了吗</td>
+<td><strong>不能</strong></td>
+<td>同上</td>
+</tr>
+</tbody>
+</table>
+<h2 id="五所以写操作怎么办只有三条路别的都是自欺">五、所以写操作怎么办：只有三条路，别的都是自欺</h2>
+<p>断线之后，客户端手里是一张"结果未知"的牌。能不能把它变成已知，取决于你的业务设计，不取决于框架。</p>
+<p><strong>路线一：幂等键。</strong> 让"重发一遍"变成安全动作。比如请求里带 <code>orderNo + 版本号</code>，服务端第一次写、第二次读到已有记录直接返回。这是唯一能同时保住"可用性"和"正确性"的做法。</p>
+<p><strong>路线二：提交 + 对账。</strong> 客户端不重发，而是拿业务 ID 去查："这笔到底成没成"。代价是要多一个查询接口，以及"查不到"时的人工兜底。</p>
+<p><strong>路线三：把"不确定"当成一个正经状态。</strong> 不要让它在数据库里变成"失败"：</p>
+<pre><code class="language-csharp">catch (RpcException ex) when (ex.FailureName == "rpc.connection-closed")
+{
+    // 不是"没做成"，是"不知道成没成"
+    order.MarkUncertain(reason: "连接已关闭，结果未知，待对账");
+}
+</code></pre>
+<p>这三条里，路线三是任何写路径的最低要求——哪怕你已经有幂等键，也得知道"这一笔当时是断的"。不然出了事故，你连从哪一天开始查都不知道。</p>
+<p><strong>最不该做的是：拿断线去触发自动重试。</strong> 一次断线 + 三次重试 = 最多四次执行。前面几篇讲过重试的白名单，这一条更狠：断线的失败<strong>默认就带着"可能已执行"</strong>，它不该进任何"再发一次"的分支。</p>
+<h2 id="六一个能直接抄的小壳把客户端做成可替换件">六、一个能直接抄的小壳：把"客户端"做成可替换件</h2>
+<p>因为这个版本不会自动重连（1.2.0 起可显式开启内建重连，见 3.1；开了之后这个小壳仍然有用——它管的是"客户端对象本身坏了/要回收"，不是"腿断了"），工程上正确的姿势是：<strong>把客户端当成有生命周期的资源，断了就换一个</strong>。代码不用多，一层薄壳就够：</p>
+<pre><code class="language-csharp">public sealed class RpcSession : IAsyncDisposable
+{
+    private readonly IPEndPoint _endpoint;
+    private readonly TimeSpan _callTimeout;
+    private RpcClient _client;
+
+    public RpcSession(IPEndPoint endpoint, TimeSpan callTimeout)
+    {
+        _endpoint = endpoint;
+        _callTimeout = callTimeout;
+    }
+
+    public async Task&lt;RpcClient&gt; GetAsync(CancellationToken token = default)
+    {
+        _client ??= await Rpc.Setup().Endpoint("main", _endpoint)
+            .Configure(o =&gt; o.CallTimeout = _callTimeout)
+            .OpenAsync(token);
+        return _client;
+    }
+
+    /// &lt;summary&gt;断线后重建：只重建，不重发。&lt;/summary&gt;
+    public async Task ResetAsync()
+    {
+        if (_client is not null)
+        {
+            await _client.DisposeAsync();
+            _client = null;
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_client is not null)
+        {
+            await _client.DisposeAsync();
+            _client = null;
+        }
+    }
+}
+</code></pre>
+<p>配一个调用模板，把"该不该重试"这件事写死在一个地方：</p>
+<pre><code class="language-csharp">public static async Task&lt;RpcOutcome&lt;string&gt;&gt; CallOnceAsync(
+    RpcSession session, string route, object args, CancellationToken token)
+{
+    for (int attempt = 0; attempt &lt; 2; attempt++)
+    {
+        RpcClient client = await session.GetAsync(token);
+        RpcOutcome&lt;string&gt; outcome = await client.Calls.TryCallAsync&lt;string&gt;(route, args, token);
+
+        if (outcome.IsSuccess)
+        {
+            return outcome;
+        }
+
+        if (outcome.Error!.FailureName != "rpc.not-sent")
+        {
+            // 只有"帧没写出去"才敢重来；其余一律原样交回调用方
+            return outcome;
+        }
+
+        await session.ResetAsync();
+    }
+
+    // 两次都没发出去：通道本身有问题，把最后一次的"未发出"原样交回上层（它会去报警，而不是重试）
+    RpcClient last = await session.GetAsync(token);
+    return await last.Calls.TryCallAsync&lt;string&gt;(route, args, token);
+}
+</code></pre>
+<p>这段代码里有两句话是我刻意写死的：</p>
+<ul>
+<li><strong>只对 <code>rpc.not-sent</code> 重建并重来</strong>——那是"帧根本没写出去"的唯一事实，重来一定安全。别的失败（连接已关闭、可能已执行、业务失败）一律交回调用方，让业务按自己的幂等设计处理。</li>
+<li><strong>重建但不重发</strong>。断线之后你唯一确定的是"这次结果未知"，重发是业务决定，不是传输层的决定。</li>
+</ul>
+<h2 id="七贴墙的表本机实跑110">七、贴墙的表（本机实跑，1.1.0）</h2>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th>客户端看到</th>
+<th>耗时</th>
+<th>服务端痕迹</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>在途时进程被杀</td>
+<td><code>500 Transport rpc.connection-closed</code>，<code>pending</code> 1→0</td>
+<td>2ms</td>
+<td><code>start</code> 有、<code>done</code> 无：<strong>开工了，没跑完</strong></td>
+</tr>
+<tr>
+<td>断线后同一客户端再发</td>
+<td>同上，且<strong>请求未发出</strong>（0ms 拒发）</td>
+<td>0ms</td>
+<td>无新增</td>
+</tr>
+<tr>
+<td>等 2 秒再发</td>
+<td>同上</td>
+<td>0ms</td>
+<td>无新增</td>
+</tr>
+<tr>
+<td>服务端原端口重启，同一客户端再发</td>
+<td>同上（<strong>1.1.0 无自动重连</strong>；1.2.0 开启 <code>Reconnect</code> 后可自恢复）</td>
+<td>0ms</td>
+<td>无新增</td>
+</tr>
+<tr>
+<td>换新客户端再发</td>
+<td>成功</td>
+<td>59ms</td>
+<td>—</td>
+</tr>
+<tr>
+<td>新客户端在途时再被杀</td>
+<td>同第一条</td>
+<td>0ms</td>
+<td><code>start</code> 有、<code>done</code> 无</td>
+</tr>
+<tr>
+<td>客户端快照</td>
+<td><code>total=5 failed=4 canceled=0 timeout=0</code></td>
+<td>—</td>
+<td>—</td>
+</tr>
+</tbody>
+</table>
+<h2 id="八三行自查">八、三行自查</h2>
+<p>上线前对着这三句话检查一遍，每句话都能在代码里找到落点：</p>
+<ol>
+<li><strong>断线之后，我的写操作是怎么记账的？</strong> 如果它和"业务报错"共用同一个失败状态，那你已经埋了一次"服务端成功、客户端失败"。</li>
+<li><strong>有没有任何一段代码，会在 <code>rpc.connection-closed</code> 上自动重试？</strong> 有就删掉，或先给写操作补幂等键。</li>
+<li><strong>我是不是拿 <code>ConnectedChannelCount</code> 当健康检查了？</strong> 它是"登记了几条腿"，不是"腿还活着"——条目只在通道组释放时失活，故障不摘条目（1.2.0 的重连换的是腿，登记数一格格不动）。真要探活，发一次真正的调用。</li>
+</ol>
+<h2 id="写在最后">写在最后</h2>
+<p>这一篇真正想说的，是把两个词分开：</p>
+<p><strong>"没有答复"是传输层的事实，"没有执行"是业务层的事实。</strong> 传输层只能保证前者；后者永远要靠幂等键或对账去确认。</p>
+<p>前面几篇我们一直在讲"怎么让调用成功"，这一篇讲的是"调用不成功的时候，你到底知道多少"。后面那半句，才是线上事故里真正致命的部分。</p>
+<p>下一篇讲<strong>接口代理</strong>：怎么把 <code>"todo/Create"</code> 这种字符串路由换成一份编译期就能检查的接口契约，以及换完之后<strong>改名到底会不会变成编译错误</strong>——答案比你想的复杂，代理推路由的规则本来就是"接口名去掉 I、去掉 Service，再小写"，所以它只在<strong>契约名对得上</strong>的时候才是编译安全的。</p>
+<h2 id="附录完整可跑代码">附录：完整可跑代码</h2>
+<p><code>Program.cs</code>（<code>dotnet add package Vane.Rpc --version 1.1.0</code> 之后 <code>dotnet build</code>，然后先 <code>dotnet run -- server</code> 或直接 <code>dotnet run</code>）：</p>
+<pre><code class="language-csharp">using System.Diagnostics;
+using System.Net;
+using Vane.Dispatch;
+using Vane.Net.Hosting;
+using Vane.Rpc;
+using Vane.Rpc.Contracts;
+
+namespace T05;
+
+[Route("svc")]
+public sealed class SvcController
+{
+    private static int _started, _done;
+
+    private static readonly string Marker = Path.Combine(AppContext.BaseDirectory, "marker.txt");
+
+    public async Task&lt;string&gt; Slow(int ms, CancellationToken token)
+    {
+        Interlocked.Increment(ref _started);
+        File.AppendAllText(Marker, $"start {ms}ms @{DateTime.Now:HH:mm:ss.fff}\n");
+        try
+        {
+            await Task.Delay(ms, token);
+            return $"slept {ms}ms";
+        }
+        catch (OperationCanceledException)
+        {
+            return "aborted";
+        }
+        finally
+        {
+            Interlocked.Increment(ref _done);
+            File.AppendAllText(Marker, $"done  {ms}ms @{DateTime.Now:HH:mm:ss.fff}\n");
+        }
+    }
+
+    public string Who() =&gt; $"pid={Environment.ProcessId} started={_started} done={_done}";
+}
+
+internal static class Program
+{
+    private const int Port = 5611;
+    private static readonly IPEndPoint Ep = new(IPAddress.Loopback, Port);
+
+    private static async Task Main(string[] args)
+    {
+        if (args.Length &gt; 0 &amp;&amp; args[0] == "server")
+        {
+            await RunServer();
+            return;
+        }
+
+        await RunClient();
+    }
+
+    private static async Task RunServer()
+    {
+        HostBuilder builder = HostBuilder.CreateDefault();
+        builder.UseRpc(services =&gt; services.Register&lt;SvcController&gt;());
+        builder.MapRpc(Ep);
+        await using Host host = builder.Build();
+        await host.StartAsync();
+        Console.WriteLine($"[server] pid={Environment.ProcessId} listening {Ep}");
+        await Task.Delay(Timeout.Infinite);
+    }
+
+    private static async Task RunClient()
+    {
+        Process server = StartServer();
+        await WaitListening();
+        Console.WriteLine($"[server] 子进程 pid={server.Id} 已就绪 {Ep}");
+
+        await using RpcClient c = await Rpc.Setup().Endpoint("main", Ep)
+            .Configure(o =&gt; o.CallTimeout = TimeSpan.FromSeconds(5))
+            .OpenAsync();
+
+        await Show(c, "热身：调一次 Who", "svc/Who", new { });
+
+        // ① 在途时把服务端进程直接杀掉（不是优雅关站）
+        Task&lt;string&gt; inflight = c.Calls.CallAsync&lt;string&gt;("svc/Slow", new { ms = 1000 }).AsTask();
+        await Task.Delay(200);
+        Console.WriteLine($"[client] 在途 1 次，此刻 pending={c.PendingCount}，杀掉服务端进程");
+        Kill(server);
+        await Show(c, "① 在途时服务端进程被杀", inflight);
+
+        // ② 断线之后，同一个客户端再发
+        await Show(c, "② 连接已断，同一客户端再发", "svc/Who", new { });
+
+        // ③ 等 2 秒再发（证明不会自动恢复）
+        await Task.Delay(2000);
+        await Show(c, "③ 等 2 秒后同一客户端再发", "svc/Who", new { });
+
+        // ④ 服务端在原端口重启
+        server = StartServer();
+        await WaitListening();
+        Console.WriteLine($"[server] 新子进程 pid={server.Id} 已就绪，端口不变");
+        await Show(c, "④ 服务端已回来，同一客户端再发", "svc/Who", new { });
+
+        // ⑤ 旧客户端彻底不可用，只能重建
+        await using RpcClient c2 = await Rpc.Setup().Endpoint("main", Ep)
+            .Configure(o =&gt; o.CallTimeout = TimeSpan.FromSeconds(5))
+            .OpenAsync();
+        await Show(c2, "⑤ 换新客户端再发", "svc/Who", new { });
+
+        // ⑥ 新客户端同样遭遇断线
+        Task&lt;string&gt; inflight2 = c2.Calls.CallAsync&lt;string&gt;("svc/Slow", new { ms = 1000 }).AsTask();
+        await Task.Delay(200);
+        Kill(server);
+        await Show(c2, "⑥ 新客户端在途时再杀一次", inflight2);
+
+        Console.WriteLine($"[client] 旧客户端 connected={c.ConnectedChannelCount} pending={c.PendingCount}");
+        var s1 = c.Diagnostics.Snapshot();
+        Console.WriteLine($"[client] 旧客户端快照 total={s1.TotalCalls} failed={s1.FailedCalls} canceled={s1.CanceledCalls} timeout={s1.TimeoutCalls}");
+        var s2 = c2.Diagnostics.Snapshot();
+        Console.WriteLine($"[client] 新客户端快照 total={s2.TotalCalls} failed={s2.FailedCalls} canceled={s2.CanceledCalls} timeout={s2.TimeoutCalls}");
+    }
+
+    private static Process StartServer()
+    {
+        string dll = Path.Combine(AppContext.BaseDirectory, "T05.dll");
+        var psi = new ProcessStartInfo("dotnet", $"\"{dll}\" server")
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            CreateNoWindow = true,
+        };
+        Process p = Process.Start(psi)!;
+        p.OutputDataReceived += (_, e) =&gt;
+        {
+            if (!string.IsNullOrWhiteSpace(e.Data)) Console.WriteLine($"  {e.Data}");
+        };
+        p.BeginOutputReadLine();
+        return p;
+    }
+
+    private static async Task WaitListening()
+    {
+        for (int i = 0; i &lt; 100; i++)
+        {
+            try
+            {
+                using var probe = new System.Net.Sockets.TcpClient();
+                await probe.ConnectAsync(IPAddress.Loopback, Port);
+                return;
+            }
+            catch (System.Net.Sockets.SocketException)
+            {
+                await Task.Delay(100);
+            }
+        }
+
+        throw new InvalidOperationException("服务端没有起来");
+    }
+
+    private static void Kill(Process p)
+    {
+        try
+        {
+            p.Kill(entireProcessTree: true);
+            p.WaitForExit(3000);
+        }
+        catch (InvalidOperationException)
+        {
+        }
+    }
+
+    private static async Task Show(RpcClient client, string label, string route, object args)
+    {
+        var sw = Stopwatch.StartNew();
+        string outcome;
+        try
+        {
+            string value = await client.Calls.CallAsync&lt;string&gt;(route, args);
+            outcome = $"ok -&gt; {value}";
+        }
+        catch (Exception ex)
+        {
+            outcome = Describe(ex);
+        }
+        sw.Stop();
+        Console.WriteLine($"{label,-26} {sw.ElapsedMilliseconds,5}ms  {outcome}");
+        Console.WriteLine($"{"",-26}        connected={client.ConnectedChannelCount} pending={client.PendingCount}");
+    }
+
+    private static async Task Show(RpcClient client, string label, Task&lt;string&gt; pending)
+    {
+        var sw = Stopwatch.StartNew();
+        string outcome;
+        try
+        {
+            string value = await pending;
+            outcome = $"ok -&gt; {value}";
+        }
+        catch (Exception ex)
+        {
+            outcome = Describe(ex);
+        }
+        sw.Stop();
+        Console.WriteLine($"{label,-26} {sw.ElapsedMilliseconds,5}ms  {outcome}");
+        Console.WriteLine($"{"",-26}        connected={client.ConnectedChannelCount} pending={client.PendingCount}");
+    }
+
+    private static string Describe(Exception ex)
+    {
+        if (ex is RpcException re)
+        {
+            return $"RpcException {re.Status.Code} {re.Status.Category} fc={re.FailureCode} {re.FailureName} | {re.Message}";
+        }
+
+        return $"{ex.GetType().Name} | {ex.Message}";
+    }
+}
+</code></pre>
+<h2 id="附录-b31-节的完整可跑代码内建重连">附录 B：3.1 节的完整可跑代码（内建重连）</h2>
+<p>3.1 节那份输出就是这个工程跑出来的。1.2.0 发到 nuget 之后这样建：</p>
+<pre><code class="language-ash">dotnet new console -n T05b -f net11.0
+cd T05b
+dotnet add package Vane.Rpc --version 1.2.0
+</code></pre>
+<p>Program.cs 全量如下（服务端仍是子进程 + Kill(entireProcessTree: true)，端口换 5612 以免和附录 A 撞车）：</p>
+<pre><code class="language-csharp">using System.Diagnostics;
+using System.Net;
+using Vane.Net.Hosting;
+using Vane.Rpc;
+using Vane.Dispatch;
+using Vane.Rpc.Contracts;
+
+namespace T05b;
+
+[Route("svc")]
+public sealed class SvcController
+{
+    public string Who() =&gt; $"pid={Environment.ProcessId}";
+}
+
+internal static class Program
+{
+    private const int Port = 5612;
+    private static readonly IPEndPoint Ep = new(IPAddress.Loopback, Port);
+
+    private static async Task Main(string[] args)
+    {
+        if (args.Length &gt; 0 &amp;&amp; args[0] == "server")
+        {
+            HostBuilder builder = HostBuilder.CreateDefault();
+            builder.UseRpc(services =&gt; services.Register&lt;SvcController&gt;());
+            builder.MapRpc(Ep);
+            await using Host host = builder.Build();
+            await host.StartAsync();
+            Console.WriteLine($"[server] pid={Environment.ProcessId} listening {Ep}");
+            await Task.Delay(Timeout.Infinite);
+            return;
+        }
+
+        await RunClient();
+    }
+
+    private static async Task RunClient()
+    {
+        Process server = StartServer();
+        await WaitListening();
+        Console.WriteLine($"[server] 子进程 pid={server.Id} 已就绪 {Ep}");
+
+        await using RpcClient c = await Rpc.Setup().Endpoint("main", Ep)
+            .Configure(o =&gt;
+            {
+                o.CallTimeout = TimeSpan.FromSeconds(5);
+                o.Reconnect = new RpcReconnectOptions
+                {
+                    InitialDelay = TimeSpan.FromMilliseconds(200),
+                    MaxDelay = TimeSpan.FromSeconds(1),
+                    MaxAttempts = 0,
+                    OnStateChanged = state =&gt; Console.WriteLine($"  [reconnect] {DateTime.Now:HH:mm:ss.fff} {state}"),
+                };
+            })
+            .OpenAsync();
+
+        await Show(c, "热身：调一次 Who", "svc/Who", new { });
+
+        // ① 服务端进程被杀（不是优雅关站）
+        Stopwatch sinceKill = Stopwatch.StartNew();
+        Kill(server);
+        Console.WriteLine($"[client] {DateTime.Now:HH:mm:ss.fff} 已杀掉服务端进程");
+        await Show(c, "① 刚断，同一客户端再发", "svc/Who", new { });
+
+        // ② 重连窗口内：请求不上线，快速失败
+        await Task.Delay(300);
+        await Show(c, "② 300ms 后再发", "svc/Who", new { });
+
+        // ③ 仍在窗口内
+        await Task.Delay(1500);
+        await Show(c, "③ 1.8s 后再发", "svc/Who", new { });
+
+        // ④ 服务端在原端口重启，等重连自己接上
+        server = StartServer();
+        await WaitListening();
+        Console.WriteLine($"[server] 新子进程 pid={server.Id} 已就绪，端口不变（不重建客户端）");
+        await Task.Delay(2000);
+        await Show(c, "④ 服务端回来后同一客户端再发", "svc/Who", new { });
+        Console.WriteLine($"[client] 断线到恢复用时（含我们主动等的 2s）{sinceKill.ElapsedMilliseconds}ms");
+
+        // ⑤ 再杀一次：证明可重复，不是一次性复活
+        Kill(server);
+        await Task.Delay(300);
+        await Show(c, "⑤ 再杀一次，同一客户端再发", "svc/Who", new { });
+        server = StartServer();
+        await WaitListening();
+        await Task.Delay(2000);
+        await Show(c, "⑥ 第二次恢复后同一客户端再发", "svc/Who", new { });
+
+        var snap = c.Diagnostics.Snapshot();
+        Console.WriteLine($"[client] connected={c.ConnectedChannelCount} pending={c.PendingCount} "
+            + $"total={snap.TotalCalls} failed={snap.FailedCalls} canceled={snap.CanceledCalls} timeout={snap.TimeoutCalls}");
+        Kill(server);
+    }
+
+    private static Process StartServer()
+    {
+        string dll = Path.Combine(AppContext.BaseDirectory, "T05b.dll");
+        var psi = new ProcessStartInfo("dotnet", $"\"{dll}\" server")
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            CreateNoWindow = true,
+        };
+        Process p = Process.Start(psi)!;
+        p.OutputDataReceived += (_, e) =&gt;
+        {
+            if (!string.IsNullOrWhiteSpace(e.Data)) Console.WriteLine($"  {e.Data}");
+        };
+        p.BeginOutputReadLine();
+        return p;
+    }
+
+    private static async Task WaitListening()
+    {
+        for (int i = 0; i &lt; 100; i++)
+        {
+            try
+            {
+                using var probe = new System.Net.Sockets.TcpClient();
+                await probe.ConnectAsync(IPAddress.Loopback, Port);
+                return;
+            }
+            catch (System.Net.Sockets.SocketException)
+            {
+                await Task.Delay(100);
+            }
+        }
+
+        throw new InvalidOperationException("服务端没有起来");
+    }
+
+    private static void Kill(Process p)
+    {
+        try
+        {
+            p.Kill(entireProcessTree: true);
+            p.WaitForExit(3000);
+        }
+        catch (InvalidOperationException)
+        {
+        }
+    }
+
+    private static async Task Show(RpcClient client, string label, string route, object args)
+    {
+        var sw = Stopwatch.StartNew();
+        string outcome;
+        try
+        {
+            string value = await client.Calls.CallAsync&lt;string&gt;(route, args);
+            outcome = $"ok -&gt; {value}";
+        }
+        catch (Exception ex)
+        {
+            outcome = Describe(ex);
+        }
+        sw.Stop();
+        Console.WriteLine($"{label,-30} {sw.ElapsedMilliseconds,5}ms  {outcome}");
+    }
+
+    private static string Describe(Exception ex)
+    {
+        if (ex is RpcException re)
+        {
+            return $"RpcException {re.Status.Code} {re.Status.Category} fc={re.FailureCode} {re.FailureName} | {re.Message}";
+        }
+
+        return $"{ex.GetType().Name} | {ex.Message}";
+    }
+}
+</code></pre>
+<p>运行：dotnet run。它做的事就是 3.1 节那六行：杀服务端 → 窗口内三次<br>
+pc.reconnecting → 原端口重启 → 同一客户端自己接回来 → 再杀一次再恢复。</p>
+<h2 id="参考资料">参考资料</h2>
+<ul>
+<li>前几篇：<a href="https://www.cnblogs.com/netcasewqs/p/24129485" target="_blank">教程 01 从 NuGet 到第一次远程调用</a>、<a href="https://www.cnblogs.com/netcasewqs/p/24135009" target="_blank">教程 02 契约放哪儿</a>、<a href="https://www.cnblogs.com/netcasewqs/p/24138672" target="_blank">教程 03 参数怎么传</a>、教程 04《超时、取消与重试》（同批发布）</li>
+<li>运行环境：Windows / .NET SDK 11.0.101 / <code>Vane.Rpc</code> 1.1.0（依赖 <code>Vane.NET</code> 1.1.0、<code>Vane.Dispatch</code> 1.4.0）</li>
+<li>文中"服务端痕迹"来自输出目录的 <code>marker.txt</code>，不是推断</li>
+</ul>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2027-01-02 21:58">2027-01-02 21:57</span>&nbsp;
+<a href="https://www.cnblogs.com/netcasewqs">风云</a>&nbsp;
+阅读(<span id="post_view_count">19</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24142749);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fnetcasewqs%2Fp%2F24142749&amp;targetId=24142749&amp;targetType=0" target="_blank">举报</a>
+</div>
+        

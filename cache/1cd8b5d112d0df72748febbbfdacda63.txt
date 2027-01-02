@@ -1,0 +1,575 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/netcasewqs/p/24138757" title="发布于 2027-01-02 09:48">
+    
+
+    <span role="heading" aria-level="2">教程 04：开源 .NET RPC 框架 Vane.Rpc 的超时、取消与重试——谁在掐表，掐的是哪一段</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                    <div id="cnblogs_post_description" style="display: none">
+        
+        线上事故开场：客户端 5 秒超时把订单标成失败，服务端 6 秒才真写完，用户重复支付。这篇把三把尺子拆开实测，并把 1.1.0 与主干（下一版）两版输出并排：1.1.0 里客户端不等了服务端照跑、超时被记成取消且不可重试；主干到期会真的取消服务端业务令牌、超时按失败码归 Timeout 并可重试（墙钟随之放大）、读数分桶；主动取消仍然只停自己。7 个场景、逐条贴 1.1.0 与主干两版真机输出，附完整可跑代码。
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<h1 id="教程-04开源-net-rpc-框架-vanerpc-的超时取消与重试谁在掐表掐的是哪一段">教程 04：开源 .NET RPC 框架 Vane.Rpc 的超时、取消与重试——谁在掐表，掐的是哪一段</h1>
+<p>先把一个真实的线上事故摆出来，这篇的结论都从它出发。</p>
+<p>支付回调里有一段远程调用：客户端超时配了 5 秒，服务端那段逻辑要写三张表，实际 6 秒才提交。第 5 秒客户端抛异常，进了 catch，把订单标成"支付失败"；第 6 秒服务端把三张表都写完了。用户看到"失败"，又点了一次支付，于是同一笔订单被处理了两遍。</p>
+<p>绝大多数人第一反应是"把超时调大"。调大只是把事故的边界往后挪，根子上的问题一个都没解决：<strong>客户端"不等了"，跟服务端"没干活"，是两件完全不同的事。</strong> Vane.Rpc 里这两件事各有各的开关，也各自有能被读出来的证据。这篇就把它们一次讲清。</p>
+<p>三把尺子，一句话版本：</p>
+<table>
+<thead>
+<tr>
+<th>你手里的旋钮</th>
+<th>掐的是哪一段</th>
+<th>掐断之后发生什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>CallTimeout</code>（默认 30 秒）</td>
+<td><strong>每一次传输尝试</strong>等答复</td>
+<td>客户端不再等；同时把"到几点为止"写进帧，服务端到点会停（见第二节）</td>
+</tr>
+<tr>
+<td><code>CancellationToken</code></td>
+<td>调用方主动喊停</td>
+<td>只是本地止损：这一版<strong>不会</strong>把"取消"送到对端</td>
+</tr>
+<tr>
+<td><code>ClientGovernance.Retry</code></td>
+<td>失败后要不要再发一遍</td>
+<td>默认关；只救它能识别的失败，<strong>超时不救</strong>（1.1.0），主干起超时会重试</td>
+</tr>
+</tbody>
+</table>
+<p>还有一条比配置更容易踩的坑，先记牢：本地超时和本地取消，抛出来的异常<strong>长得几乎一样</strong>——状态码都是 <code>499</code>。能区分它们的只有失败码：<code>rpc.call-timeout</code> 和 <code>rpc.canceled</code>。</p>
+<blockquote>
+<p><strong>版本注记（重要）</strong>：本文所有数字都是本机实跑，不是推的。标 <strong><code>1.1.0</code></strong> 的来自已发布包；标 <strong><code>主干</code></strong> 的来自当前工作树（下一版发布后即为线上行为）。两版行为确实不一样的地方，我都把两份输出一起贴出来——因为"照着旧版的坑写代码"和"照着还没发布的版写代码"都会踩空。</p>
+</blockquote>
+<h2 id="一把例子搭起来">一、把例子搭起来</h2>
+<p>一个控制台工程就够，服务端和客户端在同一个进程里，看得最清楚：</p>
+<pre><code class="language-bash">dotnet new console -n Step1 -f net11.0
+cd Step1
+dotnet add package Vane.Rpc --version 1.1.0
+</code></pre>
+<p>服务端放三个方法：一个"慢"的、一个"抖两下就好"的、一个"一直坏"的。关键在于它们自己记账——客户端说什么都不算，服务端记下来的才算事实：</p>
+<pre><code class="language-csharp">[Route("time")]
+public sealed class TimeController
+{
+    private static int _slowStarted, _slowDone, _cancelSeen, _flaky, _bad;
+
+    public async Task&lt;string&gt; Slow(int ms, CancellationToken token)
+    {
+        Interlocked.Increment(ref _slowStarted);
+        token.Register(() =&gt; Interlocked.Increment(ref _cancelSeen));   // 服务端到底有没有收到取消？
+        try
+        {
+            await Task.Delay(ms, token);
+            return $"slept {ms}ms";
+        }
+        catch (OperationCanceledException)
+        {
+            return "aborted";
+        }
+        finally
+        {
+            Interlocked.Increment(ref _slowDone);
+        }
+    }
+
+    public string Flaky()
+    {
+        int n = Interlocked.Increment(ref _flaky);
+        if (n &lt;= 2) throw new InvalidOperationException("下游抖了一下");
+        return $"ok@{n}";
+    }
+
+    public async Task&lt;string&gt; SlowBad(int ms)
+    {
+        int n = Interlocked.Increment(ref _bad);
+        await Task.Delay(ms);
+        throw new InvalidOperationException($"第 {n} 次还是坏");
+    }
+}
+</code></pre>
+<p>完整可跑代码在文末附录，包含 <code>Stats()</code> 读数、四个不同配置的客户端、以及每次调用前后拉一次服务端计数做差值的取证代码。</p>
+<h2 id="二看门狗客户端不等了服务端还在跑">二、看门狗：客户端不等了，服务端还在跑</h2>
+<p>第一个场景：服务端睡 400ms，客户端 <code>CallTimeout</code> 配 120ms。</p>
+<pre><code class="language-csharp">await using RpcClient c1 = await Rpc.Setup().Endpoint("main", bound)
+    .Configure(o =&gt; o.CallTimeout = TimeSpan.FromMilliseconds(120))
+    .OpenAsync();
+</code></pre>
+<p>跑出来是这样（<code>1.1.0</code> 已发布包）：</p>
+<pre><code class="language-text">slow/400 打给 120ms 看门狗           137ms  fail 499 Canceled fc=52428806 rpc.call-timeout | RPC 调用已取消或超时。
+                                     srv: slow+1 done+0 cancel+0 flaky+0 bad+0
+[server] 客户端放弃 600ms 后 -&gt; slowStarted=1 slowDone=1 cancelSeen=0 flaky=0 bad=0
+</code></pre>
+<p>三行读三件事：</p>
+<ol>
+<li><strong>137ms 就回来了</strong>，比配置的 120ms 多一点开销 —— 看门狗是准的。</li>
+<li>抛出来的是 <code>499 / Canceled / fc=52428806 rpc.call-timeout</code>。注意分类是 <code>Canceled</code>，不是 <code>Timeout</code>：如果代码里写 <code>catch (RpcException ex) when (ex.IsTimeout)</code>，这一条永远进不来。</li>
+<li><strong>最关键的一行</strong>：那一刻 <code>srv: slow+1 done+0</code> —— 服务端已经开始干活了，只是还没干完。600ms 后再看，<code>slowDone=1</code>：服务端把它干完了，一个字都没少。</li>
+</ol>
+<p>同一份程序在<strong>主干</strong>上跑，第 1、2 行就变了：</p>
+<pre><code class="language-text">slow/400 打给 120ms 看门狗           141ms  fail 499 Timeout fc=52428806 rpc.call-timeout | RPC 调用已取消或超时。
+                                     srv: slow+1 done+1 cancel+1 flaky+0 bad+0
+[server] 客户端放弃 600ms 后 -&gt; slowStarted=1 slowDone=1 cancelSeen=1 flaky=0 bad=0
+</code></pre>
+<p>差别只有两个字母，含义差很远：</p>
+<ul>
+<li>分类从 <code>Canceled</code> 变成 <strong><code>Timeout</code></strong>：周期性的 499 之后，框架把失败码算进了分类，<code>ex.IsTimeout</code> 现在对本地看门狗超时为真；</li>
+<li><strong><code>cancel+1</code></strong>：服务端在期限到点时<strong>真的</strong>把业务令牌取消掉了（<code>Slow</code> 里那句 <code>token.Register</code> 被触发了）。服务端不再是"客户端放弃了、我照跑到底"。</li>
+</ul>
+<p>这条"到点真停"靠的是帧里带的那一个数：客户端把"到几点为止"（<code>deadlineUs</code>）写给服务端，服务端在自己的 deadline 轮上给它排一个到期取消。所以 <code>CallTimeout</code> 掐的其实是<strong>两端</strong>：客户端不再等，服务端同时不再算。</p>
+<p><strong>注意一个默认值</strong>：服务端的时钟偏差容差 <code>ClockSkewTolerance</code> 在 1.1.0 里默认 5 秒，这等于把 120ms 的预算变成 5.12 秒——上面那条 <code>cancel+1</code> 就不可能出现。主干把它改成了 <strong>0（严格）</strong>：容差是"替客户端补时钟"，不是"多给时间"，两边时钟没同步就该先同步时钟（NTP 或同机部署）。</p>
+<p>超时之后能做的是三件事之一，别的都是自欺：</p>
+<ul>
+<li>让写操作幂等（带业务幂等键，重复执行结果一样）；</li>
+<li>或者改成"提交 + 查状态"两段式，超时后按业务 ID 去对账；</li>
+<li>或者把这段等待挪到异步任务里，别让用户的一次点击承担 6 秒的墙钟。</li>
+</ul>
+<p><strong>判断超时，请按失败码判，并注意版本差异：</strong></p>
+<pre><code class="language-csharp">catch (RpcException ex) when (ex.FailureName == "rpc.call-timeout")
+{
+    // 本地看门狗判的超时：1.1.0 里分类是 Canceled，主干起是 Timeout；请求可能已在服务端执行，谨慎重试
+}
+catch (RpcException ex) when (ex.FailureName == "rpc.canceled")
+{
+    // 调用方自己喊的停
+}
+</code></pre>
+<p><code>504</code> 才表示"服务端/网关判定超时"——那是服务端自己的请求时限（<code>MaxRequestDuration</code>）或期限到期后的回包。</p>
+<h2 id="三取消这一版只止损不通知对端">三、取消：这一版只止损，不通知对端</h2>
+<p>两个场景，一个令牌已经取消，一个 50ms 后取消。</p>
+<pre><code class="language-csharp">var pre = new CancellationTokenSource();
+pre.Cancel();
+// 再调用：0ms 就失败，服务端计数一点没动 -&gt; 一帧都没发出去
+
+var cts = new CancellationTokenSource(50);
+await client.Calls.CallAsync&lt;string&gt;("time/Slow", new { ms = 500 }, cts.Token);
+</code></pre>
+<pre><code class="language-text">预取消的令牌直接调用                        0ms  fail 499 Canceled fc=52428807 rpc.canceled | RPC 调用已取消或超时。
+                                     srv: slow+0 done+0 cancel+0 flaky+0 bad+0
+slow/500 + 50ms 后喊停              52ms  fail 499 Canceled fc=52428807 rpc.canceled | RPC 调用已取消或超时。
+                                     srv: slow+1 done+0 cancel+0 flaky+0 bad+0
+[server] 喊停 700ms 后 -&gt; slowStarted=2 slowDone=2 cancelSeen=0 flaky=0 bad=0
+</code></pre>
+<ul>
+<li><strong>预取消是零往返</strong>：<code>0ms</code>、<code>slow+0</code>，请求根本没发。这条对有并发预算的系统很重要——用户已经离开页面了，不该再占一个连接和一个在途名额。</li>
+<li><strong>中途喊停只是本地止损</strong>：52ms 返回，但服务端 <code>slow+1</code>，而且注意 <code>cancelSeen=0</code>。等服务端跑满 500ms，<code>slowDone=2</code>，两个慢请求都完整执行完了。</li>
+</ul>
+<p>主干上这一段<strong>没有变化</strong>（<code>cancel+0</code> 依旧）：客户端喊停仍然不发任何帧给对端。原因在协议层——v1 帧的 flags 只接受"带正文"这一位，别的位一律按未知拒帧，所以在老版本线上加"取消位"会直接打断老服务端；收"取消帧"还要求服务端有一张按 <code>requestId</code> 的在途表，而现在的在途表只做配额和计数。这件事登记在 <code>KNOWN_LIMITATIONS.md</code> §20，出口是协议 v2 + 版本协商。</p>
+<p>这条缺口对业务的含义很直白：<strong>别把"我取消了"当成"对方没做"。</strong> 用户点了取消、页面关掉，服务端该写的账照样写。写路径必须自己保证幂等，或者有能力事后对账。</p>
+<blockquote>
+<p>一句话记住两者的区别：<strong>"我到点不等了"（<code>CallTimeout</code>）现在会让对端也停；"我主动不要了"（<code>CancellationToken</code>）还只停我自己。</strong></p>
+</blockquote>
+<h2 id="四重试默认关只救它认识的失败">四、重试：默认关，只救它认识的失败</h2>
+<p>重试默认是关的。打开要三样一起给：次数、退避、以及"什么失败值得再发一次"。</p>
+<pre><code class="language-csharp">.Configure(o =&gt;
+{
+    o.ClientGovernance.Retry.Enabled = true;
+    o.ClientGovernance.Retry.MaxAttempts = 3;                        // 总次数，含首次
+    o.ClientGovernance.Retry.BaseDelay = TimeSpan.FromMilliseconds(20);
+    o.ClientGovernance.Retry.RetryableStatusCodes = new HashSet&lt;int&gt; { 500 };
+})
+</code></pre>
+<h3 id="41-白名单里有的才重试">4.1 白名单里有的，才重试</h3>
+<pre><code class="language-text">flaky + 重试(白名单 500)              77ms  ok -&gt; ok@3
+                                     srv: slow+0 done+0 cancel+0 flaky+3 bad+0
+slowbad/100 + 重试(白名单 500)       409ms  fail 500 Internal fc=37748737 dispatch.execute-failed | 操作执行异常：第 3 次还是坏
+                                     srv: slow+0 done+0 cancel+0 flaky+0 bad+3
+</code></pre>
+<ul>
+<li><code>flaky+3</code>：服务端被真正打了三次，第三次成功返回 <code>ok@3</code>。<code>MaxAttempts = 3</code> 是<strong>总次数含首次</strong>，不是"重试三次再算上首次"。</li>
+<li><code>slowbad/100</code>：三次都失败，<code>bad+3</code>，总墙钟 <strong>409ms</strong>。服务端每次本身就要 100ms，加上两次 20ms 退避——这就是重试的真实价格：<strong>它把一次调用的墙钟放大成接近 N 倍</strong>。给一个 100ms 的接口配 3 次重试，等于对外承诺一个 300ms+ 的接口。</li>
+</ul>
+<h3 id="42-白名单外的一次就收手">4.2 白名单外的，一次就收手</h3>
+<p>同样的重试配置，但白名单留空：</p>
+<pre><code class="language-text">bad + 重试(白名单空)                  107ms  fail 500 Internal fc=37748737 dispatch.execute-failed | 操作执行异常：第 4 次还是坏
+                                     srv: slow+0 done+0 cancel+0 flaky+0 bad+1
+</code></pre>
+<p><code>bad+1</code>：只发了一次。服务端抛异常回的是 <code>500</code>，<code>RetryOnTransportFailure</code> 默认只放行"传输类失败"，业务失败的 500 不在里面。想让它重试，必须显式把 500 放进 <code>RetryableStatusCodes</code>——<strong>这个决定得你自己做</strong>，因为"服务端 500"有时是"再试就好"，有时是"数据已经脏了，再试更脏"。</p>
+<p>顺带一个反直觉的事实：默认配置下，重试<strong>不会</strong>替你救 4xx。参数错、路由不存在、鉴权失败这些，重发一百次还是同一个结果，只是把错误往后拖。</p>
+<h3 id="43-超时会不会被重试这一条两版不一样">4.3 超时会不会被重试——这一条两版不一样</h3>
+<p>最容易出事的地方在这里。开了 3 次重试，<code>CallTimeout</code> 配 80ms，服务端要 300ms。</p>
+<p><code>1.1.0</code>：</p>
+<pre><code class="language-text">slow/300 + 80ms 看门狗 + 重试         90ms  fail 499 Canceled fc=52428806 rpc.call-timeout
+                                     srv: slow+1 done+0 cancel+0 flaky+0 bad+0
+</code></pre>
+<p><code>slow+1</code>、总耗时 90ms：<strong>只发了一次，没有重试。</strong></p>
+<p>原因：本地超时落在 <code>499 / Canceled</code> 这个桶里，而"取消"这一类失败被明确排除在重试之外（调用方自己喊停，重发一遍没有意义）。超时和取消共用一个状态码，于是超时也被这条规则一起挡掉了。</p>
+<p>主干上，同一个配置：</p>
+<pre><code class="language-text">slow/300 + 80ms 看门狗 + 重试        345ms  fail 499 Timeout fc=52428806 rpc.call-timeout
+                                     srv: slow+3 done+3 cancel+3 flaky+0 bad+0
+</code></pre>
+<p>两处不同，都要看清：</p>
+<ul>
+<li><strong>超时现在会重试</strong>（<code>slow+3</code>，三次都发了）。分类按失败码分开了，"取消"仍然不重试，但"超时"属于可救的那一类。</li>
+<li><strong>代价是墙钟被放大</strong>：80ms × 3 加两次 20ms 退避 = 345ms。也就是说，<code>CallTimeout</code> 配 80ms 并不等于"这次调用最多 80ms"——开了重试之后，它的上界接近 <code>N × CallTimeout + 退避</code>。</li>
+<li>服务端 <code>cancel+3</code>：三次尝试每次到点都被服务端真停了，不留幽灵执行。</li>
+</ul>
+<p>想把总量管住的正确做法不是把 <code>CallTimeout</code> 调小（那只会让第一次尝试更早失败），而是给<strong>整条逻辑调用</strong>一个预算。主干已有 <code>RpcCallOptions.Timeout</code>（per-call 预算，所有尝试共享，耗尽报 <code>rpc.call-budget-exhausted</code>，且明确不可重试），<strong>1.1.0 里还没有这个类型</strong>——按 1.1.0 写代码时直接编译不过，这一条等下一版发布后再用。</p>
+<p>所以如果你<strong>不想</strong>让超时被重试（写操作没有幂等键的典型场景），主干上能做的只有两件事，别指望框架替你精挑细选：</p>
+<ul>
+<li>把写路径的重试整体关掉（那一组 <code>Retry</code> 不启用 / <code>MaxAttempts</code> 置 1），读路径另外单开一组客户端；</li>
+<li>或者给写操作补幂等键，让"重发一遍"变成安全动作——这才是根治的那条路。</li>
+</ul>
+<p>两侧的账都要算清：</p>
+<ul>
+<li>重试带来的是可用性：一次抖动不会直接变成用户可见的失败；</li>
+<li>代价是墙钟和<strong>重复执行的机会</strong>，而且这两样都随 <code>MaxAttempts</code> 线性放大。</li>
+</ul>
+<p><strong>判断口径</strong>：重试能不能救超时，取决于你的写操作能不能承受重复执行。框架现在默认"超时可重试"，这个默认值把决定权交回给你——<strong>要么给写操作加幂等键，要么关掉/收窄重试</strong>。</p>
+<h3 id="44-读数failed--canceled--timeout-三个桶">4.4 读数：<code>failed</code> / <code>canceled</code> / <code>timeout</code> 三个桶</h3>
+<p>跑完这一串看客户端快照。</p>
+<p><code>1.1.0</code>：</p>
+<pre><code class="language-text">[client] total=3 failed=0 canceled=1 timeout=0
+</code></pre>
+<p>主干：</p>
+<pre><code class="language-text">[client] total=3 failed=0 canceled=0 timeout=1
+</code></pre>
+<p>同一次业务调用超时，两版把同一条事件记进了<strong>不同桶</strong>：</p>
+<ul>
+<li><code>failed</code> 只装"真的失败"（业务失败、传输失败等），<strong>不含取消与超时</strong>；</li>
+<li><code>canceled</code> 装"确认是取消"的 499（调用方喊停）；</li>
+<li><code>timeout</code> 装超时（504，以及带期限码的 499）。</li>
+</ul>
+<p>1.1.0 里 <code>timeout</code> 恒为 0 是个<strong>记账缺陷</strong>：499 没有带失败码进分类器，于是所有超时都被算成取消。这也是为什么"只盯 <code>canceled + timeout</code> 的和"在 1.1.0 里是必须的，而在主干上可以把两个桶分开看。</p>
+<p>（<code>total=3</code> 里有两发是本文为了取证额外打的 <code>time/Stats</code> 读数，真实业务调用只有一次。）</p>
+<p><strong>做告警</strong>：别只盯 <code>FailedCalls</code>，一个每天都在超时的服务，<code>failed</code> 可以是漂亮的 0。1.1.0 看 <code>canceled + timeout</code>；主干把 <code>timeout</code> 单独拿出来看，<code>canceled</code> 只在"真的有人喊停"时才动——这两个数混在一起，等于分不清"业务慢"和"用户不要了"。</p>
+<h2 id="五三行自查">五、三行自查</h2>
+<p>上线前问自己三句话，每个问题都对应一个能读到的数：</p>
+<ol>
+<li><strong>我的 <code>CallTimeout</code> 比我的 P99 大多少？</strong> 小于 P99 就是在给自己制造"客户端失败、服务端成功"的分裂状态。</li>
+<li><strong>超时/取消之后，我的写操作会不会被执行两遍？</strong> 会，就必须有幂等键或对账流程——框架不会拦。</li>
+<li><strong>我开的每一档重试，白名单里放的码，我是真的想重发吗？</strong> 尤其 500：想清楚再放。</li>
+</ol>
+<h2 id="六贴墙上的表本机实跑">六、贴墙上的表（本机实跑）</h2>
+<p><code>1.1.0</code>（已发布）：</p>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th>配置</th>
+<th>实测</th>
+<th>服务端记账</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>慢 400ms + 120ms 看门狗</td>
+<td><code>CallTimeout=120ms</code></td>
+<td>137ms，<code>499 / Canceled / rpc.call-timeout</code></td>
+<td><code>slow+1 done+0</code>，600ms 后 <code>done=1</code>，<code>cancelSeen=0</code></td>
+</tr>
+<tr>
+<td>预取消令牌</td>
+<td>调用前 <code>Cancel()</code></td>
+<td>0ms，<code>rpc.canceled</code></td>
+<td><code>slow+0</code>（零往返）</td>
+</tr>
+<tr>
+<td>50ms 后喊停</td>
+<td><code>CancellationTokenSource(50)</code></td>
+<td>52ms，<code>rpc.canceled</code></td>
+<td><code>slow+1</code>、<code>cancelSeen=0</code>，700ms 后 <code>done=2</code></td>
+</tr>
+<tr>
+<td>抖两次 + 白名单 500</td>
+<td><code>MaxAttempts=3, BaseDelay=20ms</code></td>
+<td>77ms，成功 <code>ok@3</code></td>
+<td><code>flaky+3</code></td>
+</tr>
+<tr>
+<td>每次慢 100ms 都失败 + 白名单 500</td>
+<td>同上</td>
+<td>409ms，<code>500 / dispatch.execute-failed</code></td>
+<td><code>bad+3</code></td>
+</tr>
+<tr>
+<td>同上但白名单空</td>
+<td>同上</td>
+<td>107ms，一次就收手</td>
+<td><code>bad+1</code></td>
+</tr>
+<tr>
+<td>慢 300ms + 80ms 看门狗 + 重试</td>
+<td><code>CallTimeout=80ms, MaxAttempts=3</code></td>
+<td>90ms，<code>rpc.call-timeout</code>，<strong>只发一次</strong></td>
+<td><code>slow+1</code></td>
+</tr>
+<tr>
+<td>客户端快照（c5）</td>
+<td>—</td>
+<td><code>total=3 failed=0 canceled=1 timeout=0</code></td>
+<td>—</td>
+</tr>
+</tbody>
+</table>
+<p>主干（下一版）：</p>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th>配置</th>
+<th>实测</th>
+<th>服务端记账</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>慢 400ms + 120ms 看门狗</td>
+<td><code>CallTimeout=120ms</code></td>
+<td>141ms，<code>499 / **Timeout** / rpc.call-timeout</code></td>
+<td><code>slow+1 done+1</code>、<strong><code>cancel+1</code></strong>（到点真停）</td>
+</tr>
+<tr>
+<td>50ms 后喊停</td>
+<td><code>CancellationTokenSource(50)</code></td>
+<td>56ms，<code>rpc.canceled</code></td>
+<td><code>slow+1</code>、<code>cancelSeen</code> 不涨（缺口仍在，见 §20）</td>
+</tr>
+<tr>
+<td>慢 300ms + 80ms 看门狗 + 重试</td>
+<td><code>CallTimeout=80ms, MaxAttempts=3</code></td>
+<td><strong>345ms</strong>，<code>rpc.call-timeout</code>，<strong>发了三次</strong></td>
+<td><code>slow+3</code>、<code>cancel+3</code></td>
+</tr>
+<tr>
+<td>客户端快照（c5）</td>
+<td>—</td>
+<td><code>total=3 failed=0 canceled=0 **timeout=1**</code></td>
+<td>—</td>
+</tr>
+</tbody>
+</table>
+<h2 id="写在最后">写在最后</h2>
+<p>这一篇真正想说的不是"三个参数怎么配"，而是一条判断顺序：</p>
+<p><strong>先问"这次失败，对面到底做了没有"，再问"要不要再发一遍"，最后才问"等多久合适"。</strong></p>
+<p>顺序反了就会写出这样的代码：超时以后自动重试三次，把一个"服务端已经执行成功、只是回包慢"的调用变成四次执行——事故不是来自网络，是来自我们对"超时"的错误理解。</p>
+<p>本文开始时说过"这版有两处明显短板"，现在把话说准（对应主干已完成的部分）：</p>
+<table>
+<thead>
+<tr>
+<th>短板</th>
+<th>状态</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>没有 per-call 预算（重试不共享一份 deadline）</td>
+<td>主干已实现 <code>RpcCallOptions.Timeout</code> / <code>RpcCallDeadline</code>（预算耗尽报 <code>rpc.call-budget-exhausted</code> 且不可重试），<strong>1.1.0 包里没有</strong>，随下一版发布</td>
+</tr>
+<tr>
+<td>客户端放弃后服务端照跑</td>
+<td>主干已落地：服务端按帧里的期限取消业务令牌（实测 <code>cancelSeen</code> 由 0 变正），并统一回 <code>504 + deadline-expired</code></td>
+</tr>
+<tr>
+<td>本地超时被记成取消、超时不可重试</td>
+<td>主干已修：分类读失败码，499 分"超时/取消"；<code>timeout</code> 桶终于有数</td>
+</tr>
+<tr>
+<td>调用方主动取消不通知对端</td>
+<td><strong>仍未具备</strong>。要协议 v2 的取消帧 + 版本协商，登记在 <code>KNOWN_LIMITATIONS.md</code> §20</td>
+</tr>
+</tbody>
+</table>
+<p>也就是说：<strong>"到点不等了"这条路已经打通到对端；"我主动不要了"这条路还只停自己。</strong> 下一版发布后，这篇的表格按"主干"那一列就是线上行为。</p>
+<p>下一篇讲<strong>连接、断线与重连</strong>：连接掉了以后在途的调用会变成什么、<code>RpcNotSentException</code> 和 <code>RpcDeliveryUncertainException</code> 这两个标记为什么能决定"能不能安全转移"，以及多节点下怎么避免把一次断线放大成雪崩。</p>
+<h2 id="附录完整可跑代码">附录：完整可跑代码</h2>
+<p><code>Program.cs</code>（<code>dotnet add package Vane.Rpc --version 1.1.0</code> 之后直接 <code>dotnet run</code>）：</p>
+<pre><code class="language-csharp">using System.Diagnostics;
+using System.Net;
+using Vane.Dispatch;
+using Vane.Net.Hosting;
+using Vane.Rpc;
+using Vane.Rpc.Contracts;
+
+namespace Tutorial04;
+
+[Route("time")]
+public sealed class TimeController
+{
+    private static int _slowStarted, _slowDone, _cancelSeen, _flaky, _bad;
+
+    public async Task&lt;string&gt; Slow(int ms, CancellationToken token)
+    {
+        Interlocked.Increment(ref _slowStarted);
+        token.Register(() =&gt; Interlocked.Increment(ref _cancelSeen));
+        try
+        {
+            await Task.Delay(ms, token);
+            return $"slept {ms}ms";
+        }
+        catch (OperationCanceledException)
+        {
+            return "aborted";
+        }
+        finally
+        {
+            Interlocked.Increment(ref _slowDone);
+        }
+    }
+
+    public string Flaky()
+    {
+        int n = Interlocked.Increment(ref _flaky);
+        if (n &lt;= 2) throw new InvalidOperationException("下游抖了一下");
+        return $"ok@{n}";
+    }
+
+    public async Task&lt;string&gt; SlowBad(int ms)
+    {
+        int n = Interlocked.Increment(ref _bad);
+        await Task.Delay(ms);
+        throw new InvalidOperationException($"第 {n} 次还是坏");
+    }
+
+    public string Stats() =&gt;
+        $"slowStarted={_slowStarted} slowDone={_slowDone} cancelSeen={_cancelSeen} flaky={_flaky} bad={_bad}";
+}
+
+internal static class Program
+{
+    private static async Task Main()
+    {
+        HostBuilder builder = HostBuilder.CreateDefault();
+        builder.UseRpc(services =&gt; services.Register&lt;TimeController&gt;());
+        builder.MapRpc(new IPEndPoint(IPAddress.Loopback, 0));
+        await using Host host = builder.Build();
+        await host.StartAsync();
+
+        var bound = (IPEndPoint)host.Rpc().EndPoints[0];
+        Console.WriteLine($"[server] listening {bound}");
+
+        await using RpcClient c1 = await Rpc.Setup().Endpoint("main", bound)
+            .Configure(o =&gt; o.CallTimeout = TimeSpan.FromMilliseconds(120))
+            .OpenAsync();
+
+        await Run(c1, "slow/400 打给 120ms 看门狗", "time/Slow", new { ms = 400 });
+        await Task.Delay(600);
+        Console.WriteLine($"[server] 客户端放弃 600ms 后 -&gt; {await Stats(c1)}");
+
+        await using RpcClient c2 = await Rpc.Setup().Endpoint("main", bound)
+            .Configure(o =&gt; o.CallTimeout = TimeSpan.FromSeconds(30))
+            .OpenAsync();
+
+        var pre = new CancellationTokenSource();
+        pre.Cancel();
+        await Run(c2, "预取消的令牌直接调用", "time/Slow", new { ms = 200 }, token: pre.Token);
+
+        var cts = new CancellationTokenSource(50);
+        await Run(c2, "slow/500 + 50ms 后喊停", "time/Slow", new { ms = 500 }, token: cts.Token);
+        await Task.Delay(700);
+        Console.WriteLine($"[server] 喊停 700ms 后 -&gt; {await Stats(c2)}");
+
+        await using RpcClient c3 = await Rpc.Setup().Endpoint("main", bound)
+            .Configure(o =&gt;
+            {
+                o.CallTimeout = TimeSpan.FromSeconds(30);
+                o.ClientGovernance.Retry.Enabled = true;
+                o.ClientGovernance.Retry.MaxAttempts = 3;
+                o.ClientGovernance.Retry.BaseDelay = TimeSpan.FromMilliseconds(20);
+                o.ClientGovernance.Retry.RetryableStatusCodes = new HashSet&lt;int&gt; { 500 };
+            })
+            .OpenAsync();
+
+        await Run(c3, "flaky + 重试(白名单 500)", "time/Flaky", new { });
+        await Run(c3, "slowbad/100 + 重试(白名单 500)", "time/SlowBad", new { ms = 100 });
+
+        await using RpcClient c4 = await Rpc.Setup().Endpoint("main", bound)
+            .Configure(o =&gt;
+            {
+                o.CallTimeout = TimeSpan.FromSeconds(30);
+                o.ClientGovernance.Retry.Enabled = true;
+                o.ClientGovernance.Retry.MaxAttempts = 3;
+                o.ClientGovernance.Retry.BaseDelay = TimeSpan.FromMilliseconds(20);
+            })
+            .OpenAsync();
+
+        await Run(c4, "bad + 重试(白名单空)", "time/SlowBad", new { ms = 100 });
+
+        await using RpcClient c5 = await Rpc.Setup().Endpoint("main", bound)
+            .Configure(o =&gt;
+            {
+                o.CallTimeout = TimeSpan.FromMilliseconds(80);
+                o.ClientGovernance.Retry.Enabled = true;
+                o.ClientGovernance.Retry.MaxAttempts = 3;
+                o.ClientGovernance.Retry.BaseDelay = TimeSpan.FromMilliseconds(20);
+            })
+            .OpenAsync();
+
+        await Run(c5, "slow/300 + 80ms 看门狗 + 重试", "time/Slow", new { ms = 300 });
+        await Task.Delay(800);
+
+        var snap = c5.Diagnostics.Snapshot();
+        Console.WriteLine($"[client] total={snap.TotalCalls} failed={snap.FailedCalls} canceled={snap.CanceledCalls} timeout={snap.TimeoutCalls}");
+        Console.WriteLine($"[server] 全跑完 -&gt; {await Stats(c5)}");
+
+        await host.StopAsync();
+    }
+
+    private static async Task Run(RpcClient client, string label, string route, object args,
+        CancellationToken token = default)
+    {
+        Counters before = Counters.Parse(await Stats(client));
+        var sw = Stopwatch.StartNew();
+        string outcome;
+        try
+        {
+            string value = await client.Calls.CallAsync&lt;string&gt;(route, args, token);
+            outcome = $"ok -&gt; {value}";
+        }
+        catch (RpcException ex)
+        {
+            outcome = $"fail {ex.Status.Code} {ex.Status.Category} fc={ex.FailureCode} {ex.FailureName} | {ex.Message}";
+        }
+        sw.Stop();
+        Counters after = Counters.Parse(await Stats(client));
+
+        Console.WriteLine($"{label,-30} {sw.ElapsedMilliseconds,4}ms  {outcome}");
+        Console.WriteLine($"{"",-30}       srv: slow+{after.SlowStarted - before.SlowStarted} done+{after.SlowDone - before.SlowDone} cancel+{after.CancelSeen - before.CancelSeen} flaky+{after.Flaky - before.Flaky} bad+{after.Bad - before.Bad}");
+    }
+
+    private static async Task&lt;string&gt; Stats(RpcClient client) =&gt;
+        await client.Calls.CallAsync&lt;string&gt;("time/Stats", new { });
+
+    private readonly record struct Counters(int SlowStarted, int SlowDone, int CancelSeen, int Flaky, int Bad)
+    {
+        public static Counters Parse(string text)
+        {
+            var map = text.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                .Select(p =&gt; p.Split('='))
+                .ToDictionary(p =&gt; p[0], p =&gt; int.Parse(p[1]));
+            return new Counters(map["slowStarted"], map["slowDone"], map["cancelSeen"], map["flaky"], map["bad"]);
+        }
+    }
+}
+</code></pre>
+<h2 id="参考资料">参考资料</h2>
+<ul>
+<li>前两篇：<a href="https://www.cnblogs.com/netcasewqs/p/24129485" target="_blank">教程 01 从 NuGet 到第一次远程调用</a>、<a href="https://www.cnblogs.com/netcasewqs/p/24138672" target="_blank">教程 03 参数怎么传</a></li>
+<li>运行环境：Windows / .NET SDK 11.0.101 / <code>Vane.Rpc</code> 1.1.0（依赖 <code>Vane.NET</code> 1.1.0、<code>Vane.Dispatch</code> 1.4.0）</li>
+<li>"主干"那一列的数据来自同一份程序改成源码引用（<code>ProjectReference</code> 到 <code>src/Vane.Rpc</code>）后的实跑，非推测</li>
+</ul>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0" data-date-updated="2027-01-02 09:48">2027-01-02 09:48</span>&nbsp;
+<a href="https://www.cnblogs.com/netcasewqs">风云</a>&nbsp;
+阅读(<span id="post_view_count">37</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24138757);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fnetcasewqs%2Fp%2F24138757&amp;targetId=24138757&amp;targetType=0" target="_blank">举报</a>
+</div>
+        

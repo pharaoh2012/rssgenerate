@@ -1,0 +1,97 @@
+
+            <h1 class="postTitle">
+                <a id="cb_post_title_url" class="postTitle2 vertical-middle" href="https://www.cnblogs.com/simoncai/p/24144497/aspnetcore-nginx-x-forwarded-proto" title="发布于 2027-01-02 19:59">
+    
+        <img src="/images/aigc-marker.svg" class="text-front-icon" title="本文内容由AI生成" alt="AIGC标识">
+
+    <span role="heading" aria-level="2">反向代理后 Request.Scheme 永远是 http，问题不在 Nginx</span>
+    
+
+</a>
+
+            </h1>
+            <div class="clear"></div>
+            <div class="postBody">
+                    <div id="cnblogs_post_description" style="display: none">
+        
+        站点上了 HTTPS，但 sitemap 里的 loc 和页面 canonical 全是 http。问题不在 Nginx 配置，而在应用没读 X-Forwarded-Proto，以及容器环境下 ForwardedHeaders 默认只信 localhost 导致请求头被静默忽略。附应用侧配置、Nginx 配置和验证命令。
+    </div>
+<div id="cnblogs_post_body" class="blogpost-body cnblogs-markdown">
+<p>先说现象。站点上了 HTTPS，浏览器地址栏正常，但打开 sitemap 一看，里面全是 http。</p>
+<pre><code class="language-xml">&lt;url&gt;
+  &lt;loc&gt;http://www.example.com/blog/4.html&lt;/loc&gt;
+&lt;/url&gt;
+</code></pre>
+<p>页面 head 里的 canonical 也一样。这意味着每个页面声明的规范地址，本身是个会 301 跳转的中间地址，搜索引擎收到的信号是「这个站的规范版本还是 HTTP」。</p>
+<p>我一开始怀疑证书。重新签发了一遍，补上裸域 SAN，重启 Nginx，没用。</p>
+<p>接着怀疑 Docker 网络，进容器 curl 了一圈，也正常。</p>
+<p>最后才想到 <code>X-Forwarded-Proto</code> 这个头。</p>
+<h2 id="原因应用看到的是容器之间那条连接">原因：应用看到的是容器之间那条连接</h2>
+<p><code>Request.Scheme</code> 取自当前 HTTP 连接本身。Nginx 反代时，它和应用之间是一条新的明文连接，所以应用永远看到 http，跟客户端那头是不是 HTTPS 无关。</p>
+<p>真实协议被 Nginx 记在 <code>X-Forwarded-Proto</code> 里。但框架默认不读这个头，因为默认不信任任何代理——这属于客户端可伪造的信息。</p>
+<p>所以是两件事都没做：Nginx 没传，应用没读。</p>
+<h2 id="第一步nginx-传下去">第一步：Nginx 传下去</h2>
+<pre><code class="language-nginx">location / {
+    proxy_pass http://backend;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+</code></pre>
+<p><code>$scheme</code> 是 Nginx 接收请求时用的协议，HTTPS 连接下就是 <code>https</code>。改完 reload 生效。</p>
+<h2 id="第二步应用读它">第二步：应用读它</h2>
+<pre><code class="language-csharp">builder.Services.Configure&lt;ForwardedHeadersOptions&gt;(options =&gt;
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor
+                             | ForwardedHeaders.XForwardedProto;
+
+    options.KnownNetworks.Clear();
+    options.KnownProxies.Clear();
+});
+
+app.UseForwardedHeaders();
+</code></pre>
+<p><code>UseForwardedHeaders()</code> 要放在 <code>UseHttpsRedirection()</code> 和 <code>UseRouting()</code> 之前。顺序反了，重定向中间件读到的还是 http，会陷入「已经 https 却还在跳转」的死循环。</p>
+<h2 id="那个不报错的坑">那个不报错的坑</h2>
+<p>这里是我卡最久的地方。</p>
+<p><code>ForwardedHeadersOptions</code> 的 <code>KnownNetworks</code> 默认只包含 <code>127.0.0.1/8</code>，<code>KnownProxies</code> 默认只包含 <code>::1</code>。也就是说，只有请求来自本机回环地址，它才读 <code>X-Forwarded-*</code>。</p>
+<p>Docker 里 Nginx 容器通常是 <code>172.17.0.x</code>，不在名单上。结果是：Nginx 配置完全正确，中间件也加了，请求头被静默忽略，<code>Request.Scheme</code> 照样是 http。</p>
+<p>没有报错，没有日志，只能靠现象倒推。</p>
+<p>所以那两个 <code>Clear()</code> 是必须的。</p>
+<h3 id="清空之后的安全前提">清空之后的安全前提</h3>
+<p>清空等于信任任何来源的 <code>X-Forwarded-Proto</code>。如果应用能被公网直接访问、绕过 Nginx，攻击者可以自己伪造这个头。</p>
+<p>所以必须配合一条：应用只监听容器内网或 127.0.0.1，公网只能从 Nginx 进来。</p>
+<p>做不到隔离就别 Clear，改成手动加回真实网段：</p>
+<pre><code class="language-csharp">options.KnownNetworks.Add(new IPNetwork(IPAddress.Parse("172.17.0.0"), 16));
+</code></pre>
+<h2 id="验证">验证</h2>
+<p>改完别只看页面，直接看响应：</p>
+<pre><code class="language-bash">curl -s https://www.qingdo.cn/sitemap.xml | head -20
+</code></pre>
+<p><code>&lt;loc&gt;</code> 应该全是 <code>https://</code>。我这边修完之后抓到的实际输出是这样：</p>
+<pre><code class="language-xml">&lt;url&gt;
+  &lt;loc&gt;https://www.qingdo.cn/&lt;/loc&gt;
+  &lt;changefreq&gt;daily&lt;/changefreq&gt;
+&lt;/url&gt;
+</code></pre>
+<p>100 条 URL 逐条打开都是 200，页面 canonical 也同步纠正了。想对照的话可以直接访问 <a href="https://www.qingdo.cn/sitemap.xml" target="_blank" rel="noopener nofollow">https://www.qingdo.cn/sitemap.xml</a> 看输出格式。</p>
+<h2 id="最后">最后</h2>
+<p>三层原因：头没传、传了没读、读了被默认可信列表拦住。第三层最隐蔽，因为它不报错，也不进日志。</p>
+<p>排查顺序建议反过来走——先确认 <code>Request.Scheme</code> 实测值，再回头查配置，比一段段猜配置快得多。</p>
+
+
+</div>
+<div class="clear"></div>
+
+            </div>
+            <div class="postDesc">posted @ 
+<span id="post-date" data-last-update-days="0.0020833333333333333" data-date-updated="2027-01-02 20:03">2027-01-02 19:59</span>&nbsp;
+<a href="https://www.cnblogs.com/simoncai">闲僧</a>&nbsp;
+阅读(<span id="post_view_count">3</span>)&nbsp;
+评论(<span id="post_comment_count">0</span>)&nbsp;
+&nbsp;
+<a href="javascript:void(0)" onclick="AddToWz(24144497);return false;">收藏</a>&nbsp;
+<a href="https://report.cnblogs.com?targetLink=https%3A%2F%2Fwww.cnblogs.com%2Fsimoncai%2Fp%2F24144497%2Faspnetcore-nginx-x-forwarded-proto&amp;targetId=24144497&amp;targetType=0" target="_blank">举报</a>
+</div>
+        
